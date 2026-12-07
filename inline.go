@@ -379,19 +379,21 @@ func inlineReduce(d Decimal) Decimal {
 	budget--
 	if w&1 == 0 && budget != 0 {
 		if tz := bits.TrailingZeros64(w); tz != 0 {
-			if tz >= 16 && budget >= 16 {
-				if q := (w >> 16) * inv5_16; q <= math.MaxUint64/10_000_000_000_000_000 {
-					w, budget, tz = q, budget-16, tz-16
+			if tz >= 4 {
+				if tz >= 16 && budget >= 16 {
+					if q := (w >> 16) * inv5_16; q <= math.MaxUint64/10_000_000_000_000_000 {
+						w, budget, tz = q, budget-16, tz-16
+					}
 				}
-			}
-			if tz >= 8 && budget >= 8 {
-				if q := (w >> 8) * inv5_8; q <= math.MaxUint64/100_000_000 {
-					w, budget, tz = q, budget-8, tz-8
+				if tz >= 8 && budget >= 8 {
+					if q := (w >> 8) * inv5_8; q <= math.MaxUint64/100_000_000 {
+						w, budget, tz = q, budget-8, tz-8
+					}
 				}
-			}
-			if tz >= 4 && budget >= 4 {
-				if q := (w >> 4) * inv5_4; q <= math.MaxUint64/10_000 {
-					w, budget, tz = q, budget-4, tz-4
+				if tz >= 4 && budget >= 4 {
+					if q := (w >> 4) * inv5_4; q <= math.MaxUint64/10_000 {
+						w, budget, tz = q, budget-4, tz-4
+					}
 				}
 			}
 			if tz >= 2 && budget >= 2 {

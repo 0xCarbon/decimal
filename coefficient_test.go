@@ -928,3 +928,82 @@ func TestLimbWordsDoesNotWrap(t *testing.T) {
 		}
 	}
 }
+
+// TestAppendMagnitudeFastPathsMatchSlow pins appendMagnitude's zero, one-word
+// and two-word paths to appendMagnitudeSlow and math/big across every minimal
+// byte width (0..16), both growing and reusing caller-owned capacity.
+func TestAppendMagnitudeFastPathsMatchSlow(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261207, 5))
+	var zeroHit, oneWordHit, twoWordHit, slowHit int
+	var byWidth [17]int
+	check := func(d Decimal, want *big.Int) {
+		t.Helper()
+		wantBytes := want.Bytes()
+		for _, prefix := range [][]byte{nil, make([]byte, 0, 32), []byte("px"), append(make([]byte, 0, 32), "px"...)} {
+			got := appendMagnitude(slices.Clone(prefix), d)
+			if !bytes.Equal(got, append(slices.Clone(prefix), wantBytes...)) {
+				t.Fatalf("appendMagnitude(%x, %v) = %x; want %x+%x", prefix, d, got, prefix, wantBytes)
+			}
+			slowGot := appendMagnitudeSlow(slices.Clone(prefix), asSlowBand(d))
+			if !bytes.Equal(got, slowGot) {
+				t.Fatalf("appendMagnitude(%v) = %x; slow = %x", d, got, slowGot)
+			}
+		}
+		form, neg, coeff, exp := (SQLDecimal{Decimal: d}).Decompose(make([]byte, 0, 16))
+		if form != 0 || neg != (d.negative() && want.Sign() != 0) || !bytes.Equal(coeff, wantBytes) || exp != d.exponent() {
+			t.Fatalf("Decompose(%v) = (%d,%t,%x,%d); want (0,%t,%x,%d)", d, form, neg, coeff, exp, d.negative() && want.Sign() != 0, wantBytes, d.exponent())
+		}
+		if len(wantBytes) < len(byWidth) {
+			byWidth[len(wantBytes)]++
+		}
+		switch {
+		case d.slow != nil:
+			slowHit++
+		case d.words.hi == 0 && d.words.lo == 0:
+			zeroHit++
+		case d.words.hi == 0:
+			oneWordHit++
+		default:
+			twoWordHit++
+		}
+	}
+	check(Zero(), new(big.Int))
+	check(zeroDecimal(-5), new(big.Int))
+	// Exact byte-width boundaries for 1..16 bytes.
+	for width := 1; width <= 16; width++ {
+		lo := new(big.Int).Lsh(big.NewInt(1), uint(8*(width-1)))
+		hi := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(8*width)), big.NewInt(1))
+		for _, v := range []*big.Int{lo, hi} {
+			d := decimalOfBig(v, int32(-width), width%2 == 1)
+			check(d, v)
+		}
+	}
+	// Random 1-word, 2-word and slow values.
+	for i := range 2000 {
+		switch i % 3 {
+		case 0:
+			bitsN := 1 + rng.IntN(64)
+			w := rng.Uint64()>>(64-bitsN) | 1<<(bitsN-1)
+			check(inlineDecimal(uint128{lo: w}, -2, i%2 == 1), new(big.Int).SetUint64(w))
+		case 1:
+			bitsHi := 1 + rng.IntN(64)
+			hi := rng.Uint64()>>(64-bitsHi) | 1<<(bitsHi-1)
+			lo := rng.Uint64()
+			v := new(big.Int).Lsh(new(big.Int).SetUint64(hi), 64)
+			v.Or(v, new(big.Int).SetUint64(lo))
+			check(inlineDecimal(uint128{lo: lo, hi: hi}, -4, i%2 == 1), v)
+		default:
+			v := new(big.Int).Lsh(big.NewInt(1), uint(128+rng.IntN(256)))
+			v.Add(v, new(big.Int).SetUint64(rng.Uint64()))
+			check(decimalOfBig(v, 0, i%2 == 1), v)
+		}
+	}
+	if zeroHit < 2 || oneWordHit < 500 || twoWordHit < 500 || slowHit < 500 {
+		t.Fatalf("vacuous appendMagnitude coverage: zero=%d one=%d two=%d slow=%d", zeroHit, oneWordHit, twoWordHit, slowHit)
+	}
+	for w, n := range byWidth {
+		if n == 0 {
+			t.Fatalf("vacuous appendMagnitude coverage for width %d bytes", w)
+		}
+	}
+}

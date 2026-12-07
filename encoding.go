@@ -4,7 +4,9 @@ package decimal
 
 import (
 	"database/sql/driver"
+	"encoding/binary"
 	"math"
+	"math/bits"
 )
 
 // UnmarshalText parses raw decimal bytes and replaces d only on success.
@@ -50,8 +52,43 @@ func (d Decimal) MarshalText() ([]byte, error) {
 func (d Decimal) marshalCanonical() ([]byte, error) {
 	if d.slow == nil {
 		if d.words.hi == 0 {
-			n := wordDigits(d.words.lo)
+			w := d.words.lo
 			e := int64(d.exponent())
+			neg := uint64(d.meta) >> 63
+			if w < 1e8 && (e == 0 || e == -2) {
+				z := packEightDigits(uint32(w))
+				ascii := z | 0x3030_3030_3030_3030
+				sh := (neg * 8) & 63
+				var lo, hi uint64
+				var size int
+				if e == 0 {
+					lz := bits.TrailingZeros64(z|(1<<56)) >> 3
+					word := ascii >> ((uint(lz) * 8) & 63)
+					lo = (word << sh) | (neg * '-')
+					hi = word >> 56
+					size = 8 - lz + int(neg)
+				} else if w < 1e7 {
+					word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
+					lz := bits.TrailingZeros64(z|(1<<40)) >> 3
+					word >>= (uint(lz-1) * 8) & 63
+					lo = (word << sh) | (neg * '-')
+					hi = word >> 56
+					size = 9 - lz + int(neg)
+				} else {
+					lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
+					d7 := ascii >> 56
+					lo = (lo9 << sh) | (neg * '-')
+					hi = (d7 << sh) | (neg * (lo9 >> 56))
+					size = 9 + int(neg)
+				}
+				var b [16]byte
+				binary.LittleEndian.PutUint64(b[0:8], lo)
+				binary.LittleEndian.PutUint64(b[8:16], hi)
+				text := make([]byte, size)
+				copy(text, b[:size])
+				return text, nil
+			}
+			n := wordDigits(w)
 			if e <= 0 && -e <= int64(n)+5 {
 				frac := int(-e)
 				size := plainTextSize(n, frac)
@@ -59,7 +96,7 @@ func (d Decimal) marshalCanonical() ([]byte, error) {
 					size++
 				}
 				text := make([]byte, size)
-				emitInlinePlain(text, d.words.lo, frac, d.negative())
+				emitInlinePlain(text, w, frac, d.negative())
 				return text, nil
 			}
 			text := make([]byte, d.inlineTextSize(n))

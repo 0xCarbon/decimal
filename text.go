@@ -36,21 +36,91 @@ func (d Decimal) Text(maxBytes uint64) (string, error) {
 // at most inlineTextMax bytes, far below any real address limit.
 func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 	if d.slow == nil {
-		if e := int64(d.exponent()); d.words.hi == 0 && e <= 0 && (-e <= 6 || -e <= int64(wordDigits(d.words.lo))+5) {
-			// One-word plain text is emitted right-aligned in a stack
-			// buffer without a size plan: at most a sign, 20
-			// digits, a point and 5 leading fraction zeros. The refusal
-			// still precedes the one allocation.
-			var b [inlineTextMax]byte
-			i := emitInlinePlain(b[:], d.words.lo, int(-e), d.negative())
-			if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
-				return "", newError("Text", ErrInsufficientStorage)
+		if d.words.hi == 0 {
+			w := d.words.lo
+			e := int64(d.exponent())
+			neg := uint64(d.meta) >> 63 // zero always has sign bit clear
+			if w < 1e8 && (e == 0 || e == -2 || (e == -1 && w < 1e7)) {
+				z := packEightDigits(uint32(w))
+				ascii := z | 0x3030_3030_3030_3030
+				sh := (neg * 8) & 63
+				var lo, hi uint64
+				var n int
+				switch e {
+				case 0:
+					lz := bits.TrailingZeros64(z|(1<<56)) >> 3 // 0..7
+					word := ascii >> ((uint(lz) * 8) & 63)
+					lo = (word << sh) | (neg * '-')
+					hi = word >> 56
+					n = 8 - lz
+				case -2:
+					if w < 1e7 {
+						word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
+						lz := bits.TrailingZeros64(z|(1<<40)) >> 3 // 1..5
+						word >>= (uint(lz-1) * 8) & 63
+						lo = (word << sh) | (neg * '-')
+						hi = word >> 56
+						n = 9 - lz
+					} else {
+						lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
+						d7 := ascii >> 56
+						lo = (lo9 << sh) | (neg * '-')
+						hi = (d7 << sh) | (neg * (lo9 >> 56))
+						n = 9
+					}
+				default: // e == -1 && w < 1e7
+					word := (ascii & 0xff00_0000_0000_0000) | (uint64('.') << 48) | ((ascii >> 8) & 0x0000_ffff_ffff_ffff)
+					lz := bits.TrailingZeros64(z|(1<<48)) >> 3 // 1..6
+					word >>= (uint(lz-1) * 8) & 63
+					lo = (word << sh) | (neg * '-')
+					hi = word >> 56
+					n = 9 - lz
+				}
+				n += int(neg)
+				if maxBytes != 0 && uint64(n) > maxBytes {
+					return "", newError("Text", ErrInsufficientStorage)
+				}
+				var b [16]byte
+				binary.LittleEndian.PutUint64(b[0:8], lo)
+				binary.LittleEndian.PutUint64(b[8:16], hi)
+				return string(b[:n]), nil
 			}
-			return string(b[i:]), nil
+			if e == 0 && w < 1e16 {
+				hi := uint32(w / 1e8)
+				lo := uint32(w - uint64(hi)*1e8)
+				zHi := packEightDigits(hi)
+				zLo := packEightDigits(lo)
+				lz := bits.TrailingZeros64(zHi|(1<<56)) >> 3 // 0..7
+				i := 8 + lz - int(neg)
+				if maxBytes != 0 && uint64(24-i) > maxBytes {
+					return "", newError("Text", ErrInsufficientStorage)
+				}
+				var b [24]byte
+				binary.LittleEndian.PutUint64(b[16:24], zLo|0x3030_3030_3030_3030)
+				binary.LittleEndian.PutUint64(b[8:16], zHi|0x3030_3030_3030_3030)
+				if neg != 0 {
+					b[i] = '-'
+				}
+				return string(b[i:]), nil
+			}
+			if e <= 0 && (-e <= 6 || -e <= int64(wordDigits(w))+5) {
+				return d.textInlinePlain(maxBytes, int(-e))
+			}
 		}
 		return d.textInlineOther(maxBytes)
 	}
 	return d.textSlow(maxBytes, addressLimit)
+}
+
+func (d Decimal) textInlinePlain(maxBytes uint64, frac int) (string, error) {
+	// One-word plain text is at most a sign, 20 digits, a point and 5 leading
+	// fraction zeros: 28 bytes, which fits in [32]byte.
+	var b [32]byte
+	i := emitInlinePlain(b[:], d.words.lo, frac, d.negative())
+	if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
+		return "", newError("Text", ErrInsufficientStorage)
+	}
+	return string(b[i:]), nil
 }
 
 func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
@@ -275,7 +345,47 @@ const inlineTextMax = 56
 // appended tail.
 func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 	if d.words.hi == 0 {
-		n := wordDigits(d.words.lo)
+		w := d.words.lo
+		e := int64(d.exponent())
+		if w < 1e8 && (e == 0 || e == -2) {
+			z := packEightDigits(uint32(w))
+			ascii := z | 0x3030_3030_3030_3030
+			neg := uint64(d.meta) >> 63
+			sh := (neg * 8) & 63
+			var lo, hi uint64
+			var size int
+			if e == 0 {
+				lz := bits.TrailingZeros64(z|(1<<56)) >> 3
+				word := ascii >> ((uint(lz) * 8) & 63)
+				lo = (word << sh) | (neg * '-')
+				hi = word >> 56
+				size = 8 - lz + int(neg)
+			} else if w < 1e7 {
+				word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
+				lz := bits.TrailingZeros64(z|(1<<40)) >> 3
+				word >>= (uint(lz-1) * 8) & 63
+				lo = (word << sh) | (neg * '-')
+				hi = word >> 56
+				size = 9 - lz + int(neg)
+			} else {
+				lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
+				d7 := ascii >> 56
+				lo = (lo9 << sh) | (neg * '-')
+				hi = (d7 << sh) | (neg * (lo9 >> 56))
+				size = 9 + int(neg)
+			}
+			if maxBytes != 0 && uint64(size) > maxBytes {
+				return dst, newError("Text", ErrInsufficientStorage)
+			}
+			var b [16]byte
+			binary.LittleEndian.PutUint64(b[0:8], lo)
+			binary.LittleEndian.PutUint64(b[8:16], hi)
+			start := len(dst)
+			dst = slices.Grow(dst, size)[:start+size]
+			copy(dst[start:], b[:size])
+			return dst, nil
+		}
+		n := wordDigits(w)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
 			return dst, newError("Text", ErrInsufficientStorage)
@@ -523,19 +633,25 @@ func emitWord(dst []byte, end int, w uint64) int {
 	return i
 }
 
-// emitEight writes v < 10^8 as exactly eight digits ending just before
-// dst[end] with one store. It splits v into four-digit halves in 32-bit
-// lanes, then each lane into two-digit 16-bit lanes and those into digit
-// bytes, dividing by 100 and 10 with exact multiply-shift reciprocals
-// (x×10486>>20 = x/100 below 10^4, x×103>>10 = x/10 below 100).
-func emitEight(dst []byte, end int, v uint32) {
+// packEightDigits converts v < 10^8 into eight packed decimal digit values
+// (0..9) in little-endian byte order, most significant digit in byte 0. It
+// splits v into four-digit halves in 32-bit lanes, then each lane into
+// two-digit 16-bit lanes and those into digit bytes, dividing by 100 and 10
+// with exact multiply-shift reciprocals (x×10486>>20 = x/100 below 10^4,
+// x×103>>10 = x/10 below 100).
+func packEightDigits(v uint32) uint64 {
 	hi := v / 10000
 	x := uint64(hi) | uint64(v-hi*10000)<<32
 	q := x * 10486 >> 20 & 0x0000007f_0000007f
 	y := q | (x-q*100)<<16
 	t := y * 103 >> 10 & 0x000f_000f_000f_000f
-	z := t | (y-t*10)<<8
-	binary.LittleEndian.PutUint64(dst[end-8:], z|0x3030_3030_3030_3030)
+	return t | (y-t*10)<<8
+}
+
+// emitEight writes v < 10^8 as exactly eight digits ending just before
+// dst[end] with one store.
+func emitEight(dst []byte, end int, v uint32) {
+	binary.LittleEndian.PutUint64(dst[end-8:], packEightDigits(v)|0x3030_3030_3030_3030)
 }
 
 // emitNine writes a base-10^9 limb as exactly nine digits ending just

@@ -24,6 +24,10 @@ func (Hasher) Hash(h *maphash.Hash, value Decimal) {
 		return
 	}
 	if value.slow == nil && value.words.hi == 0 {
+		if value.words.lo&1 != 0 {
+			hashWord(h, value)
+			return
+		}
 		hashWord(h, inlineReduce(value))
 		return
 	}
@@ -127,12 +131,32 @@ func (Hasher) Equal(x, y Decimal) bool { return x.Equal(y) }
 // Reduce returns the unique in-domain member of d's numeric cohort.
 // It leaves d and any values sharing d's slow coefficient untouched.
 func (d Decimal) Reduce() Decimal {
-	if d.isZero() {
-		return Decimal{}
+	if d.slow == nil && d.words.lo&1 != 0 {
+		return d
 	}
+	return d.reduceEven()
+}
+
+func (d Decimal) reduceEven() Decimal {
 	if d.slow == nil {
+		if d.words.lo|d.words.hi == 0 {
+			return Decimal{}
+		}
 		if d.words.hi == 0 {
-			return inlineReduce(d)
+			w := d.words.lo
+			q := (w >> 1) * inv5_1
+			if q > maxDiv10 {
+				return d
+			}
+			e := d.exponent()
+			if e == math.MaxInt32 {
+				return d
+			}
+			e++
+			if q&1 != 0 || (q>>1)*inv5_1 > maxDiv10 {
+				return inlineDecimal(uint128{lo: q}, e, d.negative())
+			}
+			return inlineReduce(inlineDecimal(uint128{lo: q}, e, d.negative()))
 		}
 		// hi*2^64 + lo is congruent to 6*hi + lo modulo 10, so a nonzero
 		// last digit leaves nothing to strip.
@@ -142,6 +166,8 @@ func (d Decimal) Reduce() Decimal {
 		if reduced, ok := inlineReduceWide(d); ok {
 			return reduced
 		}
+	} else if d.isZero() {
+		return Decimal{}
 	}
 	return reduceGeneral(d)
 }

@@ -1350,3 +1350,124 @@ func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
 		t.Fatalf("AppendFixed onto a prefix = %d bytes, %v", len(out), err)
 	}
 }
+
+// TestDisplayFusedSWARFastPathsMatchPlanner pins every branch of the fused
+// Decimal.Fixed and Scientific SWAR emitters (2dp q<1e7, 1e7<=q<1e8,
+// 1e8<=q<1e10, q>=1e10, 0dp q<1e8, cut-1 branchless tie-to-even, negative
+// rounding to zero, and scientific 1-digit/2-digit/3+-digit exponents with
+// places<=8 and places>8) to the display planner with non-vacuous branch guards.
+func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
+	rng := randv2.New(randv2.NewPCG(20261207, 1))
+	var fixedLT1e7, fixed1e7, fixed1e8, fixedLarge, fixed0dp, fixedNegZero int
+	fixedWords := []uint64{
+		0, 1, 4, 5, 6, 9, 10, 15, 25, 99, 100, 999, 1000, 9995, 9999,
+		999_999, 1_000_000, 9_999_995, 9_999_999, 10_000_000, 10_000_005,
+		99_999_994, 99_999_995, 99_999_999, 100_000_000, 100_000_005,
+		9_999_999_999, 10_000_000_000, 99_999_999_995, math.MaxUint64,
+	}
+	for range 12000 {
+		switch rng.IntN(5) {
+		case 0:
+			fixedWords = append(fixedWords, rng.Uint64N(10_000_000))
+		case 1:
+			fixedWords = append(fixedWords, 10_000_000+rng.Uint64N(90_000_000))
+		case 2:
+			fixedWords = append(fixedWords, 100_000_000+rng.Uint64N(9_900_000_000))
+		case 3:
+			fixedWords = append(fixedWords, 10_000_000_000+rng.Uint64N(1_000_000_000_000))
+		default:
+			fixedWords = append(fixedWords, rng.Uint64())
+		}
+	}
+	for i, w := range fixedWords {
+		e := int32([]int{-4, -3, -2, -1, 0, 1}[i%6])
+		neg := i%2 == 1
+		d := inlineDecimal(uint128{lo: w}, e, neg)
+		for _, places := range []uint64{0, 2, 3} {
+			got, err := d.Fixed(places)
+			want, werr := d.display(displayFixed, places, DisplayOptions{}, "Fixed")
+			if err != nil || werr != nil || got != want {
+				t.Fatalf("Fixed(%d) of %v = %q, %v; planner %q, %v", places, d, got, err, want, werr)
+			}
+			if q, qneg, ok := d.fixedTiesToEvenRound(places); ok {
+				if places == 2 {
+					switch {
+					case q < 1e7:
+						fixedLT1e7++
+						if d.negative() && q == 0 && !qneg {
+							fixedNegZero++
+						}
+					case q < 1e8:
+						fixed1e7++
+					case q < 1e10:
+						fixed1e8++
+					default:
+						fixedLarge++
+					}
+				} else if places == 0 && q < 1e8 {
+					fixed0dp++
+				}
+			}
+		}
+	}
+	for _, tc := range []Decimal{
+		MustParse("-0.001"), MustParse("-0.004"), MustParse("-0.005"),
+		MustParse("-0.0001"), MustParse("-0.0049"), MustParse("-0.0005"),
+	} {
+		got, err := tc.Fixed(2)
+		want, werr := tc.display(displayFixed, 2, DisplayOptions{}, "Fixed")
+		if err != nil || werr != nil || got != want || got != "0.00" {
+			t.Fatalf("Fixed(2) of %v = %q, %v; planner %q, %v", tc, got, err, want, werr)
+		}
+		if q, qneg, ok := tc.fixedTiesToEvenRound(2); ok && q == 0 && !qneg {
+			fixedNegZero++
+		}
+	}
+	if fixedLT1e7 < 1000 || fixed1e7 < 1000 || fixed1e8 < 1000 || fixedLarge < 1000 || fixed0dp < 1000 || fixedNegZero < 5 {
+		t.Fatalf("vacuous Fixed SWAR coverage: lt1e7=%d 1e7=%d 1e8=%d large=%d 0dp=%d negZero=%d",
+			fixedLT1e7, fixed1e7, fixed1e8, fixedLarge, fixed0dp, fixedNegZero)
+	}
+
+	var sci1, sci2, sci3, sciZeroSmall, sciLargePlaces int
+	for _, e := range []int32{-105, -100, -99, -11, -10, -9, -1, 0, 1, 8, 9, 10, 98, 99, 100, 105} {
+		for _, w := range []uint64{0, 1, 9, 10, 999, 999_999, 12_345_678, 999_999_999, 123_456_789_012_345} {
+			for _, neg := range []bool{false, true} {
+				d := inlineDecimal(uint128{lo: w}, e, neg)
+				for _, places := range []uint64{1, 3, 8, 9, 19} {
+					got, err := d.Scientific(places)
+					want, werr := d.display(displayScientific, places, DisplayOptions{}, "Scientific")
+					if err != nil || werr != nil || got != want {
+						t.Fatalf("Scientific(%d) of %v = %q, %v; planner %q, %v", places, d, got, err, want, werr)
+					}
+					var buf [scientificInlineMax]byte
+					if _, ok := d.scientificTiesToEven(&buf, places); !ok {
+						t.Fatalf("Scientific(%d) of %v deferred unexpectedly", places, d)
+					}
+					if w == 0 && places <= 8 {
+						sciZeroSmall++
+					}
+					if places > 8 {
+						sciLargePlaces++
+					}
+					x := int64(e) + int64(wordDigits(w)) - 1
+					if w == 0 {
+						x = 0
+					}
+					mag := max(x, -x)
+					switch {
+					case mag < 10:
+						sci1++
+					case mag < 100:
+						sci2++
+					default:
+						sci3++
+					}
+				}
+			}
+		}
+	}
+	if sci1 < 100 || sci2 < 100 || sci3 < 100 || sciZeroSmall < 50 || sciLargePlaces < 100 {
+		t.Fatalf("vacuous Scientific coverage: exp1=%d exp2=%d exp3=%d zeroSmall=%d largePlaces=%d",
+			sci1, sci2, sci3, sciZeroSmall, sciLargePlaces)
+	}
+}

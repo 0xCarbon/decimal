@@ -756,33 +756,48 @@ func limbWords(count int) int {
 // coefficient. When dst lacks room it allocates once, with exactly the
 // needed length and capacity.
 func appendMagnitude(dst []byte, d Decimal) []byte {
-	if d.slow != nil {
-		v := coefficientViewOf(d)
-		// Every limb is below 2^30, so the magnitude fits ⌈30·count/64⌉
-		// words: limbsToBytes never grows this scratch.
-		bound := limbWords(v.count) * 8
-		var scratch [64]byte
-		little := scratch[:0]
-		if bound > len(scratch) {
-			little = make([]byte, 0, bound)
+	if d.slow == nil {
+		hi, lo := d.words.hi, d.words.lo
+		if hi == 0 {
+			if lo == 0 {
+				return dst
+			}
+			n := (bits.Len64(lo) + 7) >> 3
+			out, tail := growExact(dst, n)
+			_ = tail[n-1]
+			for i := n; i > 0; i-- {
+				tail[i-1] = byte(lo)
+				lo >>= 8
+			}
+			return out
 		}
-		little = limbsToBytes(little, &v)
-		out, tail := growExact(dst, len(little))
-		for i, b := range little {
-			tail[len(tail)-1-i] = b
+		n := 8 + (bits.Len64(hi)+7)>>3
+		out, tail := growExact(dst, n)
+		binary.BigEndian.PutUint64(tail[n-8:], lo)
+		for i := n - 8; i > 0; i-- {
+			tail[i-1] = byte(hi)
+			hi >>= 8
 		}
 		return out
 	}
-	hi, lo := d.words.hi, d.words.lo
-	n := (bits.Len64(lo) + 7) / 8
-	if hi != 0 {
-		n = 8 + (bits.Len64(hi)+7)/8
+	return appendMagnitudeSlow(dst, d)
+}
+
+func appendMagnitudeSlow(dst []byte, d Decimal) []byte {
+	v := coefficientViewOf(d)
+	// Every limb is below 2^30, so the magnitude fits ⌈30·count/64⌉
+	// words: limbsToBytes never grows this scratch.
+	bound := limbWords(v.count) * 8
+	var scratch [64]byte
+	little := scratch[:0]
+	if bound > len(scratch) {
+		little = make([]byte, 0, bound)
 	}
-	var be [16]byte
-	binary.BigEndian.PutUint64(be[:8], hi)
-	binary.BigEndian.PutUint64(be[8:], lo)
-	out, tail := growExact(dst, n)
-	copy(tail, be[16-n:])
+	little = limbsToBytes(little, &v)
+	out, tail := growExact(dst, len(little))
+	for i, b := range little {
+		tail[len(tail)-1-i] = b
+	}
 	return out
 }
 

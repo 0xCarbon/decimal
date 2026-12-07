@@ -1134,3 +1134,76 @@ func TestScanEveryIntegerKind(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLScanFastPathsMatchGeneral pins the unbudgeted string/[]byte/nil fast
+// paths of (*Decimal).Scan and (*NullDecimal).Scan directly to scan().
+func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
+	var strFast, bytesFast, fallbackHit, nullNilHit int
+	inputs := []any{
+		nil,
+		"0", "-0", "-0.00", "+0.00", "1234.56", "-999999.99", "1e-5", "+42E+3",
+		[]byte("0"), []byte("-0.00"), []byte("123456.78"), []byte("-0.000123"),
+		"12345678901234567890123456789012345",         // > inlineParseMax
+		[]byte("12345678901234567890123456789012345"), // > inlineParseMax
+		"", []byte(""), "not-a-number", []byte("1.2.3"), "1e999999999999",
+		int64(-42), float64(1.5), SQLDecimal{Decimal: MustParse("7.25")},
+	}
+	rng := rand.New(rand.NewPCG(20261207, 4))
+	for range 2000 {
+		s := strconv.FormatInt(rng.Int64N(2_000_000)-1_000_000, 10) + "." + strconv.Itoa(10+rng.IntN(90))
+		inputs = append(inputs, s, []byte(s))
+	}
+	sentinel := MustParse("987.654")
+	for _, src := range inputs {
+		gotD, wantD := sentinel, sentinel
+		gErr := gotD.Scan(src)
+		wErr := wantD.scan(src, Budget{}, "Scan")
+		if (gErr == nil) != (wErr == nil) || !sameCohort(gotD, wantD) {
+			t.Fatalf("Decimal.Scan(%T %v) = (%v, %v); scan = (%v, %v)", src, src, gotD, gErr, wantD, wErr)
+		}
+		if gErr != nil {
+			var ge, we *Error
+			if !errors.As(gErr, &ge) || !errors.As(wErr, &we) || ge.Op != we.Op || ge.Code != we.Code {
+				t.Fatalf("Decimal.Scan(%T %v) err = %v; want %v", src, src, gErr, wErr)
+			}
+		}
+
+		gotN := NullDecimal{Decimal: sentinel, Valid: true}
+		wantN := NullDecimal{Decimal: sentinel, Valid: true}
+		gnErr := gotN.Scan(src)
+		wnErr := wantN.scan(src, Budget{}, "Scan")
+		if (gnErr == nil) != (wnErr == nil) || gotN.Valid != wantN.Valid || !sameCohort(gotN.Decimal, wantN.Decimal) {
+			t.Fatalf("NullDecimal.Scan(%T %v) = (%+v, %v); scan = (%+v, %v)", src, src, gotN, gnErr, wantN, wnErr)
+		}
+		switch s := src.(type) {
+		case nil:
+			nullNilHit++
+		case string:
+			if _, _, _, ok := parseInline(s); ok {
+				strFast++
+			} else {
+				fallbackHit++
+			}
+		case []byte:
+			if _, _, _, ok := parseInline(s); ok {
+				bytesFast++
+			} else {
+				fallbackHit++
+			}
+		default:
+			fallbackHit++
+		}
+	}
+	// Nil receivers must still return ErrInvalidOperation with Op "Scan".
+	var nilD *Decimal
+	var nilN *NullDecimal
+	for _, err := range []error{nilD.Scan("1.23"), nilD.Scan(nil), nilN.Scan("1.23"), nilN.Scan(nil)} {
+		var e *Error
+		if !errors.As(err, &e) || e.Op != "Scan" || e.Code != ErrInvalidOperation {
+			t.Fatalf("nil receiver Scan err = %v; want Scan ErrInvalidOperation", err)
+		}
+	}
+	if strFast < 1000 || bytesFast < 1000 || fallbackHit < 5 || nullNilHit < 1 {
+		t.Fatalf("vacuous Scan coverage: str=%d bytes=%d fallback=%d nil=%d", strFast, bytesFast, fallbackHit, nullNilHit)
+	}
+}

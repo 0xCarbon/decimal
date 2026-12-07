@@ -38,7 +38,33 @@ type decimalDecomposer interface {
 // that unwrap to ErrConversionSyntax; text whose exponent leaves the int32
 // domain unwraps to ErrExponentRange. The receiver changes only on success.
 func (d *Decimal) Scan(src any) error {
-	return d.scan(src, Budget{}, "Scan")
+	if d != nil {
+		switch s := src.(type) {
+		case string:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+				return nil
+			}
+		case []byte:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+				return nil
+			}
+		}
+	}
+	return d.scanDefault(src)
+}
+
+func (d *Decimal) scanDefault(src any) error {
+	if d == nil || src == nil {
+		return newError("Scan", ErrInvalidOperation)
+	}
+	v, err := scanValue(src, Budget{}, "Scan")
+	if err != nil {
+		return err
+	}
+	*d = v
+	return nil
 }
 
 // ScanWithBudget is Scan with a Budget, for direct calls.
@@ -76,7 +102,40 @@ type NullDecimal struct {
 // Scan implements sql.Scanner with Decimal.Scan's source rules, plus SQL
 // NULL. On error both fields are unchanged.
 func (n *NullDecimal) Scan(src any) error {
-	return n.scan(src, Budget{}, "Scan")
+	if n != nil {
+		switch s := src.(type) {
+		case nil:
+			*n = NullDecimal{}
+			return nil
+		case string:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+				return nil
+			}
+		case []byte:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+				return nil
+			}
+		}
+	}
+	return n.scanDefault(src)
+}
+
+func (n *NullDecimal) scanDefault(src any) error {
+	if n == nil {
+		return newError("Scan", ErrInvalidOperation)
+	}
+	if src == nil {
+		*n = NullDecimal{}
+		return nil
+	}
+	v, err := scanValue(src, Budget{}, "Scan")
+	if err != nil {
+		return err
+	}
+	*n = NullDecimal{Decimal: v, Valid: true}
+	return nil
 }
 
 // ScanWithBudget is Scan with a Budget, for direct calls.
