@@ -474,15 +474,23 @@ func (d Decimal) sqrtExactInline(ideal int32, budget limits) (root Decimal, exac
 			return Decimal{}, false, false
 		}
 	}
+	if k == 0 && d.words.hi == 0 {
+		r := sqrtWords(d.words)
+		hi, lo := bits.Mul64(r, r)
+		if hi != 0 || lo != d.words.lo {
+			return Decimal{}, false, true
+		}
+		return inlineDecimal(uint128{lo: r}, ideal, false), true, true
+	}
 	n := wide256{d.words.lo, d.words.hi}
 	if k != 0 {
 		n.mulSmall(10)
 	}
-	r, ok := sqrtWide(n)
+	r, rem, ok := sqrtWideRem(n)
 	if !ok {
 		return Decimal{}, false, false
 	}
-	if mulWide(r, r) != n {
+	if rem != (wide256{}) {
 		return Decimal{}, false, true
 	}
 	return inlineDecimal(r, ideal, false), true, true
@@ -513,19 +521,24 @@ func (d Decimal) sqrtContextInline(ctx *Context, op string) (Decimal, Conditions
 	if k < 0 || int64(dx)+k > 76 {
 		return Decimal{}, 0, nil, false
 	}
-	n := mulWide(d.words, pow10Wide[min(k, 38)])
-	for rest := uint64(max(k, 38)) - 38; rest > 0; {
-		step := min(rest, 19)
-		n.mulSmall(pow10Words[step])
-		rest -= step
+	var n wide256
+	if d.words.hi == 0 {
+		n = pow10Wide256[k]
+		n.mulSmall(d.words.lo)
+	} else {
+		n = mulWide(d.words, pow10Wide[min(k, 38)])
+		for rest := uint64(max(k, 38)) - 38; rest > 0; {
+			step := min(rest, 19)
+			n.mulSmall(pow10Words[step])
+			rest -= step
+		}
 	}
-	root, ok := sqrtWide(n)
+	root, rem, ok := sqrtWideRem(n)
 	if !ok {
 		return Decimal{}, 0, nil, false
 	}
 	// rem = N − r² ≤ 2r: below a half when rem ≤ r (r + 1/2 squared is
 	// r² + r + 1/4), exact when zero, above otherwise.
-	rem := subWide(n, mulWide(root, root))
 	class := divBelow
 	switch {
 	case rem == (wide256{}):
@@ -536,12 +549,22 @@ func (d Decimal) sqrtContextInline(ctx *Context, op string) (Decimal, Conditions
 	return finishContextInline(root, class, tPrime, etiny, int64(d.exponent()>>1), false, ctx, op)
 }
 
-// sqrtWide returns ⌊√n⌋ for 0 < n < 2^253. The candidate is one Newton
-// step from the root of the top 128 bits, rounded up; exactness rests only
-// on the closing comparisons x² ≤ n < (x+1)², never on the candidate.
 func sqrtWide(n wide256) (uint128, bool) {
+	r, _, ok := sqrtWideRem(n)
+	return r, ok
+}
+
+// sqrtWideRem returns r = ⌊√n⌋ and rem = n − r² for 0 < n < 2^253. The
+// candidate is one Newton step from the root of the top 128 bits, rounded up;
+// exactness rests only on the closing invariant 0 ≤ n − r² ≤ 2r, maintained
+// incrementally from one sqrWide call.
+func sqrtWideRem(n wide256) (uint128, wide256, bool) {
 	if n[2]|n[3] == 0 {
-		return uint128{lo: sqrtWords(uint128{n[0], n[1]})}, true
+		r := sqrtWords(uint128{n[0], n[1]})
+		sqHi, sqLo := bits.Mul64(r, r)
+		rlo, borrow := bits.Sub64(n[0], sqLo, 0)
+		rhi, _ := bits.Sub64(n[1], sqHi, borrow)
+		return uint128{lo: r}, wide256{rlo, rhi}, true
 	}
 	top := 3
 	if n[3] == 0 {
@@ -549,7 +572,7 @@ func sqrtWide(n wide256) (uint128, bool) {
 	}
 	bitLength := top*64 + bits.Len64(n[top])
 	if bitLength > 253 {
-		return uint128{}, false
+		return uint128{}, wide256{}, false
 	}
 	shift := uint((bitLength+1)&^1) - 128 // even, so the root shifts by half
 	var head uint128
@@ -565,25 +588,38 @@ func sqrtWide(n wide256) (uint128, bool) {
 	x := uint128{r << j, r>>(64-j) | carry<<j}
 	q, _, ok := divWide(n, x)
 	if !ok {
-		return uint128{}, false
+		return uint128{}, wide256{}, false
 	}
 	var c uint64
 	x.lo, c = bits.Add64(x.lo, q.lo, 0)
 	x.hi, _ = bits.Add64(x.hi, q.hi, c)
 	x = uint128{x.lo>>1 | x.hi<<63, x.hi >> 1}
-	for mulWide(x, x).cmp(n) > 0 {
+	sq := sqrWide(x)
+	// Decrement x while x² > n using (x-1)² = x² - 2x + 1.
+	for sq.cmp(n) > 0 {
+		// delta = 2x - 1
 		var b uint64
 		x.lo, b = bits.Sub64(x.lo, 1, 0)
 		x.hi -= b
+		// (x_new + 1)² - x_new² = 2*x_new + 1
+		d0 := x.lo<<1 | 1
+		d1 := x.hi<<1 | x.lo>>63
+		d2 := x.hi >> 63
+		sq = subWide(sq, wide256{d0, d1, d2, 0})
 	}
+	rem := subWide(n, sq)
+	// Increment x while n - x² >= 2x + 1, i.e., (x+1)² <= n.
 	for {
-		next := x
-		next.lo, c = bits.Add64(next.lo, 1, 0)
-		next.hi += c
-		if mulWide(next, next).cmp(n) > 0 {
-			return x, true
+		d0 := x.lo<<1 | 1
+		d1 := x.hi<<1 | x.lo>>63
+		d2 := x.hi >> 63
+		step := wide256{d0, d1, d2, 0}
+		if rem.cmp(step) < 0 {
+			return x, rem, true
 		}
-		x = next
+		rem = subWide(rem, step)
+		x.lo, c = bits.Add64(x.lo, 1, 0)
+		x.hi += c
 	}
 }
 

@@ -1142,3 +1142,78 @@ func TestFMAReductionBelowInt32(t *testing.T) {
 		t.Fatalf("got coefficient=%s exponent=%d negative=%v conditions=%v err=%v; want 1E%d %v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err, int64(math.MinInt32), want)
 	}
 }
+
+// TestFMAExactFastMatchesTerms pins fmaExactFast (unbudgeted precision-0 FMA)
+// to fmaTerms across zero factors, same/opposite signs, equal/unequal
+// exponents, 1-word and 2-word products, overflow to slow limbs, and extreme
+// exponents.
+func TestFMAExactFastMatchesTerms(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261206, 6))
+	exps := []int32{0, -2, -6, 3, -19, 19, math.MinInt32 + 5, math.MaxInt32 - 5}
+	randWord := func() uint64 {
+		switch rng.IntN(4) {
+		case 0:
+			return 0
+		case 1:
+			return math.MaxUint64
+		case 2:
+			return uint64(rng.IntN(100000))
+		default:
+			return rng.Uint64() >> uint(rng.IntN(64))
+		}
+	}
+	var fusedSameSign, overflowSlow, rangeErrs int
+	for i := range 8000 {
+		ex, ey := exps[rng.IntN(len(exps))], exps[rng.IntN(len(exps))]
+		if i%3 != 0 {
+			ex, ey = int32(rng.IntN(21)-10), int32(rng.IntN(21)-10)
+		}
+		e := int64(ex) + int64(ey)
+		ez64 := min(max(e, math.MinInt32), math.MaxInt32)
+		if i%2 == 0 {
+			ez64 = min(max(ez64+int64(rng.IntN(41)-20), math.MinInt32), math.MaxInt32)
+		}
+		ez := int32(ez64)
+		x := inlineDecimal(uint128{lo: randWord()}, ex, rng.IntN(2) == 0)
+		y := inlineDecimal(uint128{lo: randWord()}, ey, rng.IntN(2) == 0)
+		var zw uint128
+		if rng.IntN(3) == 0 {
+			zw = uint128{randWord(), randWord()}
+		} else {
+			zw = uint128{lo: randWord()}
+		}
+		z := inlineDecimal(zw, ez, rng.IntN(2) == 0)
+		if i%3 == 1 && !x.isZero() && !y.isZero() && !z.isZero() && e >= math.MinInt32 && e <= math.MaxInt32 {
+			// Bias toward the fused same-sign same-exponent fast branch.
+			z = inlineDecimal(zw, int32(e), x.negative() != y.negative())
+		}
+
+		got, gerr := x.fmaExactFast(y, z)
+		var want Decimal
+		var werr error
+		if e < math.MinInt32 || e > math.MaxInt32 {
+			want, werr = arithmeticFailure("FMAWithContext", ErrExponentRange)
+		} else {
+			want, werr = x.fmaTerms(y, z, e, limits{}, "FMAWithContext")
+		}
+		if (gerr == nil) != (werr == nil) || gerr != nil && gerr.Error() != werr.Error() {
+			t.Fatalf("i=%d: fmaExactFast err=%v, fmaTerms err=%v", i, gerr, werr)
+		}
+		if gerr != nil {
+			rangeErrs++
+			continue
+		}
+		if !got.Equal(want) || got.exponent() != want.exponent() || got.negative() != want.negative() || (got.slow == nil) != (want.slow == nil) {
+			t.Fatalf("i=%d: fmaExactFast=%s (exp %d neg=%v), fmaTerms=%s (exp %d neg=%v)",
+				i, got, got.exponent(), got.negative(), want, want.exponent(), want.negative())
+		}
+		if got.slow != nil {
+			overflowSlow++
+		} else if !x.isZero() && !y.isZero() && !z.isZero() && int64(z.exponent()) == e && z.negative() == (x.negative() != y.negative()) {
+			fusedSameSign++
+		}
+	}
+	if fusedSameSign < 1500 || overflowSlow < 100 || rangeErrs < 100 {
+		t.Fatalf("vacuous coverage: fusedSameSign=%d overflowSlow=%d rangeErrs=%d", fusedSameSign, overflowSlow, rangeErrs)
+	}
+}

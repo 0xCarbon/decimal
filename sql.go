@@ -113,6 +113,29 @@ func (n NullDecimal) Value() (driver.Value, error) {
 // it under the budget.
 func scanValue(src any, budget Budget, op string) (Decimal, error) {
 	switch s := src.(type) {
+	case string:
+		return scanText(s, budget, op)
+	case []byte:
+		return scanText(s, budget, op)
+	case int64:
+		return scanInteger(s < 0, int64Magnitude(s), budget, op)
+	case SQLDecimal:
+		if budget == (Budget{}) {
+			return s.Decimal, nil
+		}
+		return scanDecomposer(s, budget, op)
+	case *SQLDecimal:
+		if s == nil {
+			return Decimal{}, newError(op, ErrConversionSyntax)
+		}
+		if budget == (Budget{}) {
+			return s.Decimal, nil
+		}
+		return scanDecomposer(s, budget, op)
+	case float64:
+		return scanFloat64(s, budget, op)
+	case float32:
+		return scanFloat64(float64(s), budget, op)
 	case big.Float:
 		return scanBigFloatRefusal(op, false)
 	case *big.Float:
@@ -125,16 +148,6 @@ func scanValue(src any, budget Budget, op string) (Decimal, error) {
 		return scanBigRat(&s, budget, op)
 	case *big.Rat:
 		return scanBigRat(s, budget, op)
-	case string:
-		return scanText(s, budget, op)
-	case []byte:
-		return scanText(s, budget, op)
-	case int64:
-		return scanInteger(s < 0, int64Magnitude(s), budget, op)
-	case float64:
-		return scanFloat64(s, budget, op)
-	case float32:
-		return scanFloat64(float64(s), budget, op)
 	case decimalDecomposer:
 		return scanDecomposer(s, budget, op)
 	default:
@@ -220,7 +233,7 @@ func scanFloat64(f float64, budget Budget, op string) (Decimal, error) {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
 	var buf [binary64Limbs]uint32
-	limbs, exponent := expandDyadic(&buf, m, e)
+	limbs, exponent, _ := expandDyadicPoint(&buf, m, e)
 	if !admitted(budget.MaxDigits, limbsDigits(limbs), true) {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}

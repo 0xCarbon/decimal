@@ -1251,3 +1251,38 @@ func TestFromFloat64InlineMatchesGeneral(t *testing.T) {
 		t.Fatalf("vacuous path coverage: %d integers, %d taken, %d inexact, %d ties", integers, taken, inexact, ties)
 	}
 }
+
+// TestFromFloat64DirectMatchesUnmarshal pins the direct strconv-to-inline
+// parser and inlineScale path in FromFloat64 across powers of ten spanning
+// subnormal, fractional, 1..38-digit inline scale, and >38-digit slow pad.
+func TestFromFloat64DirectMatchesUnmarshal(t *testing.T) {
+	var scaledInline, scaledSlow int
+	for exp := -323; exp <= 308; exp++ {
+		for _, mant := range []string{"1", "1.5", "1.2345678901234567", "9.999999999999998"} {
+			for _, sign := range []string{"", "-"} {
+				s := fmt.Sprintf("%s%se%d", sign, mant, exp)
+				f, err := strconv.ParseFloat(s, 64)
+				if err != nil || math.IsInf(f, 0) || f == 0 {
+					continue
+				}
+				got, gerr := FromFloat64(f)
+				var buf [32]byte
+				var want Decimal
+				werr := want.UnmarshalText(strconv.AppendFloat(buf[:0], f, 'e', -1, 64))
+				if werr == nil && want.exponent() > 0 {
+					want, _, werr = want.Quantize(0, Exact)
+				}
+				requireSameOutcome(t, "FromFloat64", s, got, 0, gerr, want, 0, werr)
+				if gerr == nil && exp >= 16 && exp <= 38 && got.slow == nil {
+					scaledInline++
+				}
+				if gerr == nil && got.slow != nil {
+					scaledSlow++
+				}
+			}
+		}
+	}
+	if scaledInline < 100 || scaledSlow < 1000 {
+		t.Fatalf("vacuous coverage: scaledInline=%d scaledSlow=%d", scaledInline, scaledSlow)
+	}
+}

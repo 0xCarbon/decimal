@@ -587,8 +587,9 @@ func (ev *evaluator) cut(dst []uint32, x evalNum, t int64) ([]uint32, divHalf) {
 			return nil, divExactClass
 		}
 		v := x.view()
+		s := newShiftStream(&v, uint64(shift))
 		for i := range c {
-			dst[i] = alignedLimb(&v, uint64(shift), uint64(i))
+			dst[i] = s.next(uint64(i))
 		}
 		dst[c] = 0
 		return dst[:c], divExactClass

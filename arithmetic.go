@@ -672,17 +672,112 @@ func addSubFinish(p *addSubPlan, a, b *addTerm, budget limits, op string) (Decim
 	return publishOwned(out, e, p.negative), nil
 }
 
-func fillAddSub(out []uint32, a *coefficientView, sa uint64, b *coefficientView, sb uint64, add, greaterA bool) {
-	var carry uint64
-	for i := range out {
-		ad := uint64(alignedLimb(a, sa, uint64(i)))
-		bd := uint64(alignedLimb(b, sb, uint64(i)))
-		if add {
-			sum := ad + bd + carry
-			out[i] = uint32(sum % decimalLimbBase)
-			carry = sum / decimalLimbBase
-			continue
+// shiftStream yields base-10^9 limbs of a*10^shift in ascending index order
+// using constant /1e9 division instead of alignedLimb's variable DIVQ.
+type shiftStream struct {
+	limbs []uint32
+	whole uint64
+	mul   uint64 // 10^(shift%9) when shift%9 != 0; 0 otherwise
+	carry uint32
+}
+
+func newShiftStream(v *coefficientView, shift uint64) shiftStream {
+	var mul uint64
+	if rem := shift % 9; rem != 0 {
+		mul = uint64(decimalPowers[rem])
+	}
+	return shiftStream{limbs: v.limbs(), whole: shift / 9, mul: mul}
+}
+
+func (s *shiftStream) next(i uint64) uint32 {
+	if i < s.whole {
+		return 0
+	}
+	idx := i - s.whole
+	if s.mul == 0 {
+		if idx < uint64(len(s.limbs)) {
+			return s.limbs[idx]
 		}
+		return 0
+	}
+	var lo, nextCarry uint32
+	if idx < uint64(len(s.limbs)) {
+		p := uint64(s.limbs[idx]) * s.mul
+		hi := p / decimalLimbBase
+		lo = uint32(p - hi*decimalLimbBase)
+		nextCarry = uint32(hi)
+	}
+	res := lo + s.carry
+	s.carry = nextCarry
+	return res
+}
+
+func fillAddSub(out []uint32, a *coefficientView, sa uint64, b *coefficientView, sb uint64, add, greaterA bool) {
+	if sa == 0 && sb == 0 {
+		as, bs := a.limbs(), b.limbs()
+		if add {
+			var carry uint64
+			for i := range out {
+				var ad, bd uint64
+				if i < len(as) {
+					ad = uint64(as[i])
+				}
+				if i < len(bs) {
+					bd = uint64(bs[i])
+				}
+				sum := ad + bd + carry
+				if sum >= decimalLimbBase {
+					sum -= decimalLimbBase
+					carry = 1
+				} else {
+					carry = 0
+				}
+				out[i] = uint32(sum)
+			}
+			return
+		}
+		hi, lo := as, bs
+		if !greaterA {
+			hi, lo = bs, as
+		}
+		var borrow uint64
+		for i := range out {
+			var h, l uint64
+			if i < len(hi) {
+				h = uint64(hi[i])
+			}
+			if i < len(lo) {
+				l = uint64(lo[i])
+			}
+			if h < l+borrow {
+				out[i] = uint32(h + decimalLimbBase - l - borrow)
+				borrow = 1
+			} else {
+				out[i] = uint32(h - l - borrow)
+				borrow = 0
+			}
+		}
+		return
+	}
+	as := newShiftStream(a, sa)
+	bs := newShiftStream(b, sb)
+	var carry uint64
+	if add {
+		for i := range out {
+			sum := uint64(as.next(uint64(i))) + uint64(bs.next(uint64(i))) + carry
+			if sum >= decimalLimbBase {
+				sum -= decimalLimbBase
+				carry = 1
+			} else {
+				carry = 0
+			}
+			out[i] = uint32(sum)
+		}
+		return
+	}
+	for i := range out {
+		ad := uint64(as.next(uint64(i)))
+		bd := uint64(bs.next(uint64(i)))
 		high, low := ad, bd
 		if !greaterA {
 			high, low = low, high

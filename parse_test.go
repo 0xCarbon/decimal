@@ -1235,7 +1235,8 @@ type parseInlinePins struct {
 func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePins) {
 	want := parseOracle(s, budget)
 	pins.cases++
-	_, _, _, significant, inline := parseInline(s)
+	c, _, _, inline := parseInline(s)
+	significant := wordDigits(c)
 	fast := inline && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) &&
 		(budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits)
 	switch {
@@ -1815,5 +1816,98 @@ func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
 	}
 	if taken < 25000 || errs < 250 || plain < 12000 {
 		t.Fatalf("vacuous path coverage: %d taken, %d errors, %d plain", taken, errs, plain)
+	}
+}
+
+// TestParseRoundedInlineMatchesGeneral pins parsedDigits.roundInline to the
+// general retainedDigits + finishContext path for literals longer than 38
+// digits rounded to inline context precisions 1..38.
+func TestParseRoundedInlineMatchesGeneral(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261206, 4))
+	modes := []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
+	var hits, deferred, carries int
+	for i := range 6000 {
+		n := 39 + rng.IntN(120)
+		var sb strings.Builder
+		if rng.IntN(2) == 0 {
+			sb.WriteByte('-')
+		}
+		if rng.IntN(4) == 0 {
+			sb.WriteString("000")
+		}
+		dot := rng.IntN(n + 1)
+		for j := range n {
+			if j == dot {
+				sb.WriteByte('.')
+			}
+			switch i % 8 {
+			case 0:
+				sb.WriteByte('9')
+			case 1:
+				if j == 0 {
+					sb.WriteByte('1')
+				} else if j == n-1 {
+					sb.WriteByte('5')
+				} else {
+					sb.WriteByte('0')
+				}
+			default:
+				if j == 0 {
+					sb.WriteByte(byte('1' + rng.IntN(9)))
+				} else {
+					sb.WriteByte(byte('0' + rng.IntN(10)))
+				}
+			}
+		}
+		if rng.IntN(3) == 0 {
+			fmt.Fprintf(&sb, "e%+d", rng.IntN(401)-200)
+		}
+		s := sb.String()
+		p := uint32(1 + rng.IntN(38))
+		mode := modes[rng.IntN(len(modes))]
+		var guards *ExponentGuards
+		if rng.IntN(3) == 0 {
+			emin := int32(rng.IntN(201) - 100)
+			guards = &ExponentGuards{Emin: emin, Emax: emin + int32(rng.IntN(200))}
+		}
+		ctx := contextTestContext(t, p, mode, guards, 0)
+		src, err := scanRoundingSource(s, textLimits{}, "ParseWithContext")
+		if err != nil {
+			t.Fatalf("scanRoundingSource(%q): %v", s, err)
+		}
+		e := src.parts.exponent
+		tPrime := e + int64(src.digits) - int64(p)
+		if ctx.guarded {
+			etiny := int64(ctx.guards.Emin) - (int64(p) - 1)
+			tPrime = max(tPrime, etiny)
+		}
+		if tPrime >= math.MinInt32 && tPrime <= math.MaxInt32 &&
+			(!ctx.guarded || e+int64(src.digits)-1 >= int64(ctx.guards.Emin) && e+int64(src.digits)-1 <= int64(ctx.guards.Emax)) {
+			if _, _, ok := src.roundInline(&ctx, tPrime); ok {
+				hits++
+			} else {
+				deferred++
+			}
+		} else {
+			deferred++
+		}
+		got, gc, gerr := ParseWithContext(s, ctx)
+		exact, perr := Parse(s)
+		if perr != nil {
+			t.Fatalf("Parse(%q): %v", s, perr)
+		}
+		want, wc, werr := exact.RoundToPrecisionWithContext(ctx)
+		if (gerr == nil) != (werr == nil) {
+			t.Fatalf("i=%d p=%d mode=%v: ParseWithContext err %v, Parse+Round err %v", i, p, mode, gerr, werr)
+		}
+		if gerr == nil && (!got.Equal(want) || got.exponent() != want.exponent() || got.negative() != want.negative() || gc != wc) {
+			t.Fatalf("i=%d p=%d mode=%v: got (%s, %v), want (%s, %v)", i, p, mode, got, gc, want, wc)
+		}
+		if gerr == nil && i%8 == 0 && gc&Increased != 0 {
+			carries++
+		}
+	}
+	if hits < 1500 || deferred < 400 || carries < 50 {
+		t.Fatalf("vacuous coverage: hits=%d deferred=%d carries=%d", hits, deferred, carries)
 	}
 }

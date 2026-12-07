@@ -36,7 +36,7 @@ func (d Decimal) Text(maxBytes uint64) (string, error) {
 // at most inlineTextMax bytes, far below any real address limit.
 func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 	if d.slow == nil {
-		if e := int64(d.exponent()); d.words.hi == 0 && e <= 0 && -e <= int64(wordDigits(d.words.lo))+5 {
+		if e := int64(d.exponent()); d.words.hi == 0 && e <= 0 && (-e <= 6 || -e <= int64(wordDigits(d.words.lo))+5) {
 			// One-word plain text is emitted right-aligned in a stack
 			// buffer without a size plan: at most a sign, 20
 			// digits, a point and 5 leading fraction zeros. The refusal
@@ -48,26 +48,32 @@ func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 			}
 			return string(b[i:]), nil
 		}
-		// Inline: size exactly, emit once into the stack buffer and convert
-		// once.
-		var buf [inlineTextMax]byte
-		if d.words.hi == 0 {
-			n := wordDigits(d.words.lo)
-			size := d.inlineTextSize(n)
-			if maxBytes != 0 && uint64(size) > maxBytes {
-				return "", newError("Text", ErrInsufficientStorage)
-			}
-			d.emitWordText(buf[:size], n)
-			return string(buf[:size]), nil
-		}
-		c := splitWide(d.words)
-		size := d.inlineTextSize(c.n)
+		return d.textInlineOther(maxBytes)
+	}
+	return d.textSlow(maxBytes, addressLimit)
+}
+
+func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
+	var buf [inlineTextMax]byte
+	if d.words.hi == 0 {
+		n := wordDigits(d.words.lo)
+		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
 			return "", newError("Text", ErrInsufficientStorage)
 		}
-		d.emitWideText(buf[:size], c)
+		d.emitWordText(buf[:size], n)
 		return string(buf[:size]), nil
 	}
+	c := splitWide(d.words)
+	size := d.inlineTextSize(c.n)
+	if maxBytes != 0 && uint64(size) > maxBytes {
+		return "", newError("Text", ErrInsufficientStorage)
+	}
+	d.emitWideText(buf[:size], c)
+	return string(buf[:size]), nil
+}
+
+func (d Decimal) textSlow(maxBytes, addressLimit uint64) (string, error) {
 	layout, err := d.slowTextLayout(maxBytes, addressLimit)
 	if err != nil {
 		return "", err
@@ -401,20 +407,37 @@ func plainTextSize(n, frac int) int {
 func emitInlinePlain(dst []byte, w uint64, frac int, negative bool) int {
 	i := len(dst)
 	if frac > 0 {
-		for ; frac >= 2; frac -= 2 {
-			q, r := w/100, w%100
-			i -= 2
-			dst[i], dst[i+1] = twoDigits[2*r], twoDigits[2*r+1]
+		if frac == 2 {
+			q := w / 100
+			r := (w - q*100) * 2
+			dst[i-1] = twoDigits[r+1]
+			dst[i-2] = twoDigits[r]
+			dst[i-3] = '.'
+			i -= 3
 			w = q
-		}
-		if frac == 1 {
-			q := w / 10
+		} else {
+			for ; frac >= 8; frac -= 8 {
+				q := w / 1e8
+				emitEight(dst, i, uint32(w-q*1e8))
+				i -= 8
+				w = q
+			}
+			for ; frac >= 2; frac -= 2 {
+				q := w / 100
+				r := (w - q*100) * 2
+				i -= 2
+				dst[i], dst[i+1] = twoDigits[r], twoDigits[r+1]
+				w = q
+			}
+			if frac == 1 {
+				q := w / 10
+				i--
+				dst[i] = byte('0' + w - q*10)
+				w = q
+			}
 			i--
-			dst[i] = byte('0' + w - q*10)
-			w = q
+			dst[i] = '.'
 		}
-		i--
-		dst[i] = '.'
 	}
 	i = emitWord(dst, i, w)
 	if negative {
@@ -483,14 +506,16 @@ func emitWord(dst []byte, end int, w uint64) int {
 	}
 	v := uint32(w)
 	for v >= 100 {
-		q, r := v/100, v%100
+		q := v / 100
+		r := (v - q*100) * 2
 		i -= 2
-		dst[i], dst[i+1] = twoDigits[2*r], twoDigits[2*r+1]
+		dst[i], dst[i+1] = twoDigits[r], twoDigits[r+1]
 		v = q
 	}
 	if v >= 10 {
+		r := v * 2
 		i -= 2
-		dst[i], dst[i+1] = twoDigits[2*v], twoDigits[2*v+1]
+		dst[i], dst[i+1] = twoDigits[r], twoDigits[r+1]
 		return i
 	}
 	i--
@@ -504,13 +529,13 @@ func emitWord(dst []byte, end int, w uint64) int {
 // bytes, dividing by 100 and 10 with exact multiply-shift reciprocals
 // (x×10486>>20 = x/100 below 10^4, x×103>>10 = x/10 below 100).
 func emitEight(dst []byte, end int, v uint32) {
-	hi, lo := v/10000, v%10000
-	x := uint64(hi) | uint64(lo)<<32
+	hi := v / 10000
+	x := uint64(hi) | uint64(v-hi*10000)<<32
 	q := x * 10486 >> 20 & 0x0000007f_0000007f
 	y := q | (x-q*100)<<16
 	t := y * 103 >> 10 & 0x000f_000f_000f_000f
 	z := t | (y-t*10)<<8
-	binary.LittleEndian.PutUint64(dst[end-8:end], z|0x3030_3030_3030_3030)
+	binary.LittleEndian.PutUint64(dst[end-8:], z|0x3030_3030_3030_3030)
 }
 
 // emitNine writes a base-10^9 limb as exactly nine digits ending just

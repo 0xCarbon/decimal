@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"math/bits"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,11 +31,15 @@ func (d Decimal) Fixed(fractionalDigits uint64) (string, error) {
 	if text, ok := d.fixedTiesToEven(fractionalDigits); ok {
 		return text, nil
 	}
+	return d.fixedFallback(fractionalDigits, TiesToEven, displayLimits{}, DisplayOptions{}, "Fixed")
+}
+
+func (d Decimal) fixedFallback(fractionalDigits uint64, mode RoundingMode, budget displayLimits, options DisplayOptions, op string) (string, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, TiesToEven, displayLimits{}); ok {
+	if i, ok := d.fixedInline(&buf, fractionalDigits, mode, budget); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayFixed, fractionalDigits, DisplayOptions{}, "Fixed")
+	return d.display(displayFixed, fractionalDigits, options, op)
 }
 
 // FixedWithOptions renders a fixed number of decimal places with the selected
@@ -135,10 +138,11 @@ func (d Decimal) fixedTiesToEvenRound(places uint64) (q uint64, negative, ok boo
 	case shift < -19:
 		return 0, false, false
 	default:
-		divisor := pow10Words[-shift]
-		q = w / divisor
+		cut := int(-shift)
+		var r uint64
+		q, r = divPow10Word(w, cut)
 		// divisor is even, so half is exact and q+1 cannot overflow.
-		if r, half := w-q*divisor, divisor/2; r > half || r == half && q&1 == 1 {
+		if half := pow10Words[cut] >> 1; r > half || r == half && q&1 == 1 {
 			q++
 		}
 	}
@@ -237,11 +241,15 @@ func (d Decimal) Scientific(significantDigits uint64) (string, error) {
 	if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok {
 		return string(buf[i:]), nil
 	}
+	return d.scientificFallback(significantDigits, TiesToEven, displayLimits{}, DisplayOptions{}, "Scientific")
+}
+
+func (d Decimal) scientificFallback(significantDigits uint64, mode RoundingMode, budget displayLimits, options DisplayOptions, op string) (string, error) {
 	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, TiesToEven, displayLimits{}); ok {
+	if i, ok := d.scientificInline(&wide, significantDigits, mode, budget); ok {
 		return string(wide[i:]), nil
 	}
-	return d.display(displayScientific, significantDigits, DisplayOptions{}, "Scientific")
+	return d.display(displayScientific, significantDigits, options, op)
 }
 
 // ScientificWithOptions renders significantDigits coefficient digits with
@@ -288,11 +296,11 @@ func (d Decimal) scientificTiesToEven(buf *[scientificInlineMax]byte, places uin
 		if n <= int(places) {
 			w *= pow10Words[int(places)-n]
 		} else {
-			divisor := pow10Words[n-int(places)]
-			q := w / divisor
-			if r, half := w-q*divisor, divisor/2; r > half || r == half && q&1 == 1 {
+			cut := n - int(places)
+			q, r := divPow10Word(w, cut)
+			if half := pow10Words[cut] >> 1; r > half || r == half && q&1 == 1 {
 				if q++; q == pow10Words[places] {
-					q /= 10
+					q = pow10Words[places-1]
 					x++
 				}
 			}
@@ -567,8 +575,7 @@ func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, opti
 // length within the target's largest object. Beyond it an allocation
 // panics instead of failing.
 func displayLimit() uint64 {
-	maxObject, _, _ := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	return min(maxObject, uint64(math.MaxInt))
+	return min(runtimeBigIntTarget.maxObjectBytes, uint64(math.MaxInt))
 }
 
 func (d Decimal) planDisplay(kind displayKind, places uint64, options DisplayOptions, op string) (displayPlan, error) {

@@ -338,3 +338,58 @@ func BenchmarkMultiplyKernels(b *testing.B) {
 		}
 	}
 }
+
+// TestPairedMultiplyKaratsubaTiers pins every tier of fillMultiplyPaired
+// (combaPairs18 <=8 and 9..18 pairs, fillMultiplyKaratsuba64Square/Rect
+// 19..64 pairs, fillMultiplyWideSquare/Rect 65..512 pairs, and the >512-pair
+// streaming fallback) to fillMultiplyScalar and math/big across exact
+// boundary limb counts, odd/even lengths, rectangular shapes and all-nines.
+func TestPairedMultiplyKaratsubaTiers(t *testing.T) {
+	r := randv2.New(randv2.NewPCG(20261206, 7))
+	makeLimbs := func(n int, allNines bool) []uint32 {
+		s := make([]uint32, n)
+		for i := range s {
+			if allNines {
+				s[i] = uint32(decimalLimbBase - 1)
+			} else {
+				s[i] = uint32(r.Uint64N(decimalLimbBase))
+			}
+		}
+		if s[n-1] == 0 {
+			s[n-1] = 1
+		}
+		return s
+	}
+	shapes := [][2]int{
+		// Tier 1: <=8 pairs (<=16 limbs)
+		{15, 15}, {16, 16}, {16, 15},
+		// Tier 2: 9..18 pairs (17..36 limbs) -> combaPairs18
+		{17, 17}, {18, 17}, {34, 34}, {35, 36}, {36, 36},
+		// Tier 3: 19..64 pairs (37..128 limbs) -> Karatsuba64 square & rect, plus <18 rect
+		{37, 37}, {38, 38}, {37, 55}, {55, 37}, {60, 90}, {112, 6}, {112, 2}, {112, 112}, {127, 128}, {128, 128},
+		// Tier 4: 65..512 pairs (129..1024 limbs) -> Wide square & rect, plus <18 rect
+		{129, 129}, {130, 129}, {200, 200}, {150, 310}, {310, 150}, {300, 10}, {500, 500}, {1000, 1000}, {1024, 1024},
+		// Tier 5: >512 pairs (>1024 limbs) -> streaming fallback
+		{1025, 1025}, {1025, 100},
+	}
+	for _, shape := range shapes {
+		for _, allNines := range []bool{false, true} {
+			as, bs := makeLimbs(shape[0], allNines), makeLimbs(shape[1], allNines)
+			a, b := limbView(as, false), limbView(bs, false)
+			n := len(as) + len(bs)
+			paired, scalar := make([]uint32, n), make([]uint32, n)
+			if !fillMultiplyPaired(paired, &a, &b) || !fillMultiplyScalar(scalar, &a, &b) {
+				t.Fatalf("%dx%d (nines=%v): kernel returned false", shape[0], shape[1], allNines)
+			}
+			if !slices.Equal(paired, scalar) {
+				t.Fatalf("%dx%d (nines=%v): paired differs from scalar", shape[0], shape[1], allNines)
+			}
+			if max(shape[0], shape[1]) <= 200 {
+				want, ok := limbsFromBig(new(big.Int).Mul(bigFromLimbs(as), bigFromLimbs(bs)), n)
+				if !ok || !slices.Equal(paired, want) {
+					t.Fatalf("%dx%d (nines=%v): paired differs from math/big", shape[0], shape[1], allNines)
+				}
+			}
+		}
+	}
+}
