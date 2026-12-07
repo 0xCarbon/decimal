@@ -199,44 +199,44 @@ first checks its results against a `math/big` oracle; a library that
 cannot produce the oracle's result for a workload is excluded from that
 row rather than timed.
 
-The table gives medians of 10 interleaved rounds (AMD Ryzen 9 5900XT, two
-pinned cores of a shared host, Go 1.27.1 linux/amd64, built with
-`GOEXPERIMENT=simd`, 2026-11-11). Speedup is the fastest incumbent's time
-divided by `decimal`'s time, using the medians shown (above 1.00x is
-faster).
+The table gives medians of 10 interleaved rounds (`decimal` v1.0.1, AMD
+Ryzen 9 5900XT, two pinned cores of a shared host, Go 1.27.1 linux/amd64,
+built with `GOEXPERIMENT=simd`, 2026-12-07). Speedup is the fastest
+incumbent's time divided by `decimal`'s time, using the medians shown
+(above 1.00x is faster).
 
 | family | workload | fastest incumbent | `decimal` time | incumbent time | speedup |
 | --- | --- | --- | ---: | ---: | ---: |
-| F1 parse | `"1234.56"` | govalues | 11.4 ns | 22.7 ns | 1.99x |
-|  | 19-digit integer | govalues | 13.1 ns | 53.0 ns | 4.06x |
-|  | 40 digits | shopspring | 61.8 ns | 342 ns | 5.54x |
-|  | exponent form | shopspring | 12.7 ns | 60.5 ns | 4.75x |
-| F2 aggregate | 1000 exact mixed-scale additions | govalues | 4.78 µs | 8.11 µs | 1.69x |
-| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.51 µs | 13.1 µs | 3.74x |
-| F4 format | plain | govalues | 17.9 ns | 19.5 ns | 1.09x |
-|  | fixed, 2 places | govalues | 24.5 ns | 24.6 ns | 1.00x |
-|  | scientific | apd | 27.3 ns | 121 ns | 4.44x |
-| F5 map key | 1024 string keys | govalues | 118 µs | 147 µs | 1.25x |
-| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.52 ns | 21.2 ns | 4.69x |
-|  | multiply, 19 digits | ericlagergren | 3.66 ns | 22.3 ns | 6.07x |
-|  | divide to 2 places | shopspring | 13.9 ns | 153 ns | 11.05x |
-|  | divide by 4 | shopspring | 13.3 ns | 101 ns | 7.58x |
-|  | compare | shopspring | 2.78 ns | 5.58 ns | 2.01x |
-| F7 JSON | encode + decode, bare number | govalues | 43.9 ns | 52.1 ns | 1.19x |
-|  | encode + decode, quoted number | govalues | 39.7 ns | 52.0 ns | 1.31x |
-| F8 `database/sql` | Valuer + Scan | govalues | 752 ns | 753 ns | 1.00x |
-|  | `SQLDecimal` compose | apd | 585 ns | 618 ns | 1.06x |
-|  | `NullDecimal` round trip | govalues | 718 ns | 716 ns | 1.00x |
+| F1 parse | `"1234.56"` | govalues | 10.6 ns | 22.7 ns | 2.14x |
+|  | 19-digit integer | govalues | 12.2 ns | 51.6 ns | 4.23x |
+|  | 40 digits | shopspring | 70.5 ns | 376 ns | 5.33x |
+|  | exponent form | shopspring | 12.0 ns | 58.5 ns | 4.88x |
+| F2 aggregate | 1000 exact mixed-scale additions | govalues | 4.97 µs | 8.21 µs | 1.65x |
+| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.68 µs | 13.8 µs | 3.75x |
+| F4 format | plain | govalues | 19.1 ns | 20.6 ns | 1.08x |
+|  | fixed, 2 places | govalues | 31.0 ns | 24.7 ns | 0.80x |
+|  | scientific | apd | 29.9 ns | 127 ns | 4.25x |
+| F5 map key | 1024 string keys | govalues | 125 µs | 147 µs | 1.18x |
+| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.72 ns | 22.5 ns | 4.77x |
+|  | multiply, 19 digits | ericlagergren | 4.25 ns | 23.6 ns | 5.55x |
+|  | divide to 2 places | shopspring | 12.7 ns | 172 ns | 13.54x |
+|  | divide by 4 | shopspring | 9.56 ns | 115 ns | 12.03x |
+|  | compare | shopspring | 2.67 ns | 6.27 ns | 2.35x |
+| F7 JSON | encode + decode, bare number | govalues | 42.9 ns | 59.9 ns | 1.40x |
+|  | encode + decode, quoted number | govalues | 40.2 ns | 59.6 ns | 1.48x |
+| F8 `database/sql` | Valuer + Scan | govalues | 800 ns | 792 ns | 0.99x |
+|  | `SQLDecimal` compose | apd | 644 ns | 660 ns | 1.02x |
+|  | `NullDecimal` round trip | govalues | 776 ns | 754 ns | 0.97x |
 
-The speedups of F1 to F3, F4 plain and scientific, and F5 to F7 are
-significant (Mann–Whitney, p < 0.001), and in those rows `decimal`
-allocates no more than the best incumbent, usually nothing. In F4 fixed and
-in the F8 Valuer + Scan and `NullDecimal` rows the samples of `decimal` and
-of the fastest incumbent overlap: treat those rows as ties. F8 is the one
-family where `decimal` uses more memory: a `Decimal` is 32 bytes, so the
-`driver.Value` round trip and the value-shaped `SQLDecimal`/`NullDecimal`
-wrappers move 28–48 more bytes per row (and one more allocation in
-compose, where the time is 6% shorter), which the database round trip
+The speedups of F1 to F3, F4 scientific, and F5 to F7 are significant
+(Mann–Whitney, p < 0.001; F4 plain is p = 0.005), and in those rows
+`decimal` allocates no more than the best incumbent, usually nothing. In F4
+fixed, govalues is faster by the margin shown (p < 0.001). In F8 the
+samples of `decimal` and of the fastest incumbent overlap (p > 0.1): treat
+those rows as ties. F8 is the one family where `decimal` uses more memory:
+a `Decimal` is 32 bytes, so the `driver.Value` round trip and the
+value-shaped `SQLDecimal`/`NullDecimal` wrappers move 28–48 more bytes per
+row (and one more allocation in compose), which the database round trip
 itself dwarfs.
 
 To reproduce:
