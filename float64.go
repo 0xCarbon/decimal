@@ -89,17 +89,61 @@ func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []u
 	// below 2^34, so it stays below 2^64.
 	width := end - start
 	n := width + nf
+	products = uint64(width * nf)
 	var carry uint64
-	for i := range n {
-		column := carry
+	if width == 1 {
+		v := uint64(float64DyadicLimbs[start])
 		for k := range nf {
-			if p := i - k; p >= 0 && p < width {
-				column += uint64(float64DyadicLimbs[start+p]) * factor[k]
-				products++
-			}
+			col := carry + v*factor[k]
+			carry = col / decimalLimbBase
+			buf[k] = uint32(col - carry*decimalLimbBase)
 		}
-		buf[i] = uint32(column % decimalLimbBase)
-		carry = column / decimalLimbBase
+		buf[nf] = uint32(carry)
+	} else {
+		switch nf {
+		case 1:
+			f0 := factor[0]
+			for i := range width {
+				col := carry + uint64(float64DyadicLimbs[start+i])*f0
+				carry = col / decimalLimbBase
+				buf[i] = uint32(col - carry*decimalLimbBase)
+			}
+			buf[width] = uint32(carry)
+		case 2:
+			f0, f1 := factor[0], factor[1]
+			col := uint64(float64DyadicLimbs[start]) * f0
+			carry = col / decimalLimbBase
+			buf[0] = uint32(col - carry*decimalLimbBase)
+			for i := 1; i < width; i++ {
+				col = carry + uint64(float64DyadicLimbs[start+i])*f0 + uint64(float64DyadicLimbs[start+i-1])*f1
+				carry = col / decimalLimbBase
+				buf[i] = uint32(col - carry*decimalLimbBase)
+			}
+			col = carry + uint64(float64DyadicLimbs[end-1])*f1
+			carry = col / decimalLimbBase
+			buf[width] = uint32(col - carry*decimalLimbBase)
+			buf[width+1] = uint32(carry)
+		default: // nf == 3
+			f0, f1, f2 := factor[0], factor[1], factor[2]
+			col := uint64(float64DyadicLimbs[start]) * f0
+			carry = col / decimalLimbBase
+			buf[0] = uint32(col - carry*decimalLimbBase)
+			col = carry + uint64(float64DyadicLimbs[start+1])*f0 + uint64(float64DyadicLimbs[start])*f1
+			carry = col / decimalLimbBase
+			buf[1] = uint32(col - carry*decimalLimbBase)
+			for i := 2; i < width; i++ {
+				col = carry + uint64(float64DyadicLimbs[start+i])*f0 + uint64(float64DyadicLimbs[start+i-1])*f1 + uint64(float64DyadicLimbs[start+i-2])*f2
+				carry = col / decimalLimbBase
+				buf[i] = uint32(col - carry*decimalLimbBase)
+			}
+			col = carry + uint64(float64DyadicLimbs[end-1])*f1 + uint64(float64DyadicLimbs[end-2])*f2
+			carry = col / decimalLimbBase
+			buf[width] = uint32(col - carry*decimalLimbBase)
+			col = carry + uint64(float64DyadicLimbs[end-1])*f2
+			carry = col / decimalLimbBase
+			buf[width+1] = uint32(col - carry*decimalLimbBase)
+			buf[width+2] = uint32(carry)
+		}
 	}
 	for n > 0 && buf[n-1] == 0 {
 		n--
@@ -181,19 +225,47 @@ func FromFloat64(f float64) (Decimal, error) {
 		return inlineDecimal(uint128{lo: uint64(a)}, 0, f < 0), nil
 	}
 	var buf [32]byte
-	var d Decimal
-	if err := d.UnmarshalText(strconv.AppendFloat(buf[:0], f, 'e', -1, 64)); err != nil {
-		return Decimal{}, newError(op, ErrConversionSyntax)
+	b := strconv.AppendFloat(buf[:0], f, 'e', -1, 64)
+	neg := f < 0
+	i := 0
+	if neg {
+		i = 1
 	}
-	if d.exponent() > 0 {
-		// At most 309 digits: the pad is exact and bounded.
-		padded, _, err := d.Quantize(0, Exact)
-		if err != nil {
-			return Decimal{}, err
+	c := uint64(b[i] - '0')
+	i++
+	var frac int32
+	if i < len(b) && b[i] == '.' {
+		i++
+		for i < len(b) && b[i] != 'e' {
+			c = c*10 + uint64(b[i]-'0')
+			frac++
+			i++
 		}
-		d = padded
 	}
-	return d, nil
+	i++ // skip 'e'
+	expNeg := b[i] == '-'
+	i++
+	var exp int32
+	for ; i < len(b); i++ {
+		exp = exp*10 + int32(b[i]-'0')
+	}
+	if expNeg {
+		exp = -exp
+	}
+	exp -= frac
+	if exp <= 0 {
+		return inlineDecimal(uint128{lo: c}, exp, neg), nil
+	}
+	if w, ok := inlineScale(uint128{lo: c}, uint64(exp)); ok {
+		return inlineDecimal(w, 0, neg), nil
+	}
+	// At most 309 digits: the pad is exact and bounded.
+	d := inlineDecimal(uint128{lo: c}, exp, neg)
+	padded, _, err := d.Quantize(0, Exact)
+	if err != nil {
+		return Decimal{}, err
+	}
+	return padded, nil
 }
 
 // FromFloat64Exact returns the exact decimal value of a finite f, its full
@@ -211,7 +283,7 @@ func FromFloat64Exact(f float64) (Decimal, error) {
 		return Decimal{}, nil
 	}
 	var buf [binary64Limbs]uint32
-	x, exponent := expandDyadic(&buf, m, e)
+	x, exponent, _ := expandDyadicPoint(&buf, m, e)
 	return divPublish(divOutcome{r: x, exponent: exponent}, negative, 0, limits{}, op)
 }
 
@@ -369,7 +441,7 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		return contextFailure(op, ErrInsufficientStorage)
 	}
 	var buf [binary64Limbs]uint32
-	limbs, x := expandDyadic(&buf, m, e)
+	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	if pad == 0 {
 		r, class := dropDigits(limbs, divExactClass, uint64(t-x))
 		return finishToExponent(r, class, t, 0, negative, mode, charge, budget, op)
@@ -474,7 +546,7 @@ func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand
 	}
 	charge := binary64Passes(e) * binary64Limbs
 	var buf [binary64Limbs]uint32
-	limbs, x := expandDyadic(&buf, m, e)
+	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	if ctx.precision == 0 {
 		result, err := finishExact(limbs, x, uint64(-x), negative, charge, budget, op)
 		return result, 0, err
@@ -878,9 +950,9 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 	}
 	if i >= 0 && digits < 19 {
 		keep := 19 - digits
-		split := pow10Words[9-keep]
-		w = w*pow10Words[keep] + uint64(limbs[i])/split
-		sticky = uint64(limbs[i])%split != 0
+		q, rem := divPow10Word(uint64(limbs[i]), int(9-keep))
+		w = w*pow10Words[keep] + q
+		sticky = rem != 0
 		digits = 19
 		i--
 	}
@@ -1094,36 +1166,35 @@ func float64PowerExact(q int64) bool {
 // multiples of 2^e. exact reports lo equal to the value, which needs both
 // f = 0 and an exact power (5^q < 2^128, q ≥ 0); otherwise both bounds
 // are strict. The width is below 2^−59 of the value.
-func binary64Enclosure(w uint64, sticky bool, t, q int64) (lo, hi [3]uint64, exact bool, e int64) {
+func binary64Enclosure(w uint64, sticky bool, t, q int64) ([3]uint64, [3]uint64, bool, int64) {
 	entry := float64Powers[q-float64TableMin]
 	mhi, mlo := entry[0], entry[1]
-	lo = mul64x128(w, mhi, mlo)
-	e = float64PowerExponent(q) + q + t
+	h0, l0 := bits.Mul64(w, mlo)
+	h1, l1 := bits.Mul64(w, mhi)
+	mid, c := bits.Add64(h0, l1, 0)
+	lo0, lo1, lo2 := l0, mid, h1+c
+	e := float64PowerExponent(q) + q + t
 	exactPower := float64PowerExact(q)
 	if exactPower && !sticky {
-		return lo, lo, true, e
+		return [3]uint64{lo0, lo1, lo2}, [3]uint64{lo0, lo1, lo2}, true, e
 	}
-	if !exactPower { // the table entry is truncated: 5^q < (M + 1)·2^s
+	hi0, hi1, hi2 := lo0, lo1, lo2
+	if !exactPower { // the table entry is truncated: 5^q < (M + 1)·2^s, so w·(M + 1) = lo + w
 		var carry uint64
-		mlo, carry = bits.Add64(mlo, 1, 0)
-		mhi += carry
+		hi0, carry = bits.Add64(hi0, w, 0)
+		hi1, carry = bits.Add64(hi1, 0, carry)
+		hi2 += carry
 	}
-	hi = mul64x128(w, mhi, mlo)
-	if sticky { // f < 1 adds less than one more (M + 1)
+	if sticky { // f < 1 adds less than one more (M + 1) (or M when exact)
 		var carry uint64
-		hi[0], carry = bits.Add64(hi[0], mlo, 0)
-		hi[1], carry = bits.Add64(hi[1], mhi, carry)
-		hi[2] += carry
+		if !exactPower {
+			carry = 1
+		}
+		hi0, carry = bits.Add64(hi0, mlo, carry)
+		hi1, carry = bits.Add64(hi1, mhi, carry)
+		hi2 += carry
 	}
-	return lo, hi, false, e
-}
-
-// mul64x128 returns w·(hi·2^64 + lo) as little-endian words.
-func mul64x128(w, hi, lo uint64) [3]uint64 {
-	h0, l0 := bits.Mul64(w, lo)
-	h1, l1 := bits.Mul64(w, hi)
-	mid, carry := bits.Add64(h0, l1, 0)
-	return [3]uint64{l0, mid, h1 + carry}
+	return [3]uint64{lo0, lo1, lo2}, [3]uint64{hi0, hi1, hi2}, false, e
 }
 
 func bitLen192(x [3]uint64) int {

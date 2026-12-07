@@ -11,6 +11,9 @@ func (d Decimal) Quantize(targetExponent int32, mode RoundingMode) (Decimal, Con
 	if mode > Exact {
 		return quantizeInvalidMode("Quantize")
 	}
+	if d.exponent() == targetExponent {
+		return d, 0, nil
+	}
 	if d.slow == nil && d.words.lo|d.words.hi != 0 {
 		if result, events, refused, ok := inlineQuantize(d, targetExponent, mode); ok {
 			if refused {
@@ -31,6 +34,9 @@ func (d Decimal) QuantizeWithContext(targetExponent int32, ctx Context) (Decimal
 func (d Decimal) RoundToIntegral(mode RoundingMode) (Decimal, Conditions, error) {
 	if mode > Exact {
 		return quantizeInvalidMode("RoundToIntegral")
+	}
+	if d.exponent() == 0 {
+		return d, 0, nil
 	}
 	if d.slow == nil && d.words.lo|d.words.hi != 0 {
 		if result, events, refused, ok := inlineQuantize(d, 0, mode); ok {
@@ -179,23 +185,6 @@ func quantizeAllNines(v *coefficientView, k uint64) bool {
 	return true
 }
 
-func quantizeQuotientLimb(v *coefficientView, k uint64, index int) uint32 {
-	whole, part := k/9, k%9
-	group := whole + uint64(index)
-	if group >= uint64(v.count) {
-		return 0
-	}
-	low := v.limb(int(group))
-	if part == 0 {
-		return low
-	}
-	result := low / decimalPowers[part]
-	if group+1 < uint64(v.count) {
-		result += (v.limb(int(group+1)) % decimalPowers[part]) * decimalPowers[9-part]
-	}
-	return result
-}
-
 func (d Decimal) quantize(target int32, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if d.slow == nil && budget.admits(inlineResultDigits, inlineQuantizeWork) && !d.isZero() && (!ctx.guarded || quantizeTargetStorable(target, &ctx)) {
 		if result, events, refused, ok := inlineQuantize(d, target, ctx.rounding); ok {
@@ -335,8 +324,9 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 	fill := func(out []uint32) {
 		switch {
 		case grow:
+			stream := newShiftStream(&v, uint64(difference))
 			for i := range out {
-				out[i] = alignedLimb(&v, uint64(difference), uint64(i))
+				out[i] = stream.next(uint64(i))
 			}
 		case carryTop:
 			place, remainder := bits.Div64(retained.hi, retained.lo, 9)
@@ -346,18 +336,33 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 				out[0] = 1
 			}
 		default:
-			for i := range out {
-				out[i] = quantizeQuotientLimb(&v, cut, i)
+			whole, part := int(cut/9), cut%9
+			vs := v.limbs()
+			if whole < len(vs) {
+				kept := min(len(out), len(vs)-whole)
+				if part == 0 {
+					copy(out[:kept], vs[whole:whole+kept])
+				} else {
+					scale := uint64(decimalPowers[9-part])
+					prevHi := uint32((uint64(vs[whole]) * scale) / decimalLimbBase)
+					for i := range kept {
+						var nextLo, nextHi uint32
+						if whole+i+1 < len(vs) {
+							p := uint64(vs[whole+i+1]) * scale
+							nextHi = uint32(p / decimalLimbBase)
+							nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
+						}
+						out[i] = prevHi + nextLo
+						prevHi = nextHi
+					}
+				}
 			}
 			if roundUp {
-				carry := uint64(1)
 				for i := range out {
-					sum := uint64(out[i]) + carry
-					out[i] = uint32(sum % decimalLimbBase)
-					carry = sum / decimalLimbBase
-					if carry == 0 {
+					if out[i]++; uint64(out[i]) < decimalLimbBase {
 						break
 					}
+					out[i] = 0
 				}
 			}
 		}

@@ -4511,3 +4511,143 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 		t.Fatalf("vacuous coverage: served %d, refused %d, inexact %d", served, refused, inexact)
 	}
 }
+
+// TestDivPow10Reciprocals pins divPow10Word, divPow10Wide and (*wide256).divPow10
+// against math/big across every k in [1, 19], boundary values (0, 1, 10^k-1,
+// 10^k, MaxUint64, 2^128-1, 2^256-1) and randomized 64/128/256-bit operands.
+func TestDivPow10Reciprocals(t *testing.T) {
+	rng := randv2.New(randv2.NewPCG(20261206, 1))
+	bigFrom128 := func(w uint128) *big.Int {
+		v := new(big.Int).SetUint64(w.hi)
+		v.Lsh(v, 64)
+		return v.Or(v, new(big.Int).SetUint64(w.lo))
+	}
+	bigFrom256 := func(w wide256) *big.Int {
+		v := new(big.Int)
+		for i := 3; i >= 0; i-- {
+			v.Lsh(v, 64)
+			v.Or(v, new(big.Int).SetUint64(w[i]))
+		}
+		return v
+	}
+	for k := 1; k <= 19; k++ {
+		d := pow10Words[k]
+		dBig := new(big.Int).SetUint64(d)
+		wordEdges := []uint64{0, 1, d - 1, d, d + 1, math.MaxUint64 - 1, math.MaxUint64, math.MaxUint64 - d}
+		for _, x := range wordEdges {
+			q, r := divPow10Word(x, k)
+			if q != x/d || r != x%d {
+				t.Fatalf("divPow10Word(%d, %d) = (%d, %d), want (%d, %d)", x, k, q, r, x/d, x%d)
+			}
+		}
+		for range 1000 {
+			x := rng.Uint64() >> uint(rng.IntN(64))
+			q, r := divPow10Word(x, k)
+			if q != x/d || r != x%d {
+				t.Fatalf("divPow10Word(%d, %d) = (%d, %d), want (%d, %d)", x, k, q, r, x/d, x%d)
+			}
+		}
+		wideEdges := []uint128{
+			{0, 0}, {1, 0}, {d - 1, 0}, {d, 0},
+			{math.MaxUint64, 0}, {0, 1}, {d - 1, d - 1}, {0, d},
+			{math.MaxUint64, math.MaxUint64},
+		}
+		checkWide := func(w uint128) {
+			t.Helper()
+			q, r := divPow10Wide(w, k)
+			wantQ, wantR := new(big.Int).QuoRem(bigFrom128(w), dBig, new(big.Int))
+			if bigFrom128(q).Cmp(wantQ) != 0 || r != wantR.Uint64() {
+				t.Fatalf("divPow10Wide(%x, %d) = (%x, %d), want (%s, %s)", w, k, q, r, wantQ.Text(16), wantR.String())
+			}
+		}
+		for _, w := range wideEdges {
+			checkWide(w)
+		}
+		for range 500 {
+			checkWide(uint128{rng.Uint64(), rng.Uint64() >> uint(rng.IntN(64))})
+		}
+		w256Edges := []wide256{
+			{}, {1, 0, 0, 0}, {d, 0, 0, 0}, {0, 0, 0, 1},
+			{math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64},
+			{0, 0, d, 0}, {d - 1, math.MaxUint64, 0, d},
+		}
+		check256 := func(w wide256) {
+			t.Helper()
+			got := w
+			r := got.divPow10(k)
+			wantQ, wantR := new(big.Int).QuoRem(bigFrom256(w), dBig, new(big.Int))
+			if bigFrom256(got).Cmp(wantQ) != 0 || r != wantR.Uint64() {
+				t.Fatalf("wide256.divPow10(%x, %d) = (%x, %d), want (%s, %s)", w, k, got, r, wantQ.Text(16), wantR.String())
+			}
+		}
+		for _, w := range w256Edges {
+			check256(w)
+		}
+		for range 250 {
+			check256(wide256{rng.Uint64(), rng.Uint64(), rng.Uint64() >> uint(rng.IntN(64)), rng.Uint64() >> uint(rng.IntN(64))})
+		}
+	}
+}
+
+// TestInlineReduceMatchesBigInt pins the modular-inverse inlineReduce kernel
+// against math/big across trailing-zero counts 0..38, powers of ten, word
+// limits and randomized inputs.
+func TestInlineReduceMatchesBigInt(t *testing.T) {
+	rng := randv2.New(randv2.NewPCG(20261206, 2))
+	ten := big.NewInt(10)
+	check := func(w uint128, exp int32, neg bool) {
+		t.Helper()
+		d := inlineDecimal(w, exp, neg)
+		got := d.Reduce()
+		v := new(big.Int).SetUint64(w.hi)
+		v.Lsh(v, 64)
+		v.Or(v, new(big.Int).SetUint64(w.lo))
+		e := int64(exp)
+		if v.Sign() == 0 {
+			if !got.IsZero() || got.Exponent() != 0 || got.negative() {
+				t.Fatalf("Reduce(0E%d) = %s, want 0", exp, got)
+			}
+			return
+		}
+		rem := new(big.Int)
+		for {
+			q, _ := new(big.Int).QuoRem(v, ten, rem)
+			if rem.Sign() != 0 || e == math.MaxInt32 {
+				break
+			}
+			v = q
+			e++
+		}
+		if got.negative() != neg || int64(got.Exponent()) != e || got.coefficientDigits() != v.String() {
+			t.Fatalf("Reduce(%s) = %s (exp %d), want %sE%d", d, got, got.Exponent(), v.String(), e)
+		}
+	}
+	check(uint128{}, -5, true)
+	check(uint128{math.MaxUint64, 0}, 0, false)
+	check(uint128{math.MaxUint64, math.MaxUint64}, 0, true)
+	for k := 0; k <= 38; k++ {
+		check(pow10Wide[k], -10, k%2 == 1)
+	}
+	var stripped int
+	for range 20000 {
+		base := uint128{rng.Uint64(), 0}
+		if rng.IntN(2) == 0 {
+			base.hi = rng.Uint64() >> uint(rng.IntN(64))
+		}
+		if base.lo|base.hi == 0 {
+			base.lo = 1
+		}
+		tz := rng.IntN(38)
+		if scaled, ok := inlineScale(base, uint64(tz)); ok {
+			check(scaled, int32(rng.IntN(41)-20), rng.IntN(2) == 0)
+			if tz > 0 {
+				stripped++
+			}
+		} else {
+			check(base, int32(rng.IntN(41)-20), rng.IntN(2) == 0)
+		}
+	}
+	if stripped < 5000 {
+		t.Fatalf("vacuous: only %d nonzero trailing-zero reductions", stripped)
+	}
+}

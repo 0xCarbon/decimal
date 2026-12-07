@@ -51,6 +51,17 @@ func (d Decimal) marshalCanonical() ([]byte, error) {
 	if d.slow == nil {
 		if d.words.hi == 0 {
 			n := wordDigits(d.words.lo)
+			e := int64(d.exponent())
+			if e <= 0 && -e <= int64(n)+5 {
+				frac := int(-e)
+				size := plainTextSize(n, frac)
+				if d.negative() {
+					size++
+				}
+				text := make([]byte, size)
+				emitInlinePlain(text, d.words.lo, frac, d.negative())
+				return text, nil
+			}
 			text := make([]byte, d.inlineTextSize(n))
 			d.emitWordText(text, n)
 			return text, nil

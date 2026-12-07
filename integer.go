@@ -28,6 +28,12 @@ func (d Decimal) Int64() (int64, error) {
 		limit++
 	}
 	if d.slow == nil && d.words.hi == 0 {
+		if d.exponent() == 0 {
+			if d.words.lo > limit {
+				return 0, newError("Int64", ErrIntegerRange)
+			}
+			return signedMagnitude(d.words.lo, d.negative()), nil
+		}
 		magnitude, code := wordInteger(d.words.lo, d.exponent(), limit)
 		if code != 0 {
 			return 0, newError("Int64", code)
@@ -79,11 +85,11 @@ func wordInteger(coefficient uint64, exponent int32, limit uint64) (uint64, Erro
 		if exponent < -19 {
 			return 0, ErrNonIntegral // 10^20 exceeds every nonzero word
 		}
-		divisor := pow10Words[-exponent]
-		if coefficient%divisor != 0 {
+		q, r := divPow10Word(coefficient, int(-exponent))
+		if r != 0 {
 			return 0, ErrNonIntegral
 		}
-		coefficient /= divisor
+		coefficient = q
 	} else if exponent > 0 {
 		if exponent > 19 {
 			return 0, ErrIntegerRange
@@ -107,6 +113,9 @@ func (d Decimal) Uint64() (uint64, error) {
 		return 0, nil
 	}
 	if d.slow == nil && d.words.hi == 0 {
+		if d.exponent() == 0 && !d.negative() {
+			return d.words.lo, nil
+		}
 		limit := ^uint64(0)
 		if d.negative() {
 			limit = 0 // any nonzero negative integer is out of range
@@ -230,8 +239,10 @@ type bigIntIngressPlan struct {
 	sourceRoundedBytes, outputRoundedBytes, holderRoundedBytes uint64
 }
 
+var runtimeBigIntTarget = bigIntTargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+
 func bigIntIngressRuntimeTarget() bigIntTarget {
-	return bigIntTargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+	return runtimeBigIntTarget
 }
 
 // bigIntTargetFor plans a target whose big.Word and int are wordBits wide.
@@ -464,6 +475,15 @@ func fromBigIntOnTarget(value *big.Int, budget Budget, op string, target bigIntT
 // out, sized by the proved envelope, and returns the count used; false
 // reports an internal invariant breach.
 func bigIntFill(out []uint32, words []big.Word, n uint64) (int, bool) {
+	if bits.UintSize == 64 {
+		if len(out) <= 16 {
+			var pairs [8]uint64
+			return bigIntFillPairedBuf(out, pairs[:], words, n)
+		}
+		if len(out) <= 128 {
+			return bigIntFillPaired64(out, words, n)
+		}
+	}
 	used := 0
 	chunks := 1 + (n-1)/32
 	for chunkIndex := chunks; chunkIndex > 0; chunkIndex-- {
@@ -482,15 +502,16 @@ func bigIntFill(out []uint32, words []big.Word, n uint64) (int, bool) {
 		carry := uint64(chunk)
 		for i := range used {
 			scalar := uint64(out[i])*(1<<32) + carry
-			out[i] = uint32(scalar % decimalLimbBase)
 			carry = scalar / decimalLimbBase
+			out[i] = uint32(scalar - carry*decimalLimbBase)
 		}
 		for carry != 0 {
 			if used == len(out) { // unreachable under the proved U envelope
 				return 0, false
 			}
-			out[used] = uint32(carry % decimalLimbBase)
-			carry /= decimalLimbBase
+			q := carry / decimalLimbBase
+			out[used] = uint32(carry - q*decimalLimbBase)
+			carry = q
 			used++
 		}
 	}
@@ -498,6 +519,64 @@ func bigIntFill(out []uint32, words []big.Word, n uint64) (int, bool) {
 		return 0, false
 	}
 	return used, true
+}
+
+//go:noinline
+func bigIntFillPaired64(out []uint32, words []big.Word, n uint64) (int, bool) {
+	var pairs [64]uint64
+	return bigIntFillPairedBuf(out, pairs[:], words, n)
+}
+
+// bigIntFillPairedBuf converts a 64-bit big.Word magnitude into base-10^18 pairs
+// in caller stack storage via pairDivStep, then unpacks to base-10^9 limbs in out.
+func bigIntFillPairedBuf(out []uint32, pairs []uint64, words []big.Word, n uint64) (int, bool) {
+	used := 0
+	wordCount := int(1 + (n-1)/64)
+	for wi := wordCount - 1; wi >= 0; wi-- {
+		carry := uint64(words[wi])
+		for j := range used {
+			p := pairs[j]
+			u1 := p<<pairShift | carry>>(64-pairShift)
+			u0 := carry << pairShift
+			q, rem := pairDivStep(u1, u0)
+			pairs[j] = rem >> pairShift
+			carry = q
+		}
+		for carry != 0 {
+			if used == len(pairs) {
+				return 0, false
+			}
+			q := carry / pairBase
+			pairs[used] = carry - q*pairBase
+			carry = q
+			used++
+		}
+	}
+	if used == 0 {
+		return 0, false
+	}
+	outUsed := 0
+	for j := range used {
+		p := pairs[j]
+		hi := p / decimalLimbBase
+		lo := p - hi*decimalLimbBase
+		if outUsed == len(out) {
+			return 0, false
+		}
+		out[outUsed] = uint32(lo)
+		outUsed++
+		if j+1 < used || hi != 0 {
+			if outUsed == len(out) {
+				return 0, false
+			}
+			out[outUsed] = uint32(hi)
+			outUsed++
+		}
+	}
+	if outUsed == 0 || out[outUsed-1] == 0 {
+		return 0, false
+	}
+	return outUsed, true
 }
 
 // BigInt sets z to the exact numeric integer and returns z, reusing z's
@@ -627,25 +706,23 @@ func (d Decimal) bigIntInline(z *big.Int) (*big.Int, bool) {
 		if e < -19 {
 			return nil, false
 		}
-		divisor := pow10Words[-e]
 		var r uint64
-		if w.hi == 0 {
-			w.lo, r = w.lo/divisor, w.lo%divisor
-		} else {
-			w.hi, r = bits.Div64(0, w.hi, divisor)
-			w.lo, r = bits.Div64(r, w.lo, divisor)
-		}
+		w, r = divPow10Wide(w, int(-e))
 		if r != 0 || w.lo|w.hi == 0 {
 			return nil, false // fractional: the general path refuses
 		}
 	}
 	// The general path's word count, so both paths size z alike.
-	wordCount, ok := bigIntEgressWords(inlineDigits(w))
+	// Every w < 2^128 has at most 39 digits (at most 2 words on 64-bit,
+	// 4 on 32-bit), which every Go target admits.
+	digits := inlineDigits(w)
+	bitBound := (digits*332193 + 99999) / 100000
+	wordCount := int(1 + (bitBound-1)/bits.UintSize)
 	needed := (bits.Len64(w.lo) + bits.UintSize - 1) / bits.UintSize
 	if w.hi != 0 {
 		needed = 64/bits.UintSize + (bits.Len64(w.hi)+bits.UintSize-1)/bits.UintSize
 	}
-	if !ok || wordCount < needed {
+	if wordCount < needed {
 		return nil, false
 	}
 	var words []big.Word
@@ -758,10 +835,10 @@ func (d Decimal) bigIntGeneral(z *big.Int, budget Budget, op string) (*big.Int, 
 		words = make([]big.Word, wordCount)
 	}
 	used := 0
-	appendGroup := func(factor, digit uint32) bool {
-		carry := uint(digit)
+	appendGroup := func(factor, digit uint) bool {
+		carry := digit
 		for i := range used {
-			hi, lo := bits.Mul(uint(words[i]), uint(factor))
+			hi, lo := bits.Mul(uint(words[i]), factor)
 			sum, overflow := bits.Add(lo, carry, 0)
 			words[i] = big.Word(sum)
 			carry = hi + overflow
@@ -776,18 +853,43 @@ func (d Decimal) bigIntGeneral(z *big.Int, budget Budget, op string) (*big.Int, 
 		return true
 	}
 	if drop == 0 {
-		for i := v.count - 1; i >= 0; i-- {
-			if !appendGroup(uint32(decimalLimbBase), v.limb(i)) {
+		if bits.UintSize == 64 {
+			pairFactor := uint(pow10Words[18])
+			i := v.count - 1
+			if v.count&1 != 0 {
+				if !appendGroup(uint(decimalLimbBase), uint(v.limb(i))) {
+					return refuse(ErrInsufficientStorage)
+				}
+				i--
+			}
+			for ; i >= 1; i -= 2 {
+				pair := uint(v.limb(i))*uint(decimalLimbBase) + uint(v.limb(i-1))
+				if !appendGroup(pairFactor, pair) {
+					return refuse(ErrInsufficientStorage)
+				}
+			}
+			for range extra / 18 {
+				if !appendGroup(pairFactor, 0) {
+					return refuse(ErrInsufficientStorage)
+				}
+			}
+			if rem := extra % 18; rem != 0 && !appendGroup(uint(pow10Words[rem]), 0) {
 				return refuse(ErrInsufficientStorage)
 			}
-		}
-		for range extra / 9 {
-			if !appendGroup(uint32(decimalLimbBase), 0) {
+		} else {
+			for i := v.count - 1; i >= 0; i-- {
+				if !appendGroup(uint(decimalLimbBase), uint(v.limb(i))) {
+					return refuse(ErrInsufficientStorage)
+				}
+			}
+			for range extra / 9 {
+				if !appendGroup(uint(decimalLimbBase), 0) {
+					return refuse(ErrInsufficientStorage)
+				}
+			}
+			if rem := extra % 9; rem != 0 && !appendGroup(uint(decimalPowers[rem]), 0) {
 				return refuse(ErrInsufficientStorage)
 			}
-		}
-		if rem := extra % 9; rem != 0 && !appendGroup(decimalPowers[rem], 0) {
-			return refuse(ErrInsufficientStorage)
 		}
 	} else {
 		whole, rem := drop/9, drop%9
@@ -800,7 +902,7 @@ func (d Decimal) bigIntGeneral(z *big.Int, budget Budget, op string) (*big.Int, 
 			value := remainder*decimalLimbBase + uint64(v.limb(i))
 			quotient := value / divisor
 			remainder = value % divisor
-			if !appendGroup(uint32(decimalLimbBase), uint32(quotient)) {
+			if !appendGroup(uint(decimalLimbBase), uint(quotient)) {
 				return refuse(ErrInsufficientStorage)
 			}
 		}

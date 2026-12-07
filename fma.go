@@ -22,7 +22,40 @@ import (
 // bare FMA: with unlimited precision, Mul then Add already computes
 // d·y + z exactly.
 func (d Decimal) FMAWithContext(y, z Decimal, ctx Context) (Decimal, Conditions, error) {
+	if ctx.precision == 0 && ctx.arith.MaxDigits|ctx.arith.MaxWork == 0 {
+		result, err := d.fmaExactFast(y, z)
+		return result, 0, err
+	}
 	return d.contextFMA(y, z, ctx, ctx.arith, "FMAWithContext")
+}
+
+// fmaExactFast is the unbudgeted precision-0 FMA path, avoiding Context
+// copies and fusing one-word products with same-exponent addends in registers.
+func (d Decimal) fmaExactFast(y, z Decimal) (Decimal, error) {
+	e := int64(d.exponent()) + int64(y.exponent())
+	if e < math.MinInt32 || e > math.MaxInt32 {
+		return arithmeticFailure("FMAWithContext", ErrExponentRange)
+	}
+	if d.slow == nil && y.slow == nil && z.slow == nil && d.words.hi == 0 && y.words.hi == 0 {
+		phi, plo := bits.Mul64(d.words.lo, y.words.lo)
+		pneg := d.negative() != y.negative()
+		if phi|plo != 0 && !z.isZero() && int32(e) == z.exponent() && pneg == z.negative() {
+			lo, c := bits.Add64(plo, z.words.lo, 0)
+			hi, c := bits.Add64(phi, z.words.hi, c)
+			if c == 0 {
+				return inlineDecimal(uint128{lo, hi}, int32(e), pneg), nil
+			}
+		}
+		if phi|plo == 0 {
+			pneg = false
+		}
+		product := inlineDecimal(uint128{plo, phi}, int32(e), pneg)
+		if sum, ok, _ := product.addSubExact(z, 0); ok {
+			return sum, nil
+		}
+		return product.addSubLimbs(z, limits{}, "FMAWithContext", false)
+	}
+	return d.fma(y, z, limits{}, "FMAWithContext")
 }
 
 // fmaStackLimbs is the product scratch kept on the stack (432 digits);

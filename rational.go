@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
-	"runtime"
 )
 
 // Rational interop: one scaled binary division at the math/big boundary
@@ -345,8 +344,9 @@ func (s *ratSource) quotientDigitsFloor(k int64) uint64 {
 }
 
 func ratAdmitted(operandWords, resultDigits uint64) bool {
-	maxObject, maxAddress, ok := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	if !ok {
+	maxObject := runtimeBigIntTarget.maxObjectBytes
+	maxAddress := runtimeBigIntTarget.maxAddressBytes
+	if maxObject == 0 {
 		return false
 	}
 	scratch, ok := ratScratchBytes(operandWords)

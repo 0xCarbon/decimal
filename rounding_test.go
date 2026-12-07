@@ -404,3 +404,79 @@ func TestRoundingAllocationClass(t *testing.T) {
 		t.Fatalf("300-digit RoundToMultiple: %v allocations, DivToExponent %v", n, div)
 	}
 }
+
+// TestRoundSlowToInlineMatchesGeneral pins roundSlowToInline to the general
+// contextAddSub path across all rounding modes, precisions 1..38, guarded and
+// unguarded contexts, exact/tie/inexact/all-nines inputs, and budget edges.
+func TestRoundSlowToInlineMatchesGeneral(t *testing.T) {
+	r := rand.New(rand.NewPCG(20261206, 3))
+	var hits, deferred, carryUp int
+	for i := range 6000 {
+		digits := 39 + r.IntN(100)
+		buf := make([]byte, digits)
+		switch i % 10 {
+		case 0:
+			for j := range buf {
+				buf[j] = '9'
+			}
+		case 1:
+			buf[0] = byte('1' + r.IntN(9))
+			for j := 1; j < digits; j++ {
+				buf[j] = '0'
+			}
+			if r.IntN(2) == 0 {
+				buf[r.IntN(digits)] = '5'
+			}
+		default:
+			buf[0] = byte('1' + r.IntN(9))
+			for j := 1; j < digits; j++ {
+				buf[j] = byte('0' + r.IntN(10))
+			}
+		}
+		exp := int32(r.IntN(201) - 100)
+		if i%25 == 0 {
+			exp = 2_147_483_600
+		}
+		d := MustParse(fmt.Sprintf("%sE%d", buf, exp))
+		if r.IntN(2) == 0 {
+			d = d.Neg()
+		}
+		if d.slow == nil {
+			continue
+		}
+		p := uint32(1 + r.IntN(38))
+		mode := allDivModes[r.IntN(len(allDivModes))]
+		var guards *ExponentGuards
+		if r.IntN(3) == 0 {
+			emin := int32(r.IntN(201) - 100)
+			guards = &ExponentGuards{Emin: emin, Emax: emin + int32(r.IntN(200))}
+		}
+		ctx := contextTestContext(t, p, mode, guards, 0)
+		if r.IntN(4) == 0 {
+			w := uint64(digits) + 2*uint64(p) + 1
+			if r.IntN(2) == 0 {
+				w-- // force refusal
+			}
+			ctx = ctx.WithBudget(Budget{MaxDigits: uint64(p), MaxWork: w})
+		}
+		if _, _, served := roundSlowToInline(d, ctx); served {
+			hits++
+		} else {
+			deferred++
+		}
+		got, gc, gerr := d.RoundToPrecisionWithContext(ctx)
+		want, wc, werr := d.contextAddSub(zeroDecimal(d.exponent()), ctx, "RoundToPrecisionWithContext", false, true, nil)
+		if (gerr == nil) != (werr == nil) || gerr != nil && gerr.Error() != werr.Error() {
+			t.Fatalf("i=%d p=%d mode=%v: err %v, general %v", i, p, mode, gerr, werr)
+		}
+		if gerr == nil && (!got.Equal(want) || got.exponent() != want.exponent() || got.negative() != want.negative() || gc != wc || (got.slow == nil) != (want.slow == nil)) {
+			t.Fatalf("i=%d p=%d mode=%v: got (%s, %v), general (%s, %v)", i, p, mode, got, gc, want, wc)
+		}
+		if gerr == nil && i%10 == 0 && gc&Increased != 0 {
+			carryUp++
+		}
+	}
+	if hits < 1500 || deferred < 500 || carryUp < 50 {
+		t.Fatalf("vacuous coverage: hits=%d deferred=%d carryUp=%d", hits, deferred, carryUp)
+	}
+}

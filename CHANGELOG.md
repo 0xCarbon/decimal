@@ -6,6 +6,37 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-07
+
+Performance release; no changes to the exported API, semantics, cohorts,
+conditions, error identities, budget charges or serializations.
+
+### Changed
+
+- Inline and reciprocal arithmetic: precomputed power-of-ten reciprocals
+  (`divPow10Word`, single-step `divPow10Wide`, `wide256.divPow10`),
+  odd-factor modular-inverse `Reduce`, loop-free inline scaling, inlined
+  digit-width/comparison/cursor helpers, and exponent-0 fast paths in
+  `Int64` and `Uint64`.
+- Rounding, division and square root: direct slow-to-inline rounding in
+  `RoundToPrecision` / `RoundToPrecisionWithContext`, power-of-two exact
+  division fast path, single-squaring inline `Sqrt` remainder, and
+  single-pass wide context rounding.
+- Parsing, SIMD scanning, JSON, SQL, `Sum` and `FMAWithContext`: balanced
+  SIMD digit-span reduction tree with hoisted lane storage and vector
+  tails, direct inline rounding in `ParseWithContext`, fused single-pass
+  bare JSON number decoding, branchless single-pass 256-bit `Sum`, and
+  fused exact `FMAWithContext`.
+- Multi-limb arithmetic, `float64` and binary interchange: stack-only
+  base-10^18 Comba and recursive Karatsuba multiplication (zero heap
+  scratch), constant-division limb shifting across arithmetic, division,
+  quantize, power and context streams, register-only `float64` enclosure
+  bounds, tabulated `expandDyadicPoint` across `float64` ingress and
+  estimators, direct `FromFloat64` parsing, and tiered base-10^18 paired
+  binary/`big.Int` conversion.
+- Refreshed incumbent benchmark measurements against `shopspring/decimal`
+  v1.6.0.
+
 ## [1.0.0] - 2026-11-10
 
 Initial public release.
@@ -39,5 +70,6 @@ Initial public release.
   comparison.
 - One error type, `*Error`, with `ErrorCode` causes for `errors.Is`.
 
-[Unreleased]: https://github.com/0xCarbon/decimal/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/0xCarbon/decimal/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/0xCarbon/decimal/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/0xCarbon/decimal/releases/tag/v1.0.0

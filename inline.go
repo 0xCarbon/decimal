@@ -23,6 +23,88 @@ var pow10Words = [...]uint64{
 	1_000_000_000_000_000_000, 10_000_000_000_000_000_000,
 }
 
+// pow10Recip holds exact unsigned reciprocal constants for dividing by 10^k
+// (1 <= k <= 19) without hardware DIVQ:
+//   - single word: q = mulhi(x>>k, mul) >> shift (exact for all uint64 x);
+//   - multi-word: Möller–Granlund normalized 2-by-1 step for norm = 10^k<<lz
+//     with inv = floor((2^128-1)/norm) - 2^64.
+type pow10Recip struct {
+	mul   uint64
+	norm  uint64
+	inv   uint64
+	shift uint8
+	lz    uint8
+}
+
+var pow10Recips = [20]pow10Recip{
+	1:  {0xcccccccccccccccd, 0xa000000000000000, 0x9999999999999999, 2, 60},
+	2:  {0xa3d70a3d70a3d70b, 0xc800000000000000, 0x47ae147ae147ae14, 4, 57},
+	3:  {0x83126e978d4fdf3c, 0xfa00000000000000, 0x0624dd2f1a9fbe76, 6, 54},
+	4:  {0xd1b71758e219652c, 0x9c40000000000000, 0xa36e2eb1c432ca57, 9, 50},
+	5:  {0xa7c5ac471b478424, 0xc350000000000000, 0x4f8b588e368f0846, 11, 47},
+	6:  {0x8637bd05af6c69b6, 0xf424000000000000, 0x0c6f7a0b5ed8d36b, 13, 44},
+	7:  {0xd6bf94d5e57a42bd, 0x9896800000000000, 0xad7f29abcaf48578, 16, 40},
+	8:  {0xabcc77118461cefd, 0xbebc200000000000, 0x5798ee2308c39df9, 18, 37},
+	9:  {0x89705f4136b4a598, 0xee6b280000000000, 0x12e0be826d694b2e, 20, 34},
+	10: {0xdbe6fecebdedd5bf, 0x9502f90000000000, 0xb7cdfd9d7bdbab7d, 23, 30},
+	11: {0xafebff0bcb24aaff, 0xba43b74000000000, 0x5fd7fe17964955fd, 25, 27},
+	12: {0x8cbccc096f5088cc, 0xe8d4a51000000000, 0x19799812dea11197, 27, 24},
+	13: {0xe12e13424bb40e14, 0x9184e72a00000000, 0xc25c268497681c26, 30, 20},
+	14: {0xb424dc35095cd810, 0xb5e620f480000000, 0x6849b86a12b9b01e, 32, 17},
+	15: {0x901d7cf73ab0acda, 0xe35fa931a0000000, 0x203af9ee756159b2, 34, 14},
+	16: {0xe69594bec44de15c, 0x8e1bc9bf04000000, 0xcd2b297d889bc2b6, 37, 10},
+	17: {0xb877aa3236a4b44a, 0xb1a2bc2ec5000000, 0x70ef54646d496892, 39, 7},
+	18: {0x9392ee8e921d5d08, 0xde0b6b3a76400000, 0x2725dd1d243aba0e, 41, 4},
+	19: {0xec1e4a7db69561a6, 0x8ac7230489e80000, 0xd83c94fb6d2ac34a, 44, 0},
+}
+
+// divPow10Word divides x by 10^k (1 <= k <= 19) using a precomputed reciprocal.
+func divPow10Word(x uint64, k int) (q, r uint64) {
+	e := pow10Recips[k]
+	q, _ = bits.Mul64(x>>uint(k), e.mul)
+	q >>= e.shift
+	return q, x - q*pow10Words[k]
+}
+
+// divPow10Step is Möller–Granlund Algorithm 4 for normalized d >= 2^63 and
+// u1 < d: exact (q, r) for (u1*2^64 + u0) / d with one 128-bit multiply and
+// one 64-bit low multiply.
+func divPow10Step(u1, u0, d, inv uint64) (q, r uint64) {
+	q1, q0 := bits.Mul64(inv, u1)
+	var c uint64
+	q0, c = bits.Add64(q0, u0, 0)
+	q1, _ = bits.Add64(q1, u1, c)
+	q1++
+	r = u0 - q1*d
+	if r > q0 {
+		q1--
+		r += d
+	}
+	if r >= d {
+		q1++
+		r -= d
+	}
+	return q1, r
+}
+
+// divPow10Wide divides a two-word magnitude by 10^k (1 <= k <= 19) without DIVQ.
+func divPow10Wide(w uint128, k int) (q uint128, r uint64) {
+	e := pow10Recips[k]
+	d := pow10Words[k]
+	if w.hi == 0 {
+		q.lo, _ = bits.Mul64(w.lo>>uint(k), e.mul)
+		q.lo >>= e.shift
+		return q, w.lo - q.lo*d
+	}
+	q.hi, _ = bits.Mul64(w.hi>>uint(k), e.mul)
+	q.hi >>= e.shift
+	r1 := w.hi - q.hi*d
+	lz := uint(e.lz)
+	u1 := r1<<lz | w.lo>>(64-lz)
+	q.lo, r = divPow10Step(u1, w.lo<<lz, e.norm, e.inv)
+	return q, r >> lz
+}
+
 // inlineScale returns w*10^k when the product stays below 2^128.
 func inlineScale(w uint128, k uint64) (uint128, bool) {
 	if w.lo|w.hi == 0 || k == 0 {
@@ -31,24 +113,32 @@ func inlineScale(w uint128, k uint64) (uint128, bool) {
 	if k > 38 {
 		return w, false // a nonzero value times 10^39 exceeds 2^128
 	}
-	if w.hi == 0 && k <= 19 {
-		// Both factors fit in one word; their exact product fits in two.
-		high, low := bits.Mul64(w.lo, pow10Words[k])
-		return uint128{low, high}, true
-	}
-	for k > 0 {
-		step := min(k, 19)
-		m := pow10Words[step]
-		carry, low := bits.Mul64(w.lo, m)
-		overflow, high := bits.Mul64(w.hi, m)
+	if w.hi == 0 {
+		if k <= 19 {
+			// Both factors fit in one word; their exact product fits in two.
+			high, low := bits.Mul64(w.lo, pow10Words[k])
+			return uint128{low, high}, true
+		}
+		p := pow10Wide[k]
+		carry, low := bits.Mul64(w.lo, p.lo)
+		overflow, high := bits.Mul64(w.lo, p.hi)
 		high, c := bits.Add64(high, carry, 0)
-		if overflow != 0 || c != 0 {
+		if overflow|c != 0 {
 			return w, false
 		}
-		w = uint128{low, high}
-		k -= step
+		return uint128{low, high}, true
 	}
-	return w, true
+	if k > 19 {
+		return w, false // w >= 2^64 > 10^19, so w*10^20 > 2^128
+	}
+	m := pow10Words[k]
+	carry, low := bits.Mul64(w.lo, m)
+	overflow, high := bits.Mul64(w.hi, m)
+	high, c := bits.Add64(high, carry, 0)
+	if overflow|c != 0 {
+		return w, false
+	}
+	return uint128{low, high}, true
 }
 
 func inlineCompare(a, b uint128) int {
@@ -115,15 +205,19 @@ var pow10Wide = func() (table [39]uint128) {
 // inlineDigits is the decimal digit count of a nonzero inline magnitude.
 func inlineDigits(w uint128) uint64 {
 	// 1233/4096 approximates log10(2); the estimate is exact or one low.
-	bitLength := uint64(bits.Len64(w.hi)) + 64
 	if w.hi == 0 {
-		bitLength = uint64(bits.Len64(w.lo))
+		n := uint64(bits.Len64(w.lo)) * 1233 >> 12
+		if w.lo >= pow10Words[n] {
+			n++
+		}
+		return max(n, 1)
 	}
-	n := bitLength * 1233 >> 12
-	if n < uint64(len(pow10Wide)) && inlineCompare(w, pow10Wide[n]) >= 0 {
+	n := (uint64(bits.Len64(w.hi)) + 64) * 1233 >> 12
+	p := pow10Wide[n]
+	if w.hi > p.hi || w.hi == p.hi && w.lo >= p.lo {
 		n++
 	}
-	return max(n, 1)
+	return n
 }
 
 // inlineQuantize serves unguarded, unlimited-precision, unbudgeted target
@@ -133,6 +227,10 @@ func inlineQuantize(d Decimal, target int32, mode RoundingMode) (result Decimal,
 	case difference == 0:
 		return d, 0, false, true
 	case difference > 0:
+		if d.words.hi == 0 && difference <= 19 {
+			high, low := bits.Mul64(d.words.lo, pow10Words[difference])
+			return inlineDecimal(uint128{low, high}, target, d.negative()), 0, false, true
+		}
 		w, fits := inlineScale(d.words, uint64(difference))
 		if !fits {
 			return Decimal{}, 0, false, false
@@ -141,56 +239,38 @@ func inlineQuantize(d Decimal, target int32, mode RoundingMode) (result Decimal,
 	case difference < -19:
 		return inlineQuantizeFar(d, target, mode, uint64(-difference))
 	default:
-		cut := -difference
+		cut := int(-difference)
 		divisor := pow10Words[cut]
-		var qhi, qlo, remainder uint64
-		var guard, retainedLow uint32
-		var sticky bool
+		e := pow10Recips[cut]
+		var q uint128
+		var remainder uint64
 		if d.words.hi == 0 {
-			// Constant small cuts let the compiler replace division with a
-			// reciprocal multiply. Every other cut needs one word division.
-			switch cut {
-			case 1:
-				qlo = d.words.lo / 10
-			case 2:
-				qlo = d.words.lo / 100
-			case 3:
-				qlo = d.words.lo / 1_000
-			case 4:
-				qlo = d.words.lo / 10_000
-			default:
-				qlo = d.words.lo / divisor
-			}
-			remainder = d.words.lo - qlo*divisor
-			retainedLow = uint32(qlo & 1)
-			// All divisors are even. Comparing with half avoids the overflow
-			// possible in 2*remainder and preserves each rounding decision.
-			if remainder != 0 {
-				guard = 1
-				if half := divisor / 2; remainder >= half {
-					guard, sticky = 5, remainder > half
-				}
-			}
+			q.lo, _ = bits.Mul64(d.words.lo>>uint(cut), e.mul)
+			q.lo >>= e.shift
+			remainder = d.words.lo - q.lo*divisor
 		} else {
-			var r uint64
-			qhi, r = bits.Div64(0, d.words.hi, divisor)
-			qlo, remainder = bits.Div64(r, d.words.lo, divisor)
-			guard = uint32(remainder / pow10Words[cut-1])
-			sticky = remainder%pow10Words[cut-1] != 0
-			retainedLow = uint32(qlo % 10)
+			q.hi, _ = bits.Mul64(d.words.hi>>uint(cut), e.mul)
+			q.hi >>= e.shift
+			r1 := d.words.hi - q.hi*divisor
+			lz := uint(e.lz)
+			q.lo, remainder = divPow10Step(r1<<lz|d.words.lo>>(64-lz), d.words.lo<<lz, e.norm, e.inv)
+			remainder >>= lz
 		}
-		events = Rounded
-		if remainder != 0 {
-			if mode == Exact {
-				return Decimal{}, 0, true, true
-			}
-			events |= Inexact
+		if remainder == 0 {
+			return inlineDecimal(q, target, d.negative()), Rounded, false, true
 		}
-		q := uint128{qlo, qhi}
-		up := contextRoundUp(mode, d.negative(), guard, sticky, retainedLow)
-		if remainder != 0 {
-			events |= roundingDirection(up, d.negative())
+		if mode == Exact {
+			return Decimal{}, 0, true, true
 		}
+		// All divisors are even. Comparing with half avoids the overflow
+		// possible in 2*remainder and preserves each rounding decision.
+		guard, sticky := uint32(1), false
+		if half := divisor >> 1; remainder >= half {
+			guard, sticky = 5, remainder > half
+		}
+		negative := d.negative()
+		up := contextRoundUp(mode, negative, guard, sticky, uint32(q.lo&1))
+		events = Rounded | Inexact | roundingDirection(up, negative)
 		if up {
 			var carry uint64
 			q.lo, carry = bits.Add64(q.lo, 1, 0)
@@ -199,7 +279,7 @@ func inlineQuantize(d Decimal, target int32, mode RoundingMode) (result Decimal,
 		if q.lo|q.hi == 0 {
 			return zeroDecimal(target), events, false, true
 		}
-		return inlineDecimal(q, target, d.negative()), events, false, true
+		return inlineDecimal(q, target, negative), events, false, true
 	}
 }
 
@@ -213,16 +293,28 @@ func inlineQuantizeFar(d Decimal, target int32, mode RoundingMode, cut uint64) (
 	var guard uint32
 	sticky := true
 	switch {
+	case d.words.hi == 0:
+		// Any nonzero one-word coefficient is below 2^64 < 0.5*10^20 <= 0.5*10^cut,
+		// so the quotient is 0 and the discarded tail lies strictly below half.
+		guard = 1
 	case cut <= 38:
-		w := d.words
-		var low, r uint64
-		w.hi, r = bits.Div64(0, w.hi, pow10Words[19])
-		w.lo, low = bits.Div64(r, w.lo, pow10Words[19])
-		rest := cut - 19
-		// w < 2^128/10^19 < 2^65, so w.hi < 2 ≤ 10^rest.
-		q, r = bits.Div64(w.hi, w.lo, pow10Words[rest])
-		guard = uint32(r / pow10Words[rest-1])
-		sticky = low != 0 || r%pow10Words[rest-1] != 0
+		w, low := divPow10Wide(d.words, 19)
+		rest := int(cut - 19)
+		// w < 2^128/10^19 < 2^65, so q fits in one word.
+		qw, r := divPow10Wide(w, rest)
+		q = qw.lo
+		if r == 0 && low == 0 {
+			return inlineDecimal(uint128{lo: q}, target, d.negative()), Rounded, false, true
+		}
+		half := pow10Words[rest] >> 1
+		switch {
+		case r < half:
+			guard, sticky = 1, true
+		case r == half && low == 0:
+			guard, sticky = 5, false
+		default:
+			guard, sticky = 5, true
+		}
 	case cut == 39:
 		w := d.words
 		for inlineCompare(w, pow10Wide[38]) >= 0 { // at most three times
@@ -255,32 +347,64 @@ func inlineQuantizeFar(d Decimal, target int32, mode RoundingMode, cut uint64) (
 	return inlineDecimal(uint128{lo: q}, target, negative), events, false, true
 }
 
+// Exact odd-factor modular inverses mod 2^64 for 5^k, paired with the
+// corresponding floor((2^64-1)/10^k) bounds. For an integer w divisible by
+// 2^k, (w>>k)*inv5_k <= maxDiv10_k holds iff 10^k divides w, and equals w/10^k.
+const (
+	inv5_1   = uint64(0xcccccccccccccccd)
+	inv5_2   = uint64(0x8f5c28f5c28f5c29)
+	inv5_4   = uint64(0xd288ce703afb7e91)
+	inv5_8   = uint64(0xc767074b22e90e21)
+	inv5_16  = uint64(0xe4a4d1417cd9a041)
+	maxDiv10 = math.MaxUint64 / 10
+)
+
 // inlineReduce strips trailing zeros from a nonzero one-word coefficient
 // without raising the exponent above MaxInt32. It removes exactly
-// m = min(t, MaxInt32-e) zeros, where t <= 19 counts the trailing zeros:
-// fewer than 2k zeros stay removable when the stage for 10^k runs (m < 32
-// at 10^16), so each constant-divisor stage strips its power at most once
-// and leaves m < k for the next.
+// m = min(t, MaxInt32-e) zeros, where t <= 19 counts the trailing zeros.
 func inlineReduce(d Decimal) Decimal {
 	w := d.words.lo
-	if w%10 != 0 {
+	if w&1 != 0 {
+		return d
+	}
+	q := (w >> 1) * inv5_1
+	if q > maxDiv10 {
 		return d
 	}
 	budget := math.MaxInt32 - int64(d.exponent())
-	if q := w / 1e16; budget >= 16 && q*1e16 == w {
-		w, budget = q, budget-16
+	if budget == 0 {
+		return d
 	}
-	if q := w / 1e8; budget >= 8 && q*1e8 == w {
-		w, budget = q, budget-8
-	}
-	if q := w / 1e4; budget >= 4 && q*1e4 == w {
-		w, budget = q, budget-4
-	}
-	if q := w / 100; budget >= 2 && q*100 == w {
-		w, budget = q, budget-2
-	}
-	if q := w / 10; budget >= 1 && q*10 == w {
-		w, budget = q, budget-1
+	w = q
+	budget--
+	if w&1 == 0 && budget != 0 {
+		if tz := bits.TrailingZeros64(w); tz != 0 {
+			if tz >= 16 && budget >= 16 {
+				if q := (w >> 16) * inv5_16; q <= math.MaxUint64/10_000_000_000_000_000 {
+					w, budget, tz = q, budget-16, tz-16
+				}
+			}
+			if tz >= 8 && budget >= 8 {
+				if q := (w >> 8) * inv5_8; q <= math.MaxUint64/100_000_000 {
+					w, budget, tz = q, budget-8, tz-8
+				}
+			}
+			if tz >= 4 && budget >= 4 {
+				if q := (w >> 4) * inv5_4; q <= math.MaxUint64/10_000 {
+					w, budget, tz = q, budget-4, tz-4
+				}
+			}
+			if tz >= 2 && budget >= 2 {
+				if q := (w >> 2) * inv5_2; q <= math.MaxUint64/100 {
+					w, budget, tz = q, budget-2, tz-2
+				}
+			}
+			if tz >= 1 && budget >= 1 {
+				if q := (w >> 1) * inv5_1; q <= maxDiv10 {
+					w, budget = q, budget-1
+				}
+			}
+		}
 	}
 	return inlineDecimal(uint128{lo: w}, int32(math.MaxInt32-budget), d.negative())
 }
@@ -354,6 +478,63 @@ func (z *wide256) mulWords(m uint128) bool {
 	return carryLow|carryHigh|high[3]|carry == 0
 }
 
+// sqrWide is the exact square of an inline coefficient, using three 64x64
+// multiplies instead of four.
+func sqrWide(a uint128) (z wide256) {
+	h00, l00 := bits.Mul64(a.lo, a.lo)
+	h01, l01 := bits.Mul64(a.lo, a.hi)
+	h11, l11 := bits.Mul64(a.hi, a.hi)
+	// Double the cross product (h01:l01).
+	c2 := h01 >> 63
+	h01 = h01<<1 | l01>>63
+	l01 <<= 1
+	z[0] = l00
+	var c1, c3 uint64
+	z[1], c1 = bits.Add64(h00, l01, 0)
+	z[2], c3 = bits.Add64(l11, h01, c1)
+	z[3] = h11 + c2 + c3
+	return z
+}
+
+// divPow10 divides z in place by 10^k (1 <= k <= 19) using the precomputed
+// reciprocal and skipping leading zero words, returning the remainder.
+func (z *wide256) divPow10(k int) uint64 {
+	if z[3]|z[2] == 0 {
+		q, r := divPow10Wide(uint128{z[0], z[1]}, k)
+		z[0], z[1] = q.lo, q.hi
+		return r
+	}
+	e := pow10Recips[k]
+	if e.lz == 0 {
+		var r uint64
+		if z[3] != 0 {
+			if z[3] >= e.norm {
+				r = z[3] - e.norm
+				z[3] = 1
+			} else {
+				r = z[3]
+				z[3] = 0
+			}
+		}
+		z[2], r = divPow10Step(r, z[2], e.norm, e.inv)
+		z[1], r = divPow10Step(r, z[1], e.norm, e.inv)
+		z[0], r = divPow10Step(r, z[0], e.norm, e.inv)
+		return r
+	}
+	lz := uint(e.lz)
+	var r uint64
+	if z[3] != 0 {
+		r = z[3] >> (64 - lz)
+		z[3], r = divPow10Step(r, z[3]<<lz|z[2]>>(64-lz), e.norm, e.inv)
+	} else {
+		r = z[2] >> (64 - lz)
+	}
+	z[2], r = divPow10Step(r, z[2]<<lz|z[1]>>(64-lz), e.norm, e.inv)
+	z[1], r = divPow10Step(r, z[1]<<lz|z[0]>>(64-lz), e.norm, e.inv)
+	z[0], r = divPow10Step(r, z[0]<<lz, e.norm, e.inv)
+	return r >> lz
+}
+
 // divSmall divides in place by a nonzero d and returns the remainder.
 func (z *wide256) divSmall(d uint64) (r uint64) {
 	for i := len(z) - 1; i >= 0; i-- {
@@ -374,18 +555,28 @@ func (z wide256) cmp(o wide256) int {
 	return 0
 }
 
+func (z wide256) ge(o wide256) bool {
+	for i := 3; i >= 0; i-- {
+		if z[i] != o[i] {
+			return z[i] > o[i]
+		}
+	}
+	return true
+}
+
 // digits is the decimal digit count of a nonzero value.
 func (z wide256) digits() uint64 {
-	top := len(z) - 1
+	top := 3
 	for top > 0 && z[top] == 0 {
 		top--
 	}
-	// 1233/4096 approximates log10(2); the estimate is exact or one low.
+	// 1233/4096 approximates log10(2); the estimate is exact or one low,
+	// and at most 77 < len(pow10Wide256) for any 256-bit value.
 	n := (uint64(top)*64 + uint64(bits.Len64(z[top]))) * 1233 >> 12
-	if n < uint64(len(pow10Wide256)) && z.cmp(pow10Wide256[n]) >= 0 {
+	if z.ge(pow10Wide256[n]) {
 		n++
 	}
-	return max(n, 1)
+	return n
 }
 
 // addWide and subWide return a + b and a − b for a ≥ b, without overflow

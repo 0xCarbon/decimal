@@ -709,7 +709,7 @@ func EstimateFromFloat64ToExponent(f float64, target int32) (Cost, error) {
 	var tally costTally
 	charge := tally.add(binary64Passes(e)*binary64Limbs, (pad+8)/9)
 	var buf [binary64Limbs]uint32
-	limbs, x := expandDyadic(&buf, m, e)
+	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	d := limbsDigits(limbs)
 	var n uint64
 	var heap uint64
@@ -753,7 +753,7 @@ func EstimateFromFloat64(f float64, ctx Context) (Cost, error) {
 		return ratZeroCost(), nil
 	}
 	var buf [binary64Limbs]uint32
-	limbs, x := expandDyadic(&buf, m, e)
+	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	d := limbsDigits(limbs)
 	n := d
 	if p := uint64(ctx.precision); p != 0 {
@@ -1146,7 +1146,7 @@ func estimateScanFloat64(f float64) (Cost, error) {
 		return Cost{}, nil
 	}
 	var buf [binary64Limbs]uint32
-	limbs, _ := expandDyadic(&buf, m, e)
+	limbs, _, _ := expandDyadicPoint(&buf, m, e)
 	digits := limbsDigits(limbs)
 	var t costTally
 	count := 1 + (digits-1)/9

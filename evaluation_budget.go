@@ -5,7 +5,6 @@ package decimal
 import (
 	"math"
 	"math/bits"
-	"runtime"
 )
 
 // evaluationStatus avoids allocated public errors inside nested evaluation.
@@ -85,10 +84,11 @@ func (m *evaluationMeter) physical(rawBytes uint64) evaluationStatus {
 }
 
 func (m *evaluationMeter) addressable(rawBytes uint64) (uint64, evaluationStatus) {
-	maxObject, maxAddress, ok := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+	maxObject := runtimeBigIntTarget.maxObjectBytes
+	maxAddress := runtimeBigIntTarget.maxAddressBytes
 	physical, rounded := bigIntRoundObject(rawBytes)
 	live, carry := bits.Add64(m.liveBytes, physical, 0)
-	if !ok || !rounded || rawBytes > uint64(math.MaxInt) || physical > maxObject || carry != 0 || live > maxAddress {
+	if maxObject == 0 || !rounded || rawBytes > uint64(math.MaxInt) || physical > maxObject || carry != 0 || live > maxAddress {
 		return 0, evaluationStatus{code: ErrInsufficientStorage}
 	}
 	return physical, evaluationStatus{}

@@ -1766,3 +1766,57 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 	}
 	t.Logf("cases %d, served Div %d, DivToExponent %d, DivWithContext %d, oracle checks %d", cases, servedExact, servedTo, servedContext, oracled)
 }
+
+// TestInlineDivExactPowerOfTwoMatchesGeneral pins the power-of-2 fast path in
+// inlineDivExact across 2^0..2^63, 1-word and 2-word dividends, odd/even
+// factors, overflow to slow limbs and MinInt32 exponent boundaries.
+func TestInlineDivExactPowerOfTwoMatchesGeneral(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261206, 8))
+	var served, deferred int
+	for k := range uint(64) {
+		yv := uint64(1) << k
+		for trial := range 80 {
+			var xw uint128
+			switch trial % 5 {
+			case 0:
+				xw = uint128{lo: 1}
+			case 1:
+				xw = uint128{lo: math.MaxUint64}
+			case 2:
+				xw = uint128{lo: math.MaxUint64, hi: math.MaxUint64}
+			case 3:
+				xw = uint128{lo: rng.Uint64() | 1}
+			default:
+				xw = uint128{lo: rng.Uint64(), hi: rng.Uint64() >> uint(rng.IntN(64))}
+				if xw.lo|xw.hi == 0 {
+					xw.lo = 1
+				}
+			}
+			ex := int32(rng.IntN(41) - 20)
+			ey := int32(rng.IntN(41) - 20)
+			if trial == 4 {
+				ex = math.MinInt32 + int32(k/2)
+				ey = 0
+			}
+			x := inlineDecimal(xw, ex, rng.IntN(2) == 0)
+			y := inlineDecimal(uint128{lo: yv}, ey, rng.IntN(2) == 0)
+			fastRes, ok := inlineDivExact(x, y)
+			if ok {
+				served++
+			} else {
+				deferred++
+			}
+			got, gerr := x.Div(y)
+			want, _, werr := x.divUnlimitedLimbs(y, limits{}, "Div")
+			if !divSameResult(got, 0, gerr, want, 0, werr) {
+				t.Fatalf("k=%d %s / %s: Div=(%v, %v), general=(%v, %v)", k, x, y, got, gerr, want, werr)
+			}
+			if ok && (gerr != nil || !divSameResult(fastRes, 0, nil, want, 0, nil)) {
+				t.Fatalf("k=%d %s / %s: inlineDivExact=%v, general=(%v, %v)", k, x, y, fastRes, want, werr)
+			}
+		}
+	}
+	if served < 1500 || deferred < 500 {
+		t.Fatalf("vacuous coverage: served=%d deferred=%d", served, deferred)
+	}
+}
