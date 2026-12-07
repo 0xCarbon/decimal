@@ -173,7 +173,8 @@
 // exponent carried separately. With database/sql, a Decimal binds as
 // canonical text and [Decimal.Scan] reads text, every int and uint type,
 // float64 and float32 (as their exact binary value) and any engine's exact decimal through the decompose
-// convention; [NullDecimal] carries SQL NULL. [SQLDecimal] opts a value
+// convention; [Decimal.Scan] also accepts big.Int/*big.Int and terminating
+// big.Rat/*big.Rat values. [NullDecimal] carries SQL NULL. [SQLDecimal] opts a value
 // into decompose binding for drivers that type parameters by value. JSON
 // emits bare numbers and accepts numbers or strings. [Decimal.Int64],
 // [Decimal.Uint64] and [Decimal.BigInt] convert exactly or fail;

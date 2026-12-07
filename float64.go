@@ -151,57 +151,6 @@ func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []u
 	return buf[:n], x, products
 }
 
-// expandDyadic writes the exact expansion of m·2^e (m < 2^55) into buf as
-// little-endian base-10^9 limbs X at exponent x: X = m·2^e at x = 0 when
-// e ≥ 0, and X = m·5^−e at x = e otherwise. The slice keeps buf's spare
-// capacity.
-func expandDyadic(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64) {
-	n := 0
-	for v := m; v != 0; v /= decimalLimbBase {
-		buf[n] = uint32(v % decimalLimbBase)
-		n++
-	}
-	if e < 0 {
-		k := -e
-		for ; k >= 13; k -= 13 {
-			n = multiplyLimbsSmall(buf, n, 1220703125) // 5^13
-		}
-		if k > 0 {
-			factor := uint64(1)
-			for range k {
-				factor *= 5
-			}
-			n = multiplyLimbsSmall(buf, n, factor)
-		}
-		return buf[:n], e
-	}
-	k := e
-	for ; k >= 29; k -= 29 {
-		n = multiplyLimbsSmall(buf, n, 1<<29)
-	}
-	if k > 0 {
-		n = multiplyLimbsSmall(buf, n, 1<<uint(k))
-	}
-	return buf[:n], 0
-}
-
-// multiplyLimbsSmall multiplies the first n limbs by factor < 2^31 in
-// place; limb·factor + carry stays below 2^64.
-func multiplyLimbsSmall(buf *[binary64Limbs]uint32, n int, factor uint64) int {
-	var carry uint64
-	for i := range n {
-		product := uint64(buf[i])*factor + carry
-		buf[i] = uint32(product % decimalLimbBase)
-		carry = product / decimalLimbBase
-	}
-	for carry != 0 {
-		buf[n] = uint32(carry % decimalLimbBase)
-		carry /= decimalLimbBase
-		n++
-	}
-	return n
-}
-
 func float64Nonfinite(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0) }
 
 // FromFloat64 returns the shortest-round-trip decimal of a finite f: the
@@ -685,6 +634,44 @@ func (c *dyadicComparer) compareIndex(b uint64) int {
 // Underflow|Subnormal for an inexact result below 2^−1022 (tininess before
 // rounding). A nonzero d that rounds to zero returns a zero with d's sign.
 func (d Decimal) Float64() (float64, Conditions) {
+	if d.slow == nil && d.words.hi == 0 {
+		w := d.words.lo
+		if w == 0 {
+			return 0, 0
+		}
+		if e := d.exponent(); w < 1<<53 && e <= 0 && e >= -22 {
+			if e == 0 {
+				f := float64(w)
+				if d.negative() {
+					f = -f
+				}
+				return f, 0
+			}
+			k := uint(-e)
+			f := float64(w) / float64Pow10[k]
+			b := math.Float64bits(f)
+			m := b&(1<<52-1) | 1<<52
+			s := 1075 - int(b>>52) - int(k)
+			if s >= 1 && s <= 127 {
+				phi, plo := bits.Mul64(m, float64Fives[k])
+				var whi, wlo uint64
+				if s < 64 {
+					whi, wlo = w>>(64-uint(s)), w<<uint(s)
+				} else {
+					whi = w << (uint(s) - 64)
+				}
+				var conditions Conditions
+				if phi != whi || plo != wlo {
+					up := phi > whi || phi == whi && plo > wlo
+					conditions = Inexact | Rounded | roundingDirection(up, d.negative())
+				}
+				if d.negative() {
+					f = -f
+				}
+				return f, conditions
+			}
+		}
+	}
 	return d.float64Rounded(TiesToEven)
 }
 
@@ -1227,13 +1214,22 @@ func binary64Position(x [3]uint64, e int64) (pos uint64, onBoundary bool) {
 		cell = 0
 	default:
 		k, r := shift/64, uint(shift%64)
-		cell = x[k] >> r
-		if r > 0 && k < 2 {
-			cell |= x[k+1] << (64 - r)
-		}
-		onBoundary = x[k]&(1<<r-1) == 0
-		for _, word := range x[:k] {
-			onBoundary = onBoundary && word == 0
+		switch k {
+		case 0:
+			cell = x[0] >> r
+			if r > 0 {
+				cell |= x[1] << (64 - r)
+			}
+			onBoundary = x[0]&(1<<r-1) == 0
+		case 1:
+			cell = x[1] >> r
+			if r > 0 {
+				cell |= x[2] << (64 - r)
+			}
+			onBoundary = x[0] == 0 && x[1]&(1<<r-1) == 0
+		default:
+			cell = x[2] >> r
+			onBoundary = x[0]|x[1] == 0 && x[2]&(1<<r-1) == 0
 		}
 	}
 	b := uint64(ulp+1074)<<52 + cell>>1

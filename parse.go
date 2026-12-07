@@ -60,8 +60,10 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 	// Leading zeros take scan work but no coefficient storage; written
 	// trailing zeros count as significant digits.
 	integral, fraction := parts.integral, parts.fraction
-	integral = integral[zeroSpan(integral):]
-	if len(integral) == 0 {
+	if len(integral) > 0 && integral[0] == '0' {
+		integral = integral[zeroSpan(integral):]
+	}
+	if len(integral) == 0 && len(fraction) > 0 && fraction[0] == '0' {
 		fraction = fraction[zeroSpan(fraction):]
 	}
 	significant := max(len(integral)+len(fraction), 1)
@@ -213,6 +215,10 @@ func accumulateWords[T Literal](lo, hi uint64, digits T) (uint64, uint64, bool) 
 			chunk = chunk*10 + uint64(digits[i]-'0')
 		}
 		digits = digits[k:]
+		if lo|hi == 0 {
+			lo = chunk
+			continue
+		}
 		carry, low := bits.Mul64(lo, pow10Words[k])
 		overflow, high := bits.Mul64(hi, pow10Words[k])
 		low, c := bits.Add64(low, chunk, 0)
@@ -248,6 +254,7 @@ func fillCoefficientLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
 		s := fraction[end : end+36]
 		_ = s[35]
 		out := limbs[i : i+4]
+		_ = out[3]
 		out[0] = nineDigits(s[27], load64(s[28:36]))
 		out[1] = nineDigits(s[18], load64(s[19:27]))
 		out[2] = nineDigits(s[9], load64(s[10:18]))
@@ -273,6 +280,7 @@ func fillCoefficientLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
 		s := integral[end : end+36]
 		_ = s[35]
 		out := limbs[i : i+4]
+		_ = out[3]
 		out[0] = nineDigits(s[27], load64(s[28:36]))
 		out[1] = nineDigits(s[18], load64(s[19:27]))
 		out[2] = nineDigits(s[9], load64(s[10:18]))
@@ -629,15 +637,6 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 // parseRoundInlineMax bounds the literals whose exact value parseWithContext
 // rounds in words: 38 bytes hold at most 38 digits, below 2^128.
 const parseRoundInlineMax = 38
-
-// parseRoundDigitsAdmitted reports whether a digit cap admits the rounding
-// source's work on a nonzero literal whose exact value the words hold, for
-// the outcomes the word rounding returns: the source caps the digits it
-// retains, the literal's D digits when they fit the precision and p digits
-// when it rounds, which is the result's count either way.
-func parseRoundDigitsAdmitted(exact Decimal, precision uint32, maxDigits uint64) bool {
-	return maxDigits == 0 || min(inlineDigits(exact.words), uint64(precision)) <= maxDigits
-}
 
 // parseExactWords is parseGeneral for a literal of at most
 // parseRoundInlineMax bytes, whose exact value is inline. It allocates

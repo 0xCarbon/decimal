@@ -1092,6 +1092,52 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 	}
 }
 
+// expandDyadic is the repeated-multiply reference for expandDyadicPoint.
+func expandDyadic(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64) {
+	n := 0
+	for v := m; v != 0; v /= decimalLimbBase {
+		buf[n] = uint32(v % decimalLimbBase)
+		n++
+	}
+	if e < 0 {
+		k := -e
+		for ; k >= 13; k -= 13 {
+			n = multiplyLimbsSmall(buf, n, 1220703125) // 5^13
+		}
+		if k > 0 {
+			factor := uint64(1)
+			for range k {
+				factor *= 5
+			}
+			n = multiplyLimbsSmall(buf, n, factor)
+		}
+		return buf[:n], e
+	}
+	k := e
+	for ; k >= 29; k -= 29 {
+		n = multiplyLimbsSmall(buf, n, 1<<29)
+	}
+	if k > 0 {
+		n = multiplyLimbsSmall(buf, n, 1<<uint(k))
+	}
+	return buf[:n], 0
+}
+
+func multiplyLimbsSmall(buf *[binary64Limbs]uint32, n int, factor uint64) int {
+	var carry uint64
+	for i := range n {
+		product := uint64(buf[i])*factor + carry
+		buf[i] = uint32(product % decimalLimbBase)
+		carry = product / decimalLimbBase
+	}
+	for carry != 0 {
+		buf[n] = uint32(carry % decimalLimbBase)
+		carry /= decimalLimbBase
+		n++
+	}
+	return n
+}
+
 // TestBinary64PlaceSmallMatchesGeneral pins the one-division placement to
 // the bounded and general placements, Float64 to strconv, and CompareFloat64
 // to the enclosure comparison, over random and boundary money-shaped values.

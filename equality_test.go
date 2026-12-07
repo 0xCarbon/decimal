@@ -1374,7 +1374,7 @@ func TestCompareEqualMetaMatchesGeneralPath(t *testing.T) {
 func TestReduceFastPathsMatchGeneral(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261207))
 	seed := maphash.MakeSeed()
-	var oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, multiZeroSmallTZ, multiZeroLargeTZ, wideHit int
+	var oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, shortTrailingZeros, longTrailingZeros, wideHit int
 	check := func(d Decimal) {
 		t.Helper()
 		got := d.Reduce()
@@ -1435,7 +1435,7 @@ func TestReduceFastPathsMatchGeneral(t *testing.T) {
 			tz := 2 + rng.Intn(2)
 			w := (uint64(rng.Intn(100_000))*2 + 1) * pow10Words[tz]
 			d = inlineDecimal(uint128{lo: w}, e, neg)
-			multiZeroSmallTZ++
+			shortTrailingZeros++
 		case 6:
 			// 4..18 trailing zeros (tests tz >= 4 branch in inlineReduce)
 			tz := 4 + rng.Intn(15)
@@ -1444,7 +1444,7 @@ func TestReduceFastPathsMatchGeneral(t *testing.T) {
 				base = uint64(rng.Intn(1000))*2 + 1
 			}
 			d = inlineDecimal(uint128{lo: base * pow10Words[tz]}, e, neg)
-			multiZeroLargeTZ++
+			longTrailingZeros++
 		default:
 			hi := uint64(1 + rng.Intn(1000))
 			lo := rng.Uint64()
@@ -1456,8 +1456,8 @@ func TestReduceFastPathsMatchGeneral(t *testing.T) {
 		}
 		check(d)
 	}
-	if oddHit < 1000 || zeroHit < 1000 || evenNoZero < 1000 || oneZeroOdd < 1000 || oneZeroEven < 1000 || multiZeroSmallTZ < 1000 || multiZeroLargeTZ < 1000 || wideHit < 1000 {
-		t.Fatalf("vacuous Reduce coverage: odd=%d zero=%d evenNo0=%d oneOdd=%d oneEven=%d smallTZ=%d largeTZ=%d wide=%d",
-			oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, multiZeroSmallTZ, multiZeroLargeTZ, wideHit)
+	if oddHit < 1000 || zeroHit < 1000 || evenNoZero < 1000 || oneZeroOdd < 1000 || oneZeroEven < 1000 || shortTrailingZeros < 1000 || longTrailingZeros < 1000 || wideHit < 1000 {
+		t.Fatalf("vacuous Reduce coverage: odd=%d zero=%d evenNo0=%d oneOdd=%d oneEven=%d shortZeros=%d longZeros=%d wide=%d",
+			oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, shortTrailingZeros, longTrailingZeros, wideHit)
 	}
 }

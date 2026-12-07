@@ -5,6 +5,7 @@ package decimal
 import (
 	"database/sql/driver"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 )
@@ -50,21 +51,20 @@ func (d *Decimal) Scan(src any) error {
 				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
 				return nil
 			}
+		case SQLDecimal:
+			*d = s.Decimal
+			return nil
+		case int64:
+			*d = inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0)
+			return nil
 		}
 	}
 	return d.scanDefault(src)
 }
 
+//go:noinline
 func (d *Decimal) scanDefault(src any) error {
-	if d == nil || src == nil {
-		return newError("Scan", ErrInvalidOperation)
-	}
-	v, err := scanValue(src, Budget{}, "Scan")
-	if err != nil {
-		return err
-	}
-	*d = v
-	return nil
+	return d.scan(src, Budget{}, "Scan")
 }
 
 // ScanWithBudget is Scan with a Budget, for direct calls.
@@ -117,25 +117,20 @@ func (n *NullDecimal) Scan(src any) error {
 				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
 				return nil
 			}
+		case SQLDecimal:
+			*n = NullDecimal{Decimal: s.Decimal, Valid: true}
+			return nil
+		case int64:
+			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0), Valid: true}
+			return nil
 		}
 	}
 	return n.scanDefault(src)
 }
 
+//go:noinline
 func (n *NullDecimal) scanDefault(src any) error {
-	if n == nil {
-		return newError("Scan", ErrInvalidOperation)
-	}
-	if src == nil {
-		*n = NullDecimal{}
-		return nil
-	}
-	v, err := scanValue(src, Budget{}, "Scan")
-	if err != nil {
-		return err
-	}
-	*n = NullDecimal{Decimal: v, Valid: true}
-	return nil
+	return n.scan(src, Budget{}, "Scan")
 }
 
 // ScanWithBudget is Scan with a Budget, for direct calls.
@@ -165,7 +160,11 @@ func (n NullDecimal) Value() (driver.Value, error) {
 	if !n.Valid {
 		return nil, nil
 	}
-	return n.Decimal.Value()
+	text, err := n.Decimal.text(0, math.MaxInt)
+	if err != nil {
+		return nil, err
+	}
+	return text, nil
 }
 
 // scanValue classifies the source by its exact dynamic type and converts

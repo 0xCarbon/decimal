@@ -371,12 +371,12 @@ func TestScanWithBudget(t *testing.T) {
 		{0.1, Budget{MaxWork: 434}, false}, {0.1, Budget{MaxWork: 435}, true},
 		{0.1, Budget{MaxDigits: 54}, false}, {0.1, Budget{MaxDigits: 55}, true},
 		// A 20-byte coefficient: n = 160 bits, U = ⌊160·30103/100000⌋+1 = 49, W = (2·6)²+2·6 = 156.
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxInputBytes: 19}, false},
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxInputBytes: 20}, true},
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxDigits: 48}, false},
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxDigits: 49}, true},
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxWork: 155}, false},
-		{decimalSource{coefficient: make20(), exponent: -3}, Budget{MaxWork: 156}, true},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxInputBytes: 19}, false},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxInputBytes: 20}, true},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxDigits: 48}, false},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxDigits: 49}, true},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxWork: 155}, false},
+		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxWork: 156}, true},
 	} {
 		d := populated
 		err := d.ScanWithBudget(tc.src, tc.budget)
@@ -499,7 +499,7 @@ func TestScanPrecedence(t *testing.T) {
 	}
 }
 
-func make20() []byte {
+func coefficientBytes20() []byte {
 	b := make([]byte, 20)
 	for i := range b {
 		b[i] = byte(0x91 + i)
@@ -1135,10 +1135,10 @@ func TestScanEveryIntegerKind(t *testing.T) {
 	}
 }
 
-// TestSQLScanFastPathsMatchGeneral pins the unbudgeted string/[]byte/nil fast
-// paths of (*Decimal).Scan and (*NullDecimal).Scan directly to scan().
+// TestSQLScanFastPathsMatchGeneral pins the unbudgeted string/[]byte/SQLDecimal/int64/nil
+// fast paths of (*Decimal).Scan and (*NullDecimal).Scan directly to scan().
 func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
-	var strFast, bytesFast, fallbackHit, nullNilHit int
+	var stringFast, bytesFast, sqlDecimalFast, int64Fast, fallbackHit, nullHit int
 	inputs := []any{
 		nil,
 		"0", "-0", "-0.00", "+0.00", "1234.56", "-999999.99", "1e-5", "+42E+3",
@@ -1146,12 +1146,17 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 		"12345678901234567890123456789012345",         // > inlineParseMax
 		[]byte("12345678901234567890123456789012345"), // > inlineParseMax
 		"", []byte(""), "not-a-number", []byte("1.2.3"), "1e999999999999",
-		int64(-42), float64(1.5), SQLDecimal{Decimal: MustParse("7.25")},
+		int64(0), int64(-42), int64(math.MinInt64), int64(math.MaxInt64),
+		float64(1.5), SQLDecimal{Decimal: MustParse("7.25")}, SQLDecimal{Decimal: MustParse("-0.000")},
 	}
 	rng := rand.New(rand.NewPCG(20261207, 4))
 	for range 2000 {
 		s := strconv.FormatInt(rng.Int64N(2_000_000)-1_000_000, 10) + "." + strconv.Itoa(10+rng.IntN(90))
 		inputs = append(inputs, s, []byte(s))
+	}
+	for range 200 {
+		v := rng.Int64()
+		inputs = append(inputs, v, SQLDecimal{Decimal: New(v, -2)})
 	}
 	sentinel := MustParse("987.654")
 	for _, src := range inputs {
@@ -1177,10 +1182,10 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 		}
 		switch s := src.(type) {
 		case nil:
-			nullNilHit++
+			nullHit++
 		case string:
 			if _, _, _, ok := parseInline(s); ok {
-				strFast++
+				stringFast++
 			} else {
 				fallbackHit++
 			}
@@ -1190,6 +1195,10 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 			} else {
 				fallbackHit++
 			}
+		case SQLDecimal:
+			sqlDecimalFast++
+		case int64:
+			int64Fast++
 		default:
 			fallbackHit++
 		}
@@ -1203,7 +1212,7 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 			t.Fatalf("nil receiver Scan err = %v; want Scan ErrInvalidOperation", err)
 		}
 	}
-	if strFast < 1000 || bytesFast < 1000 || fallbackHit < 5 || nullNilHit < 1 {
-		t.Fatalf("vacuous Scan coverage: str=%d bytes=%d fallback=%d nil=%d", strFast, bytesFast, fallbackHit, nullNilHit)
+	if stringFast < 1000 || bytesFast < 1000 || sqlDecimalFast < 200 || int64Fast < 200 || fallbackHit < 5 || nullHit < 1 {
+		t.Fatalf("vacuous Scan coverage: string=%d bytes=%d sqlDecimal=%d int64=%d fallback=%d null=%d", stringFast, bytesFast, sqlDecimalFast, int64Fast, fallbackHit, nullHit)
 	}
 }

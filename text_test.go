@@ -991,13 +991,13 @@ func TestOneWordPlainTextMatchesPlannedPath(t *testing.T) {
 	}
 }
 
-// TestTextSWARFastPathsMatchGeneral pins the SWAR fast paths in Decimal.text,
-// marshalCanonical and appendInlineText (e==0 w<1e8 and w<1e16, e==-2 w<1e7
-// and 1e7<=w<1e8, e==-1 w<1e7, plus textInlinePlain fallback and maxBytes
-// boundaries) against textSlow on the slow-band equivalent.
-func TestTextSWARFastPathsMatchGeneral(t *testing.T) {
+// TestTextPackedFastPathsMatchGeneral pins the packed-word fast paths in
+// Decimal.text, marshalCanonical, and appendInlineText (e==0 w<1e8 and w<1e16,
+// e==-2 and e==-3 with w<1e7 and 1e7<=w<1e8, e==-1 w<1e7, plus textInlinePlain
+// fallback and maxBytes boundaries) against textSlow on the slow-band equivalent.
+func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20261207, 2))
-	var e0Small, e0Mid, e0Large, e2Small, e2Mid, e1Small, otherPlain int
+	var exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain int
 	samples := []uint64{
 		0, 1, 9, 10, 99, 100, 999, 9999, 999_999, 1_000_000,
 		9_999_999, 10_000_000, 12_345_678, 99_999_999, 100_000_000,
@@ -1048,24 +1048,28 @@ func TestTextSWARFastPathsMatchGeneral(t *testing.T) {
 			}
 			switch {
 			case e == 0 && w < 1e8:
-				e0Small++
+				exp0Under1e8++
 			case e == 0 && w < 1e16:
-				e0Mid++
+				exp0Under1e16++
 			case e == 0:
-				e0Large++
+				exp0Large++
 			case e == -2 && w < 1e7:
-				e2Small++
+				expNeg2Under1e7++
 			case e == -2 && w < 1e8:
-				e2Mid++
+				expNeg2EightDigits++
+			case e == -3 && w < 1e7:
+				expNeg3Under1e7++
+			case e == -3 && w < 1e8:
+				expNeg3EightDigits++
 			case e == -1 && w < 1e7:
-				e1Small++
+				expNeg1Under1e7++
 			default:
 				otherPlain++
 			}
 		}
 	}
-	if e0Small < 1000 || e0Mid < 1000 || e0Large < 500 || e2Small < 1000 || e2Mid < 1000 || e1Small < 1000 || otherPlain < 5000 {
-		t.Fatalf("vacuous Text SWAR coverage: e0=%d/%d/%d e2=%d/%d e1=%d other=%d",
-			e0Small, e0Mid, e0Large, e2Small, e2Mid, e1Small, otherPlain)
+	if exp0Under1e8 < 1000 || exp0Under1e16 < 1000 || exp0Large < 500 || expNeg2Under1e7 < 1000 || expNeg2EightDigits < 1000 || expNeg3Under1e7 < 1000 || expNeg3EightDigits < 1000 || expNeg1Under1e7 < 1000 || otherPlain < 5000 {
+		t.Fatalf("vacuous Text packed coverage: exp0=%d/%d/%d expNeg2=%d/%d expNeg3=%d/%d expNeg1=%d other=%d",
+			exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain)
 	}
 }

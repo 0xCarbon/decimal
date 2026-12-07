@@ -168,21 +168,16 @@ d, _, err := decimal.ParseWithContext(input, ctx)
 
 ## Documentation
 
-- [Semantics reference](docs/reference/semantics.md) (`docs/reference/semantics.md`):
-  value model, cohorts, contexts, conditions, errors and budgets
-- [API guide](docs/api-guide.md) (`docs/api-guide.md`): naming, choosing a
-  call, handling results
-- [Cookbook](docs/cookbook.md) (`docs/cookbook.md`): money rounding and
-  map keys
-- [Interop guide](docs/interop.md) (`docs/interop.md`): `database/sql` and
-  a driver matrix, SQL `DECIMAL(p,s)` columns, JSON, binary coefficients
-  and `float64`
-- [Correct rounding](docs/reference/correct-rounding.md)
-  (`docs/reference/correct-rounding.md`): the argument and tests behind
-  each correctly rounded operation
-- [Design rationale](docs/rationale.md) (`docs/rationale.md`): why the
-  value space, precision model, rounding catalog, budgets and API are what
-  they are
+- [Semantics reference](docs/reference/semantics.md): value model, cohorts,
+  contexts, conditions, errors and budgets
+- [API guide](docs/api-guide.md): naming, choosing a call, handling results
+- [Cookbook](docs/cookbook.md): money rounding and map keys
+- [Interop guide](docs/interop.md): `database/sql` and a driver matrix, SQL
+  `DECIMAL(p,s)` columns, JSON, binary coefficients and `float64`
+- [Correct rounding](docs/reference/correct-rounding.md): the argument and
+  tests behind each correctly rounded operation
+- [Design rationale](docs/rationale.md): why the value space, precision
+  model, rounding catalog, budgets and API are what they are
 - [Architecture](ARCHITECTURE.md): repository layout and verification
 - The package documentation: `go doc -all github.com/0xCarbon/decimal`
 
@@ -207,37 +202,38 @@ faster).
 
 | family | workload | fastest incumbent | `decimal` time | incumbent time | speedup |
 | --- | --- | --- | ---: | ---: | ---: |
-| F1 parse | `"1234.56"` | govalues | 10.6 ns | 22.7 ns | 2.14x |
-|  | 19-digit integer | govalues | 12.3 ns | 51.8 ns | 4.21x |
-|  | 40 digits | shopspring | 73.7 ns | 373 ns | 5.06x |
-|  | exponent form | shopspring | 12.1 ns | 60.5 ns | 5.00x |
-| F2 aggregate | 1000 exact mixed-scale additions | govalues | 5.05 µs | 8.30 µs | 1.64x |
-| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.85 µs | 14.1 µs | 3.66x |
-| F4 format | plain | govalues | 16.9 ns | 21.0 ns | 1.24x |
-|  | fixed, 2 places | govalues | 20.9 ns | 25.9 ns | 1.24x |
-|  | scientific | apd | 26.9 ns | 143 ns | 5.32x |
-| F5 map key | 1024 string keys | govalues | 118 µs | 147 µs | 1.25x |
-| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.77 ns | 22.6 ns | 4.74x |
-|  | multiply, 19 digits | ericlagergren | 4.25 ns | 23.7 ns | 5.58x |
-|  | divide to 2 places | shopspring | 13.0 ns | 172 ns | 13.23x |
-|  | divide by 4 | shopspring | 9.60 ns | 112 ns | 11.67x |
-|  | compare | shopspring | 2.92 ns | 6.33 ns | 2.17x |
-| F7 JSON | encode + decode, bare number | govalues | 34.5 ns | 54.3 ns | 1.57x |
-|  | encode + decode, quoted number | govalues | 36.3 ns | 55.9 ns | 1.54x |
-| F8 `database/sql` | Valuer + Scan | govalues | 796 ns | 823 ns | 1.03x |
-|  | `SQLDecimal` compose | apd | 656 ns | 684 ns | 1.04x |
-|  | `NullDecimal` round trip | govalues | 793 ns | 780 ns | 0.98x |
+| F1 parse | `"1234.56"` | govalues | 10.5 ns | 22.6 ns | 2.15x |
+|  | 19-digit integer | govalues | 12.0 ns | 50.8 ns | 4.23x |
+|  | 40 digits | shopspring | 64.0 ns | 363 ns | 5.67x |
+|  | exponent form | ericlagergren | 11.7 ns | 60.0 ns | 5.13x |
+| F2 aggregate | 1000 exact mixed-scale additions | govalues | 4.90 µs | 8.13 µs | 1.66x |
+| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.24 µs | 13.6 µs | 4.20x |
+| F4 format | plain | govalues | 15.9 ns | 20.3 ns | 1.28x |
+|  | fixed, 2 places | govalues | 20.0 ns | 24.9 ns | 1.25x |
+|  | scientific | apd | 25.7 ns | 128 ns | 4.98x |
+| F5 map key | 1024 string keys | govalues | 114 µs | 149 µs | 1.31x |
+| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.84 ns | 22.2 ns | 4.59x |
+|  | multiply, 19 digits | ericlagergren | 4.19 ns | 23.4 ns | 5.58x |
+|  | divide to 2 places | shopspring | 12.3 ns | 160 ns | 13.01x |
+|  | divide by 4 | shopspring | 9.49 ns | 105 ns | 11.06x |
+|  | compare | shopspring | 2.87 ns | 6.18 ns | 2.15x |
+| F7 JSON | encode + decode, bare number | govalues | 32.3 ns | 53.3 ns | 1.65x |
+|  | encode + decode, quoted number | govalues | 32.4 ns | 53.7 ns | 1.66x |
+| F8 `database/sql` | Valuer + Scan | govalues | 741 ns | 794 ns | 1.07x |
+|  | `SQLDecimal` compose | apd | 614 ns | 679 ns | 1.11x |
+|  | `NullDecimal` round trip | govalues | 728 ns | 745 ns | 1.02x |
 
-The speedups of F1 to F7 are significant (Mann–Whitney, p < 0.001; F4
-fixed is p = 0.002), and in every F1–F7 row `decimal` allocates no more
-than the best incumbent, usually nothing. In F8 the samples of `decimal`
-and of the fastest incumbent overlap (p > 0.1): treat those rows as ties.
-F8 is the one family where `decimal` uses more memory: a `Decimal` is 32
-bytes, so the `driver.Value` round trip and the value-shaped
-`SQLDecimal`/`NullDecimal` wrappers move 28–48 more bytes per row (and one
-more allocation in compose), which the database round trip itself dwarfs.
+The speedups of F1 to F7 are significant (Mann–Whitney, p < 0.001), and in
+every F1–F7 row `decimal` allocates no more than the best incumbent,
+usually nothing. In F8 the medians are slightly ahead of the fastest
+incumbent, but the samples overlap under `benchcmp -dominance`: treat those
+rows as ties. F8 is the one family where `decimal` uses more memory: a
+`Decimal` is 32 bytes, so the `driver.Value` round trip and the
+value-shaped `SQLDecimal`/`NullDecimal` wrappers move 28–48 more bytes per
+row (and one more allocation in compose), which the database round trip
+itself dwarfs.
 
-To reproduce:
+To reproduce a quick run:
 
 ```sh
 make bench-incumbents BENCH_COUNT=10   # writes dist/incumbents.txt
@@ -245,8 +241,9 @@ go run ./tools/benchcmp -dominance -ref decimal dist/incumbents.txt
 ```
 
 See [benchmarks/incumbents/README.md](benchmarks/incumbents/README.md) for
-the method and what each family measures. Absolute times vary with the
-host; compare libraries only within one interleaved run on one machine.
+the full interleaved procedure (`go test -c` + looped `-test.count 1`) used
+for the table above and the complete variant list. Absolute times vary with
+the host; compare libraries only within one interleaved run on one machine.
 
 ## Development
 

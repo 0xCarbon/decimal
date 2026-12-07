@@ -395,7 +395,7 @@ func TestCoefficientLanesDoNotAllocate(t *testing.T) {
 		"NewInt128":         func() { _ = NewInt128(-5, 7, -2) },
 		"CoefficientInt128": func() { _, _, _ = d.CoefficientInt128() },
 		"decode16":          func() { _, _ = NewTwosComplement(enc, binary.LittleEndian, -2) },
-		"decode32-padded":   func() { _, _ = NewTwosComplement(make32, binary.BigEndian, -2) },
+		"decode32-padded":   func() { _, _ = NewTwosComplement(paddedTwosComplement32, binary.BigEndian, -2) },
 		"encode16":          func() { coefficientSink, _ = d.AppendTwosComplement(buf[:0], 16, binary.BigEndian) },
 		"encode32":          func() { coefficientSink, _ = d.AppendTwosComplement(buf[:0], 32, binary.LittleEndian) },
 		"decompose":         func() { _, _, coefficientSink, _ = SQLDecimal{d}.Decompose(buf[:0]) },
@@ -406,7 +406,7 @@ func TestCoefficientLanesDoNotAllocate(t *testing.T) {
 	}
 }
 
-var make32 = append(make([]byte, 30), 0x00, 0x6E)
+var paddedTwosComplement32 = append(make([]byte, 30), 0x00, 0x6E)
 
 // TestTwosComplementInlinePathMatchesGeneral pins the 128-bit decoder for at
 // most 16 bytes to the general Horner conversion (a fast path never owns

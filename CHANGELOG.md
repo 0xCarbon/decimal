@@ -6,6 +6,28 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Display, canonical text, and JSON: fused one-word `TiesToEven` rounding and
+  packed 64-bit digit formatting (`alignPackedInt`, `alignPackedFrac7`,
+  `alignPackedFrac8`) in `Fixed`, `Text`, `String`, `MarshalText`,
+  `MarshalJSON`, `AppendText`, and `AppendFixed`; inline 1- and 2-digit
+  exponents and packed 8-digit mantissas in `Scientific` and `Engineering`;
+  direct inline `UnmarshalJSON` dispatch; smaller hot stack frames via
+  out-of-line slow fallbacks.
+- Arithmetic, equality, SQL, and conversions: specialized 1- and 2-digit
+  inline `Quantize` rounding with direct zero return, single-division
+  `inlineDivWord` when `x.hi < y` and fused negative-shift `inlineDivTrunc`,
+  reciprocal `divPow10Wide` in `splitWide`, `inlineReduceWide`, and
+  `inlineStripWide`, inlineable odd-value `Reduce` and `reduceEven`,
+  smaller `Hasher.Hash` and `Compare` frames, unbudgeted inline `Scan`
+  fast paths (`string`, `[]byte`, `SQLDecimal`, `int64`), direct
+  `NullDecimal.Value` text call, out-of-line slow encoders for magnitude
+  and two's complement, direct `Float64()` small-decimal path, one-word
+  `sqrtWords`, and `PowWithContext` truncation/squaring improvements.
+- Refreshed incumbent benchmark table in `README.md`, tightened in-code and
+  repository documentation, and clarified internal and test symbol names.
+
 ## [1.0.1] - 2026-12-07
 
 Performance release; no changes to the exported API, semantics, cohorts,

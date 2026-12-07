@@ -765,11 +765,11 @@ func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 	}
 }
 
-// f4FixedCorpusForTest replicates the F4 fixed2dp corpus of
+// fixedDisplayCorpus replicates the F4 fixed2dp corpus of
 // benchmarks/portfolio_test.go (f4FormatInputs, seed 20260918): the plain,
 // fixed and scientific draws interleave on one source, so all three are
 // drawn to keep the fixed inputs identical.
-func f4FixedCorpusForTest() []string {
+func fixedDisplayCorpus() []string {
 	r := rand.New(rand.NewSource(20260918))
 	digits := func(n int) string {
 		b := make([]byte, n)
@@ -838,7 +838,7 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocation accounting runs in the full suite")
 	}
-	corpus := f4FixedCorpusForTest()
+	corpus := fixedDisplayCorpus()
 	values := make([]Decimal, len(corpus))
 	outputs := make([][]byte, len(corpus))
 	for i, input := range corpus {
@@ -935,7 +935,7 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 		if err != nil || got != tc.want || generalErr != nil || general != tc.want || fixedRatOracle(t, tc.input, int(tc.places)) != tc.want {
 			t.Fatalf("Fixed(%d) of %s = %q, %v; planner %q, %v; want %q", tc.places, tc.input, got, err, general, generalErr, tc.want)
 		}
-		if _, ok := d.fixedTiesToEven(tc.places); !ok {
+		if _, ok := d.fixedTiesToEvenAdmitted(tc.places, displayLimits{}); !ok {
 			t.Fatalf("Fixed(%d) of %s deferred; the plan vectors are fast-path inputs", tc.places, tc.input)
 		}
 	}
@@ -963,7 +963,7 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 				t.Fatalf("Fixed(%d) of %s = %q; oracle %q", places, source, got, want)
 			}
 		}
-		fast, ok := d.fixedTiesToEven(places)
+		fast, ok := d.fixedTiesToEvenAdmitted(places, displayLimits{})
 		if !ok {
 			deferred++
 			return
@@ -1030,7 +1030,7 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 		{New(1, 0), 20}, {New(1, 0), 25}, {New(5, -21), 1}, {New(math.MaxInt64, 0), 2},
 		{New(2, 18), 2}, {MustParse("18446744073709551616E-2"), 2}, {asSlowBand(New(12345, -3)), 2},
 	} {
-		if _, ok := tc.d.fixedTiesToEven(tc.places); ok {
+		if _, ok := tc.d.fixedTiesToEvenAdmitted(tc.places, displayLimits{}); ok {
 			t.Fatalf("fast path served Fixed(%d) of %v", tc.places, tc.d)
 		}
 	}
@@ -1206,7 +1206,7 @@ func TestDisplayAppendFormsMatchStrings(t *testing.T) {
 						checkAppended(t, "AppendScientific", d, prefix, got, gotErr, want, wantErr)
 					}
 					if opts == (DisplayOptions{}) {
-						if _, ok := d.fixedTiesToEven(places); ok {
+						if _, ok := d.fixedTiesToEvenAdmitted(places, displayLimits{}); ok {
 							directPaths++
 						}
 					}
@@ -1351,14 +1351,14 @@ func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
 	}
 }
 
-// TestDisplayFusedSWARFastPathsMatchPlanner pins every branch of the fused
-// Decimal.Fixed and Scientific SWAR emitters (2dp q<1e7, 1e7<=q<1e8,
+// TestDisplayPackedFastPathsMatchPlanner pins every branch of the fused
+// Decimal.Fixed and Scientific packed emitters (2dp q<1e7, 1e7<=q<1e8,
 // 1e8<=q<1e10, q>=1e10, 0dp q<1e8, cut-1 branchless tie-to-even, negative
 // rounding to zero, and scientific 1-digit/2-digit/3+-digit exponents with
 // places<=8 and places>8) to the display planner with non-vacuous branch guards.
-func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
+func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
 	rng := randv2.New(randv2.NewPCG(20261207, 1))
-	var fixedLT1e7, fixed1e7, fixed1e8, fixedLarge, fixed0dp, fixedNegZero int
+	var fixedUnder1e7, fixedEightDigits, fixedTwoChunk, fixedLarge, fixedZeroPlaces, fixedNegZero int
 	fixedWords := []uint64{
 		0, 1, 4, 5, 6, 9, 10, 15, 25, 99, 100, 999, 1000, 9995, 9999,
 		999_999, 1_000_000, 9_999_995, 9_999_999, 10_000_000, 10_000_005,
@@ -1393,19 +1393,19 @@ func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
 				if places == 2 {
 					switch {
 					case q < 1e7:
-						fixedLT1e7++
+						fixedUnder1e7++
 						if d.negative() && q == 0 && !qneg {
 							fixedNegZero++
 						}
 					case q < 1e8:
-						fixed1e7++
+						fixedEightDigits++
 					case q < 1e10:
-						fixed1e8++
+						fixedTwoChunk++
 					default:
 						fixedLarge++
 					}
 				} else if places == 0 && q < 1e8 {
-					fixed0dp++
+					fixedZeroPlaces++
 				}
 			}
 		}
@@ -1423,12 +1423,12 @@ func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
 			fixedNegZero++
 		}
 	}
-	if fixedLT1e7 < 1000 || fixed1e7 < 1000 || fixed1e8 < 1000 || fixedLarge < 1000 || fixed0dp < 1000 || fixedNegZero < 5 {
-		t.Fatalf("vacuous Fixed SWAR coverage: lt1e7=%d 1e7=%d 1e8=%d large=%d 0dp=%d negZero=%d",
-			fixedLT1e7, fixed1e7, fixed1e8, fixedLarge, fixed0dp, fixedNegZero)
+	if fixedUnder1e7 < 1000 || fixedEightDigits < 1000 || fixedTwoChunk < 1000 || fixedLarge < 1000 || fixedZeroPlaces < 1000 || fixedNegZero < 5 {
+		t.Fatalf("vacuous Fixed packed coverage: under1e7=%d eightDigits=%d twoChunk=%d large=%d zeroPlaces=%d negZero=%d",
+			fixedUnder1e7, fixedEightDigits, fixedTwoChunk, fixedLarge, fixedZeroPlaces, fixedNegZero)
 	}
 
-	var sci1, sci2, sci3, sciZeroSmall, sciLargePlaces int
+	var expOneDigit, expTwoDigits, expThreePlusDigits, zeroShortPlaces, widePlaces int
 	for _, e := range []int32{-105, -100, -99, -11, -10, -9, -1, 0, 1, 8, 9, 10, 98, 99, 100, 105} {
 		for _, w := range []uint64{0, 1, 9, 10, 999, 999_999, 12_345_678, 999_999_999, 123_456_789_012_345} {
 			for _, neg := range []bool{false, true} {
@@ -1444,10 +1444,10 @@ func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
 						t.Fatalf("Scientific(%d) of %v deferred unexpectedly", places, d)
 					}
 					if w == 0 && places <= 8 {
-						sciZeroSmall++
+						zeroShortPlaces++
 					}
 					if places > 8 {
-						sciLargePlaces++
+						widePlaces++
 					}
 					x := int64(e) + int64(wordDigits(w)) - 1
 					if w == 0 {
@@ -1456,18 +1456,18 @@ func TestDisplayFusedSWARFastPathsMatchPlanner(t *testing.T) {
 					mag := max(x, -x)
 					switch {
 					case mag < 10:
-						sci1++
+						expOneDigit++
 					case mag < 100:
-						sci2++
+						expTwoDigits++
 					default:
-						sci3++
+						expThreePlusDigits++
 					}
 				}
 			}
 		}
 	}
-	if sci1 < 100 || sci2 < 100 || sci3 < 100 || sciZeroSmall < 50 || sciLargePlaces < 100 {
-		t.Fatalf("vacuous Scientific coverage: exp1=%d exp2=%d exp3=%d zeroSmall=%d largePlaces=%d",
-			sci1, sci2, sci3, sciZeroSmall, sciLargePlaces)
+	if expOneDigit < 100 || expTwoDigits < 100 || expThreePlusDigits < 100 || zeroShortPlaces < 50 || widePlaces < 100 {
+		t.Fatalf("vacuous Scientific coverage: expOne=%d expTwo=%d expThreePlus=%d zeroShort=%d widePlaces=%d",
+			expOneDigit, expTwoDigits, expThreePlusDigits, zeroShortPlaces, widePlaces)
 	}
 }

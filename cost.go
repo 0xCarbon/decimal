@@ -203,44 +203,17 @@ func (c Cost) Max(o Cost) Cost {
 }
 
 func estimateAddSub(x, y Shape, subtract bool, op string) (Cost, error) {
-	var t costTally
-	work, digits := addSubTariff(&t, x, y, subtract)
-	count := 1 + (digits-1)/9
-	if t.overflow {
-		return estimateError(ErrInsufficientStorage)
-	}
-	if _, err := arithmeticLimbCount(digits, op); err != nil {
-		return estimateError(ErrInsufficientStorage)
-	}
-	heap := publishBytes(&t, digits, count)
-	return finishCost(&t, Cost{WorkUnits: work, Digits: digits, HeapBytes: heap})
+	sx := reduceSpan{hi: x.Digits, exponent: int64(x.Exponent), negative: x.Negative}
+	sy := reduceSpan{hi: y.Digits, exponent: int64(y.Exponent), negative: y.Negative != subtract}
+	return estimateAddSubSpans(sx, sy, op)
 }
 
 // addSubTariff is the exact Add/Sub work charge and exact result digit bound
 // over the aligned span L, with a zero shape counted as one digit.
 func addSubTariff(t *costTally, x, y Shape, subtract bool) (work, digits uint64) {
-	e := min(x.Exponent, y.Exponent)
-	sa, sb := uint64(int64(x.Exponent)-int64(e)), uint64(int64(y.Exponent)-int64(e))
-	dx, dy := max(x.Digits, 1), max(y.Digits, 1)
-	spanX, spanY := t.add(dx, sa), t.add(dy, sb)
-	L := max(spanX, spanY)
-	var ok bool
-	if x.Negative == (y.Negative != subtract) {
-		// Same effective signs: a carry adds a digit only where the aligned
-		// spans overlap.
-		work, ok = addSubSameCharge(dx, dy, L)
-		digits = L
-		if sa < spanY && sb < spanX {
-			digits = t.add(L, 1)
-		}
-	} else {
-		work, ok = addSubOppositeCharge(dx, dy, L)
-		digits = L
-	}
-	if !ok {
-		t.overflow = true
-	}
-	return work, digits
+	sx := reduceSpan{hi: x.Digits, exponent: int64(x.Exponent), negative: x.Negative}
+	sy := reduceSpan{hi: y.Digits, exponent: int64(y.Exponent), negative: y.Negative != subtract}
+	return addSubTariffSpan(t, sx, sy)
 }
 
 // estimateMul is EstimateMul at precision 0.

@@ -549,11 +549,6 @@ func (d Decimal) sqrtContextInline(ctx *Context, op string) (Decimal, Conditions
 	return finishContextInline(root, class, tPrime, etiny, int64(d.exponent()>>1), false, ctx, op)
 }
 
-func sqrtWide(n wide256) (uint128, bool) {
-	r, _, ok := sqrtWideRem(n)
-	return r, ok
-}
-
 // sqrtWideRem returns r = ⌊√n⌋ and rem = n − r² for 0 < n < 2^253. The
 // candidate is one Newton step from the root of the top 128 bits, rounded up;
 // exactness rests only on the closing invariant 0 ≤ n − r² ≤ 2r, maintained
@@ -627,18 +622,23 @@ func sqrtWideRem(n wide256) (uint128, wide256, bool) {
 // the candidate and one Newton step sharpens a two-word one; the closing
 // comparisons make the result exact whatever the seed.
 func sqrtWords(n uint128) uint64 {
-	var x uint64
 	if n.hi == 0 {
-		x = min(uint64(math.Sqrt(float64(n.lo))), math.MaxUint32)
-	} else {
-		x = ^uint64(0)
-		if s := math.Sqrt(float64(n.hi)*0x1p64 + float64(n.lo)); s < 0x1p64 {
-			x = uint64(s)
+		x := min(uint64(math.Sqrt(float64(n.lo))), math.MaxUint32)
+		for x*x > n.lo {
+			x--
 		}
-		if n.hi < x {
-			q, _ := bits.Div64(n.hi, n.lo, x)
-			x = x/2 + q/2 + x&q&1
+		for x < math.MaxUint32 && (x+1)*(x+1) <= n.lo {
+			x++
 		}
+		return x
+	}
+	x := ^uint64(0)
+	if s := math.Sqrt(float64(n.hi)*0x1p64 + float64(n.lo)); s < 0x1p64 {
+		x = uint64(s)
+	}
+	if n.hi < x {
+		q, _ := bits.Div64(n.hi, n.lo, x)
+		x = x/2 + q/2 + x&q&1
 	}
 	for {
 		hi, lo := bits.Mul64(x, x)

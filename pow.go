@@ -325,29 +325,7 @@ func powTop(v *coefficientView, dfull uint64) uint64 {
 // it trimmed.
 func powTruncate(v *coefficientView, s uint64, out []uint32) []uint32 {
 	clear(out)
-	whole, part := int(s/9), s%9
-	vs := v.limbs()
-	if whole >= len(vs) {
-		return out[:0]
-	}
-	kept := min(len(out), len(vs)-whole)
-	if part == 0 {
-		copy(out[:kept], vs[whole:whole+kept])
-		return trimLimbs(out[:kept])
-	}
-	scale := uint64(decimalPowers[9-part])
-	prevHi := uint32((uint64(vs[whole]) * scale) / decimalLimbBase)
-	for i := range kept {
-		var nextLo, nextHi uint32
-		if whole+i+1 < len(vs) {
-			p := uint64(vs[whole+i+1]) * scale
-			nextHi = uint32(p / decimalLimbBase)
-			nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
-		}
-		out[i] = prevHi + nextLo
-		prevHi = nextHi
-	}
-	return trimLimbs(out[:kept])
+	return trimLimbs(out[:shiftLimbsRight(out, v.limbs(), s)])
 }
 
 // powStrip is c = C/10^z as a view: a subslice of C's limbs when z is a
@@ -596,7 +574,7 @@ func powWideOdd(x Decimal, n int32) (power wide256, exponent int64, ok bool) {
 			return wide256{}, 0, false
 		}
 	}
-	power = mulWide(half.words, half.words)
+	power = sqrWide(half.words)
 	if !power.mulWords(x.words) {
 		return wide256{}, 0, false
 	}
@@ -859,11 +837,15 @@ func powTruncProduct(dst, prod []uint32, a, b *coefficientView, w uint64, up boo
 	var k uint64
 	if dp := limbsDigits(r); dp > w {
 		k = dp - w
-		v := powView(r)
-		guard, sticky, _ := quantizeDiscard(&v, k)
+		var droppedNonzero bool
+		if up {
+			v := powView(r)
+			guard, sticky, _ := quantizeDiscard(&v, k)
+			droppedNonzero = guard != 0 || sticky
+		}
 		shiftRightDigits(r, k)
 		r = trimLimbs(r)
-		if up && (guard != 0 || sticky) {
+		if droppedNonzero {
 			// A carry past r's top limb needs r = 10^(9·len(r)) − 1, so
 			// w = 9·len(r) < dp and the product's cleared limbs hold it.
 			r = incrementLimbs(r)

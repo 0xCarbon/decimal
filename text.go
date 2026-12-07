@@ -40,43 +40,28 @@ func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 			w := d.words.lo
 			e := int64(d.exponent())
 			neg := uint64(d.meta) >> 63 // zero always has sign bit clear
-			if w < 1e8 && (e == 0 || e == -2 || (e == -1 && w < 1e7)) {
+			if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
 				z := packEightDigits(uint32(w))
-				ascii := z | 0x3030_3030_3030_3030
-				sh := (neg * 8) & 63
 				var lo, hi uint64
 				var n int
 				switch e {
 				case 0:
-					lz := bits.TrailingZeros64(z|(1<<56)) >> 3 // 0..7
-					word := ascii >> ((uint(lz) * 8) & 63)
-					lo = (word << sh) | (neg * '-')
-					hi = word >> 56
-					n = 8 - lz
+					lo, hi, n = alignPackedInt(z, neg)
 				case -2:
 					if w < 1e7 {
-						word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
-						lz := bits.TrailingZeros64(z|(1<<40)) >> 3 // 1..5
-						word >>= (uint(lz-1) * 8) & 63
-						lo = (word << sh) | (neg * '-')
-						hi = word >> 56
-						n = 9 - lz
+						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
 					} else {
-						lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
-						d7 := ascii >> 56
-						lo = (lo9 << sh) | (neg * '-')
-						hi = (d7 << sh) | (neg * (lo9 >> 56))
-						n = 9
+						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+					}
+				case -3:
+					if w < 1e7 {
+						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
+					} else {
+						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
 					}
 				default: // e == -1 && w < 1e7
-					word := (ascii & 0xff00_0000_0000_0000) | (uint64('.') << 48) | ((ascii >> 8) & 0x0000_ffff_ffff_ffff)
-					lz := bits.TrailingZeros64(z|(1<<48)) >> 3 // 1..6
-					word >>= (uint(lz-1) * 8) & 63
-					lo = (word << sh) | (neg * '-')
-					hi = word >> 56
-					n = 9 - lz
+					lo, hi, n = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
 				}
-				n += int(neg)
 				if maxBytes != 0 && uint64(n) > maxBytes {
 					return "", newError("Text", ErrInsufficientStorage)
 				}
@@ -341,38 +326,34 @@ const inlineTextMax = 56
 
 // appendInlineText appends Text's canonical form for an inline coefficient,
 // refusing before any append when the exact size exceeds a positive quota.
-// The text is sized exactly and emitted once, right to left, into the
-// appended tail.
+// Common short plain scales pack left-aligned in 64-bit words; all
+// other inline shapes are sized and emitted right to left into the tail.
 func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 	if d.words.hi == 0 {
 		w := d.words.lo
 		e := int64(d.exponent())
-		if w < 1e8 && (e == 0 || e == -2) {
+		if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
 			z := packEightDigits(uint32(w))
-			ascii := z | 0x3030_3030_3030_3030
 			neg := uint64(d.meta) >> 63
-			sh := (neg * 8) & 63
 			var lo, hi uint64
 			var size int
-			if e == 0 {
-				lz := bits.TrailingZeros64(z|(1<<56)) >> 3
-				word := ascii >> ((uint(lz) * 8) & 63)
-				lo = (word << sh) | (neg * '-')
-				hi = word >> 56
-				size = 8 - lz + int(neg)
-			} else if w < 1e7 {
-				word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
-				lz := bits.TrailingZeros64(z|(1<<40)) >> 3
-				word >>= (uint(lz-1) * 8) & 63
-				lo = (word << sh) | (neg * '-')
-				hi = word >> 56
-				size = 9 - lz + int(neg)
-			} else {
-				lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
-				d7 := ascii >> 56
-				lo = (lo9 << sh) | (neg * '-')
-				hi = (d7 << sh) | (neg * (lo9 >> 56))
-				size = 9 + int(neg)
+			switch e {
+			case 0:
+				lo, hi, size = alignPackedInt(z, neg)
+			case -2:
+				if w < 1e7 {
+					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+				} else {
+					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+				}
+			case -3:
+				if w < 1e7 {
+					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
+				} else {
+					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
+				}
+			default: // e == -1 && w < 1e7
+				lo, hi, size = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
 			}
 			if maxBytes != 0 && uint64(size) > maxBytes {
 				return dst, newError("Text", ErrInsufficientStorage)
@@ -415,20 +396,16 @@ type wideCoefficient struct {
 	groups, n      int
 }
 
-// splitWide splits an inline coefficient of at least 2^64 with one
-// hardware division, and a second only at or above 10^19×2^64.
+// splitWide splits an inline coefficient of at least 2^64 using precomputed
+// 10^19 reciprocals, with a second split only at or above 10^19×2^64.
 func splitWide(w uint128) wideCoefficient {
-	const base = 10_000_000_000_000_000_000 // 10^19, the largest power below 2^64
-	// w = q×10^19 + low. q's high word is w.hi/10^19, a division by a
-	// constant, and its remainder seeds the one hardware division.
-	qhi := w.hi / base
-	qlo, low := bits.Div64(w.hi-qhi*base, w.lo, base)
-	if qhi == 0 {
-		return wideCoefficient{head: qlo, low: low, groups: 1, n: 19 + wordDigits(qlo)}
+	q, low := divPow10Wide(w, 19)
+	if q.hi == 0 {
+		return wideCoefficient{head: q.lo, low: low, groups: 1, n: 19 + wordDigits(q.lo)}
 	}
 	// q < 2^128/10^19 < 4×10^19: one leading digit and nineteen more.
-	top, mid := bits.Div64(qhi, qlo, base)
-	return wideCoefficient{head: top, mid: mid, low: low, groups: 2, n: 39}
+	top, mid := divPow10Wide(q, 19)
+	return wideCoefficient{head: top.lo, mid: mid, low: low, groups: 2, n: 39}
 }
 
 // emitDigits writes c's n digits so that they end just before dst[end] and
@@ -510,10 +487,11 @@ func plainTextSize(n, frac int) int {
 	return max(n-frac, 1) + 1 + frac
 }
 
-// emitInlinePlain fills dst, exactly plainTextSize long plus one byte for a
-// sign, right to left with w×10^-frac: frac fractional digits two per
-// division (zero once w is exhausted, which writes the left padding), the
-// point, then the integer digits, at least one, and '-' when negative.
+// emitInlinePlain writes w×10^-frac right-aligned at the end of dst (which
+// holds at least plainTextSize plus one sign byte) and returns the starting
+// index: frac fractional digits (eight or two per division, zero-padded on
+// the left), the point, the integer digits (at least one), and '-' when
+// negative.
 func emitInlinePlain(dst []byte, w uint64, frac int, negative bool) int {
 	i := len(dst)
 	if frac > 0 {
@@ -646,6 +624,36 @@ func packEightDigits(v uint32) uint64 {
 	y := q | (x-q*100)<<16
 	t := y * 103 >> 10 & 0x000f_000f_000f_000f
 	return t | (y-t*10)<<8
+}
+
+// alignPackedInt left-aligns packed 8-digit integer z (from packEightDigits)
+// with sign bit neg (0 or 1) into two little-endian words (lo, hi) of length n (1..9).
+func alignPackedInt(z, neg uint64) (lo, hi uint64, n int) {
+	lz := bits.TrailingZeros64(z|(1<<56)) >> 3 // 0..7
+	word := (z | 0x3030_3030_3030_3030) >> ((uint(lz) * 8) & 63)
+	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 8 - lz + int(neg)
+}
+
+// alignPackedFrac7 left-aligns packed 7-digit value z (w < 1e7) with a decimal
+// point placed by (highMask, dotWord, lowMask, unitBit) and sign bit neg
+// into (lo, hi) of length n (3..9).
+func alignPackedFrac7(z, neg, highMask, dotWord, lowMask, unitBit uint64) (lo, hi uint64, n int) {
+	ascii := z | 0x3030_3030_3030_3030
+	word := (ascii & highMask) | dotWord | ((ascii >> 8) & lowMask)
+	lz := bits.TrailingZeros64(z|unitBit) >> 3
+	word >>= (uint(lz-1) * 8) & 63
+	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 9 - lz + int(neg)
+}
+
+// alignPackedFrac8 left-aligns packed 8-digit value z (1e7 <= w < 1e8) with a
+// decimal point placed by (intMask, dotWord, fracMask) and sign bit neg
+// into (lo, hi) of length n (9..10).
+func alignPackedFrac8(z, neg, intMask, dotWord, fracMask uint64) (lo, hi uint64, n int) {
+	ascii := z | 0x3030_3030_3030_3030
+	signShift := (neg * 8) & 63
+	lowWord := (ascii & intMask) | dotWord | ((ascii & fracMask) << 8)
+	lastDigit := ascii >> 56
+	return (lowWord << signShift) | (neg * '-'), (lastDigit << signShift) | (neg * (lowWord >> 56)), 9 + int(neg)
 }
 
 // emitEight writes v < 10^8 as exactly eight digits ending just before

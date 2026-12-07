@@ -14,7 +14,10 @@ func (d Decimal) Quantize(targetExponent int32, mode RoundingMode) (Decimal, Con
 	if d.exponent() == targetExponent {
 		return d, 0, nil
 	}
-	if d.slow == nil && d.words.lo|d.words.hi != 0 {
+	if d.slow == nil {
+		if d.words.lo|d.words.hi == 0 {
+			return zeroDecimal(targetExponent), 0, nil
+		}
 		if result, events, refused, ok := inlineQuantize(d, targetExponent, mode); ok {
 			if refused {
 				return contextExactRefusal("Quantize")
@@ -22,7 +25,7 @@ func (d Decimal) Quantize(targetExponent int32, mode RoundingMode) (Decimal, Con
 			return result, events, nil
 		}
 	}
-	return d.quantizeLimbs(targetExponent, Context{rounding: mode}, limits{}, "Quantize")
+	return d.quantizeFallback(targetExponent, mode, "Quantize")
 }
 
 // QuantizeWithContext rounds to an explicit stored exponent under ctx.
@@ -38,7 +41,10 @@ func (d Decimal) RoundToIntegral(mode RoundingMode) (Decimal, Conditions, error)
 	if d.exponent() == 0 {
 		return d, 0, nil
 	}
-	if d.slow == nil && d.words.lo|d.words.hi != 0 {
+	if d.slow == nil {
+		if d.words.lo|d.words.hi == 0 {
+			return Decimal{}, 0, nil
+		}
 		if result, events, refused, ok := inlineQuantize(d, 0, mode); ok {
 			if refused {
 				return contextExactRefusal("RoundToIntegral")
@@ -46,7 +52,12 @@ func (d Decimal) RoundToIntegral(mode RoundingMode) (Decimal, Conditions, error)
 			return result, events, nil
 		}
 	}
-	return d.quantizeLimbs(0, Context{rounding: mode}, limits{}, "RoundToIntegral")
+	return d.quantizeFallback(0, mode, "RoundToIntegral")
+}
+
+//go:noinline
+func (d Decimal) quantizeFallback(targetExponent int32, mode RoundingMode, op string) (Decimal, Conditions, error) {
+	return d.quantizeLimbs(targetExponent, Context{rounding: mode}, limits{}, op)
 }
 
 // RoundToIntegralWithContext rounds to stored exponent zero under ctx.
@@ -336,27 +347,7 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 				out[0] = 1
 			}
 		default:
-			whole, part := int(cut/9), cut%9
-			vs := v.limbs()
-			if whole < len(vs) {
-				kept := min(len(out), len(vs)-whole)
-				if part == 0 {
-					copy(out[:kept], vs[whole:whole+kept])
-				} else {
-					scale := uint64(decimalPowers[9-part])
-					prevHi := uint32((uint64(vs[whole]) * scale) / decimalLimbBase)
-					for i := range kept {
-						var nextLo, nextHi uint32
-						if whole+i+1 < len(vs) {
-							p := uint64(vs[whole+i+1]) * scale
-							nextHi = uint32(p / decimalLimbBase)
-							nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
-						}
-						out[i] = prevHi + nextLo
-						prevHi = nextHi
-					}
-				}
-			}
+			shiftLimbsRight(out, v.limbs(), cut)
 			if roundUp {
 				for i := range out {
 					if out[i]++; uint64(out[i]) < decimalLimbBase {
@@ -382,4 +373,31 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 	out := make([]uint32, count)
 	fill(out)
 	return contextOutcome(publishOwned(out, target, d.negative()), events, ctx.traps, op)
+}
+
+// shiftLimbsRight writes ⌊src/10^cut⌋ into dst (caller-zeroed beyond the
+// returned length) and returns the number of limbs written.
+func shiftLimbsRight(dst, src []uint32, cut uint64) int {
+	whole, part := int(cut/9), cut%9
+	if whole >= len(src) {
+		return 0
+	}
+	kept := min(len(dst), len(src)-whole)
+	if part == 0 {
+		copy(dst[:kept], src[whole:whole+kept])
+		return kept
+	}
+	scale := uint64(decimalPowers[9-part])
+	prevHi := uint32((uint64(src[whole]) * scale) / decimalLimbBase)
+	for i := range kept {
+		var nextLo, nextHi uint32
+		if whole+i+1 < len(src) {
+			p := uint64(src[whole+i+1]) * scale
+			nextHi = uint32(p / decimalLimbBase)
+			nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
+		}
+		dst[i] = prevHi + nextLo
+		prevHi = nextHi
+	}
+	return kept
 }

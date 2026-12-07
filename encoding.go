@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"math"
-	"math/bits"
 )
 
 // UnmarshalText parses raw decimal bytes and replaces d only on success.
@@ -26,7 +25,7 @@ func (d *Decimal) UnmarshalText(text []byte) error {
 
 // Value returns the checked canonical decimal text as a string driver value.
 func (d Decimal) Value() (driver.Value, error) {
-	text, err := d.Text(0)
+	text, err := d.text(0, math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -54,32 +53,28 @@ func (d Decimal) marshalCanonical() ([]byte, error) {
 		if d.words.hi == 0 {
 			w := d.words.lo
 			e := int64(d.exponent())
-			neg := uint64(d.meta) >> 63
-			if w < 1e8 && (e == 0 || e == -2) {
+			if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
 				z := packEightDigits(uint32(w))
-				ascii := z | 0x3030_3030_3030_3030
-				sh := (neg * 8) & 63
+				neg := uint64(d.meta) >> 63
 				var lo, hi uint64
 				var size int
-				if e == 0 {
-					lz := bits.TrailingZeros64(z|(1<<56)) >> 3
-					word := ascii >> ((uint(lz) * 8) & 63)
-					lo = (word << sh) | (neg * '-')
-					hi = word >> 56
-					size = 8 - lz + int(neg)
-				} else if w < 1e7 {
-					word := (ascii & 0xffff_0000_0000_0000) | (uint64('.') << 40) | ((ascii >> 8) & 0x0000_00ff_ffff_ffff)
-					lz := bits.TrailingZeros64(z|(1<<40)) >> 3
-					word >>= (uint(lz-1) * 8) & 63
-					lo = (word << sh) | (neg * '-')
-					hi = word >> 56
-					size = 9 - lz + int(neg)
-				} else {
-					lo9 := (ascii & 0x0000_ffff_ffff_ffff) | (uint64('.') << 48) | ((ascii & 0x00ff_0000_0000_0000) << 8)
-					d7 := ascii >> 56
-					lo = (lo9 << sh) | (neg * '-')
-					hi = (d7 << sh) | (neg * (lo9 >> 56))
-					size = 9 + int(neg)
+				switch e {
+				case 0:
+					lo, hi, size = alignPackedInt(z, neg)
+				case -2:
+					if w < 1e7 {
+						lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+					} else {
+						lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+					}
+				case -3:
+					if w < 1e7 {
+						lo, hi, size = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
+					} else {
+						lo, hi, size = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
+					}
+				default: // e == -1 && w < 1e7
+					lo, hi, size = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
 				}
 				var b [16]byte
 				binary.LittleEndian.PutUint64(b[0:8], lo)
@@ -108,6 +103,11 @@ func (d Decimal) marshalCanonical() ([]byte, error) {
 		d.emitWideText(text, c)
 		return text, nil
 	}
+	return d.marshalCanonicalSlow()
+}
+
+//go:noinline
+func (d Decimal) marshalCanonicalSlow() ([]byte, error) {
 	layout, err := d.slowTextLayout(0, math.MaxInt)
 	if err != nil {
 		return nil, err

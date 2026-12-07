@@ -241,6 +241,8 @@ type bigIntIngressPlan struct {
 
 var runtimeBigIntTarget = bigIntTargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
 
+var slowCoefficientSize = uint64(reflect.TypeFor[slowCoefficient]().Size())
+
 func bigIntIngressRuntimeTarget() bigIntTarget {
 	return runtimeBigIntTarget
 }
@@ -291,7 +293,7 @@ func bigIntIngressPreflight(n uint64, budget Budget, target bigIntTarget) (bigIn
 	if !ok || !admitted(budget.MaxInputDigits, u, true) || !admitted(budget.MaxDigits, u, true) {
 		return bigIntIngressPlan{}, false
 	}
-	plan := bigIntIngressPlan{u: u, limbs: 1 + (u-1)/9, holderBytes: uint64(reflect.TypeFor[slowCoefficient]().Size())}
+	plan := bigIntIngressPlan{u: u, limbs: 1 + (u-1)/9, holderBytes: slowCoefficientSize}
 	if budget.MaxWork != 0 {
 		t, ok := arithmeticMul(plan.limbs, 2)
 		if !ok {
@@ -715,15 +717,20 @@ func (d Decimal) bigIntInline(z *big.Int) (*big.Int, bool) {
 	// The general path's word count, so both paths size z alike.
 	// Every w < 2^128 has at most 39 digits (at most 2 words on 64-bit,
 	// 4 on 32-bit), which every Go target admits.
-	digits := inlineDigits(w)
-	bitBound := (digits*332193 + 99999) / 100000
-	wordCount := int(1 + (bitBound-1)/bits.UintSize)
-	needed := (bits.Len64(w.lo) + bits.UintSize - 1) / bits.UintSize
-	if w.hi != 0 {
-		needed = 64/bits.UintSize + (bits.Len64(w.hi)+bits.UintSize-1)/bits.UintSize
-	}
-	if wordCount < needed {
-		return nil, false
+	var wordCount, needed int
+	if bits.UintSize == 64 && w.hi == 0 && w.lo < 10_000_000_000_000_000_000 {
+		wordCount, needed = 1, 1
+	} else {
+		digits := inlineDigits(w)
+		bitBound := (digits*332193 + 99999) / 100000
+		wordCount = int(1 + (bitBound-1)/bits.UintSize)
+		needed = (bits.Len64(w.lo) + bits.UintSize - 1) / bits.UintSize
+		if w.hi != 0 {
+			needed = 64/bits.UintSize + (bits.Len64(w.hi)+bits.UintSize-1)/bits.UintSize
+		}
+		if wordCount < needed {
+			return nil, false
+		}
 	}
 	var words []big.Word
 	if z != nil {

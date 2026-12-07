@@ -424,9 +424,9 @@ func (ev *evaluator) reduce(rl, rh []uint32, alo, ahi evalNum, L int) (evalNum, 
 	return rlo, rhi, q4, true
 }
 
-// ivDiv encloses the quotient of two intervals whose denominator excludes
+// intervalDiv encloses the quotient of two intervals whose denominator excludes
 // zero: the extreme directed endpoint quotients.
-func (ev *evaluator) ivDiv(st *evalStage, lo, hi []uint32, nlo, nhi, dlo, dhi evalNum, L int) (evalNum, evalNum) {
+func (ev *evaluator) intervalDiv(st *evalStage, lo, hi []uint32, nlo, nhi, dlo, dhi evalNum, L int) (evalNum, evalNum) {
 	mark := st.scope()
 	defer st.restore(mark)
 	tb, sb := st.buf(ev), st.buf(ev)
@@ -527,7 +527,7 @@ func (ev *evaluator) sinCosTanEnclose(st *evalStage, lo, hi []uint32, pr *evalPr
 	if evalSign(cLo) != evalSign(cHi) || cLo.isZero() {
 		return evalNum{}, evalNum{}, evalWide // the enclosure still meets a pole
 	}
-	l, h := ev.ivDiv(st, lo, hi, sLo, sHi, cLo, cHi, L)
+	l, h := ev.intervalDiv(st, lo, hi, sLo, sHi, cLo, cHi, L)
 	return evalOdd(l, h, neg)
 }
 

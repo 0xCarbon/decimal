@@ -72,7 +72,7 @@ exponent, a number of significant digits, or a `Context`.
   precision, rounding mode, optional exponent guards, traps and a budget.
   There is no package-level context and no global state that changes a
   result. The zero `Context{}` is exact.
-- **The scale of an exact result is predictable.** Each operation has a
+- **The scale of an exact result is predictable.** Each operation has an
   ideal exponent: the smaller one for addition, the sum for
   multiplication, the difference for division. Addition and
   multiplication return the exact result at it; exact division returns
@@ -182,19 +182,18 @@ argument, checker test and named oracle cases, is listed in the
   The decoding methods (`Scan`, `UnmarshalText` and peers) replace their
   receiver only on success.
 - **The signature tells you whether a call can round.** Operations fall
-  into four families: selections that cannot grow or fail (`Neg`,
-  `Max`), exact-or-error operations that return `(Decimal, error)`
-  (`Add`, `Div`), and instructed and context operations that return
+  into four families: selections that cannot grow or fail (`Neg`, `Max`),
+  exact-or-error operations that return `(Decimal, error)` (`Add`, `Div`),
+  and instructed and context operations that return
   `(Decimal, Conditions, error)` (`Quantize`; `AddWithContext`). No bare
-  form rounds silently: bare arithmetic returns the exact result or an
-  error, and the bare conversions that must round (`Float64`, the `Fixed`
-  display) document the rounding, `Float64` also reporting it.
-- **Budgets travel with the call.** A rounding operation has two forms,
-  the bare exact `X` and `XWithContext`, whose context carries the budget
-  (`Context{}.WithBudget(b)` is the budgeted exact call); target-exponent
-  and non-rounding operations have one `…WithBudget` form. Text takes a
-  byte limit (`Text`), display takes its budget in options, and JSON input
-  has `ParseJSONWithBudget`.
+  form rounds silently: bare arithmetic is exact or returns an error, and
+  the bare conversions that must round (`Float64`, `Fixed`, `Scientific`)
+  document the rounding, with `Float64` also returning `Conditions`.
+- **Budgets travel with the call.** As described in
+  [Budgets](#budgets-refuse-before-allocating), context-based operations
+  carry their `Budget` on `Context`, fixed-target and non-rounding
+  operations provide `…WithBudget` forms, `Text` takes a byte limit, and
+  display methods take a `Budget` in `DisplayOptions`.
 - **A usable zero value.** `var d decimal.Decimal` is 0.
 - **Why not a pointer carrier with a separate context (apd) or `math/big`
   style receivers.** Mutable receivers bring aliasing hazards back.

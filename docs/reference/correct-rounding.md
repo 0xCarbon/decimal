@@ -3,7 +3,7 @@
 An operation documented as correctly rounded returns, under a finite
 context, the exact mathematical result rounded once in the context's mode,
 with exact Conditions, including the direction. This page lists every such
-claim made in the package documentation and the README. Each row names the
+claim made in the package documentation, README, ARCHITECTURE and `docs/`. Each row names the
 argument the claim rests on, the test that checks that reduction or
 enclosure, and the named cases that validate the public results against an
 independent oracle; all of them run in every `go test` of the package.

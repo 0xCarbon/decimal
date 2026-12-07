@@ -704,3 +704,59 @@ func TestNullDecimalJSON(t *testing.T) {
 		t.Fatalf("nil receiver: %v", err)
 	}
 }
+
+// TestUnmarshalJSONFastPathMatchesFallback pins the direct inline dispatch in
+// (*Decimal).UnmarshalJSON and (*NullDecimal).UnmarshalJSON to their fallback
+// paths across bare, quoted, whitespace-framed, null and malformed inputs.
+func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261207))
+	tokens := [][]byte{
+		[]byte(`0`), []byte(`-0`), []byte(`-0.00`), []byte(`"0"`), []byte(`"-0.00"`),
+		[]byte(`null`), []byte(` null `), []byte(` 12.34 `), []byte(` "12.34" `),
+		[]byte(`""`), []byte(`"`), []byte(`""extra""`), []byte(`"1\u0032"`),
+		[]byte(`+1.23`), []byte(`01`), []byte(`1.`), []byte(`.5`), []byte(`bad`),
+		[]byte(`12345678901234567890123456789012345`),
+		[]byte(`"12345678901234567890123456789012345"`),
+	}
+	for range 1000 {
+		s := strconv.Itoa(rng.Intn(2_000_000)-1_000_000) + "." + strconv.Itoa(10+rng.Intn(90))
+		tokens = append(tokens, []byte(s), []byte(`"`+s+`"`))
+	}
+	sentinel := MustParse("77.88")
+	var bareFast, quotedFast, nullFast, fallbackHit int
+	for _, raw := range tokens {
+		gotD, wantD := sentinel, sentinel
+		gErr := gotD.UnmarshalJSON(raw)
+		wErr := wantD.unmarshalJSONFallback(raw)
+		if (gErr == nil) != (wErr == nil) || !sameCohort(gotD, wantD) {
+			t.Fatalf("Decimal.UnmarshalJSON(%q) = (%v, %v); fallback = (%v, %v)", raw, gotD, gErr, wantD, wErr)
+		}
+		gotN := NullDecimal{Decimal: sentinel, Valid: true}
+		wantN := NullDecimal{Decimal: sentinel, Valid: true}
+		gnErr := gotN.UnmarshalJSON(raw)
+		wnErr := wantN.unmarshalJSONFallback(raw)
+		if (gnErr == nil) != (wnErr == nil) || gotN.Valid != wantN.Valid || !sameCohort(gotN.Decimal, wantN.Decimal) {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%q) = (%+v, %v); fallback = (%+v, %v)", raw, gotN, gnErr, wantN, wnErr)
+		}
+		if len(raw) > 0 && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
+			if string(raw) == "null" {
+				nullFast++
+			} else if raw[0] == '"' && len(raw) >= 2 && raw[len(raw)-1] == '"' {
+				if _, _, _, ok := parseInline(raw[1 : len(raw)-1]); ok {
+					quotedFast++
+				} else {
+					fallbackHit++
+				}
+			} else if _, _, _, ok := parseJSONBareInline(raw); ok {
+				bareFast++
+			} else {
+				fallbackHit++
+			}
+		} else {
+			fallbackHit++
+		}
+	}
+	if bareFast < 500 || quotedFast < 500 || nullFast < 1 || fallbackHit < 10 {
+		t.Fatalf("vacuous UnmarshalJSON coverage: bare=%d quoted=%d null=%d fallback=%d", bareFast, quotedFast, nullFast, fallbackHit)
+	}
+}

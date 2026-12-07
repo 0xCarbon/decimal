@@ -266,7 +266,7 @@ func TestFMAAgainstBigOracle(t *testing.T) {
 				directed[1], directedConditions[1] = got, conditions
 			}
 		}
-		if exact.Sign() != 0 && !want0Range(exact, ideal, p, g) {
+		if exact.Sign() != 0 && !towardZeroOutOfRange(exact, ideal, p, g) {
 			quantum := directionPrecisionQuantum(exactRat, p, g.on, g.emin)
 			checkDirectedEnclosure(t, fmt.Sprintf("case %d", i), exactRat, quantum, directed[0], directedConditions[0], directed[1], directedConditions[1])
 		}
@@ -284,9 +284,9 @@ func TestFMAAgainstBigOracle(t *testing.T) {
 	}
 }
 
-// want0Range reports whether the oracle's TowardZero outcome is a range
+// towardZeroOutOfRange reports whether the oracle's TowardZero outcome is a range
 // error, where no directed pair exists to enclose.
-func want0Range(exact *big.Int, ideal, p int64, g fmaGuards) bool {
+func towardZeroOutOfRange(exact *big.Int, ideal, p int64, g fmaGuards) bool {
 	return fmaOracle(exact, ideal, p, TowardZero, g).rangeError
 }
 

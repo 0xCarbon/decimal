@@ -101,9 +101,9 @@ func newDivSource(d, other Decimal) divSource {
 type divPath uint8
 
 const (
-	divTiny   divPath = iota // R = 0, below half, no division
-	divHZero                 // k < 0 with no high part: R = 0, class from L = Cx
-	divDivide                // long division of an dn-digit numerator
+	divTiny     divPath = iota // R = 0, below half, no division
+	divHighZero                // k < 0 with no high part: R = 0, class from L = Cx
+	divDivide                  // long division of an dn-digit numerator
 )
 
 type divPlan struct {
@@ -158,7 +158,7 @@ func (s *divSource) plan(t int64) divPlan {
 		return p
 	}
 	if k < 0 && uint64(-k) >= s.dx {
-		p.path = divHZero
+		p.path = divHighZero
 		p.reads = s.dx
 		p.charge, p.ok = checkedSum(p.reads, s.dy, lower)
 		return p
@@ -235,7 +235,7 @@ func (s *divSource) divDigits(p divPlan, num, den, quot []uint32, c *divCount) (
 	case divTiny:
 		c.add(1)
 		return quot[:0], divBelow
-	case divHZero:
+	case divHighZero:
 		// R = 0; the full remainder is L = Cx against Cy·10^j with D = Cy.
 		c.add(s.dx)
 		return quot[:0], s.lowClass(p.k, s.y.count == 1 && s.y.limb(0) == 1, false)
@@ -1303,6 +1303,10 @@ func inlineDivWord(x uint128, y uint64) (q uint128, r uint64) {
 	if x.hi == 0 {
 		return uint128{lo: x.lo / y}, x.lo % y
 	}
+	if x.hi < y {
+		q.lo, r = bits.Div64(x.hi, x.lo, y)
+		return q, r
+	}
 	q.hi, r = bits.Div64(0, x.hi, y)
 	q.lo, r = bits.Div64(r, x.lo, y)
 	return q, r
@@ -1363,9 +1367,15 @@ func inlineDivTrunc(x uint128, y uint64, k int64) (uint128, divHalf, bool) {
 	case k < -19:
 		return uint128{}, 0, false
 	}
+	p := pow10Words[-k]
+	var divisor uint128
+	divisor.hi, divisor.lo = bits.Mul64(y, p)
+	if divisor.hi == 0 {
+		q, r := inlineDivWord(x, divisor.lo)
+		return q, inlineHalfWord(r, divisor.lo), true
+	}
 	// x = q1·y + r1 and q1 = q·10^j + r2, so x = q·(y·10^j) + r2·y + r1
 	// with 0 <= r2·y + r1 < y·10^j.
-	p := pow10Words[-k]
 	q1, r1 := inlineDivWord(x, y)
 	q, r2 := divPow10Wide(q1, int(-k))
 	var rem uint128
@@ -1373,8 +1383,6 @@ func inlineDivTrunc(x uint128, y uint64, k int64) (uint128, divHalf, bool) {
 	rem.hi, rem.lo = bits.Mul64(r2, y)
 	rem.lo, carry = bits.Add64(rem.lo, r1, 0)
 	rem.hi += carry
-	var divisor uint128
-	divisor.hi, divisor.lo = bits.Mul64(y, p)
 	return q, inlineHalf(rem, divisor), true
 }
 
@@ -1508,7 +1516,7 @@ func inlineDivExact(d, other Decimal) (Decimal, bool) {
 		a := bits.TrailingZeros64(y)
 		m, b := y>>a, 0
 		for {
-			q5 := m * inv5_1
+			q5 := m * inv5Pow1
 			if q5 > math.MaxUint64/5 {
 				break
 			}
@@ -1552,7 +1560,8 @@ func inlineDivExact(d, other Decimal) (Decimal, bool) {
 //
 //go:noinline
 func inlineStripWide(q uint128, limit int64) (uint128, int64) {
-	high, low := bits.Div64(q.hi, q.lo, pow10Words[19])
+	qw, low := divPow10Wide(q, 19)
+	high := qw.lo
 	m := int64(0)
 	for m < 19 && m < limit && low%10 == 0 {
 		low /= 10
@@ -1653,7 +1662,7 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 		}
 	}
 	if ctx.guarded {
-		if q != (uint128{}) && t+int64(inlineDigits(q))-1 > int64(ctx.guards.Emax) {
+		if up && q != (uint128{}) && t+int64(inlineDigits(q))-1 > int64(ctx.guards.Emax) {
 			return Decimal{}, 0, nil, false
 		}
 		if tiny {

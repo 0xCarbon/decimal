@@ -1381,9 +1381,9 @@ func TestPowAllocations(t *testing.T) {
 // the 2⁻⁶⁴ grid the bracket is checked on.
 const powTestLnPrec = 192
 
-// powTestAtanh2 is 2·atanh((u−1)/(u+1)) = ln u for u ∈ [1, 2], the series
+// powTestLnUnitInterval is 2·atanh((u−1)/(u+1)) = ln u for u ∈ [1, 2], the series
 // summed until its terms vanish at the working precision.
-func powTestAtanh2(u *big.Float) *big.Float {
+func powTestLnUnitInterval(u *big.Float) *big.Float {
 	const prec = powTestLnPrec
 	one := new(big.Float).SetPrec(prec).SetInt64(1)
 	t := new(big.Float).SetPrec(prec).Quo(new(big.Float).SetPrec(prec).Sub(u, one), new(big.Float).SetPrec(prec).Add(u, one))
@@ -1397,7 +1397,7 @@ func powTestAtanh2(u *big.Float) *big.Float {
 }
 
 // powTestLn is ln(y) for y ≥ 1, independently of the kernel: y = 2^j·u
-// with u ∈ [1, 2) and ln y = j·ln 2 + ln u, given ln2 = powTestAtanh2(2).
+// with u ∈ [1, 2) and ln y = j·ln 2 + ln u, given ln2 = powTestLnUnitInterval(2).
 func powTestLn(y, ln2 *big.Float) *big.Float {
 	const prec = powTestLnPrec
 	u := new(big.Float).SetPrec(prec).Set(y)
@@ -1408,7 +1408,7 @@ func powTestLn(y, ln2 *big.Float) *big.Float {
 		j++
 	}
 	r := new(big.Float).SetPrec(prec).Mul(ln2, new(big.Float).SetPrec(prec).SetInt64(j))
-	return r.Add(r, powTestAtanh2(u))
+	return r.Add(r, powTestLnUnitInterval(u))
 }
 
 // TestPowLogBracket covers the rigor of the digit bracket directly: for
@@ -1422,7 +1422,7 @@ func powTestLn(y, ln2 *big.Float) *big.Float {
 func TestPowLogBracket(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 50))
 	const prec = powTestLnPrec
-	ln2 := powTestAtanh2(new(big.Float).SetPrec(prec).SetInt64(2))
+	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
 	ln10 := powTestLn(new(big.Float).SetPrec(prec).SetInt64(10), ln2)
 	scale := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetInt64(1), 64)
 	tops := []string{"1000000000000000000", "9999999999999999999", "2000000000000000000", "1999999999999999999", "4000000000000000001", "7999999999999999999", "8000000000000000000", "3162277660168379332"}
@@ -1481,7 +1481,7 @@ func TestPowLogBracket(t *testing.T) {
 func TestPowLog2Bits(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 51))
 	const prec = powTestLnPrec
-	ln2 := powTestAtanh2(new(big.Float).SetPrec(prec).SetInt64(2))
+	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
 	unit := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetInt64(1), -62)
 	anchors := []uint64{1 << 63, 13043817825332782212, 10968499437862720130}
 	cases := 8000
@@ -1494,7 +1494,7 @@ func TestPowLog2Bits(t *testing.T) {
 			y = anchors[r.IntN(len(anchors))] + r.Uint64()>>uint(8+r.IntN(56))
 		}
 		v := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetUint64(y), -63)
-		log2 := new(big.Float).SetPrec(prec).Quo(powTestAtanh2(v), ln2)
+		log2 := new(big.Float).SetPrec(prec).Quo(powTestLnUnitInterval(v), ln2)
 		down, up := powLog2(y, false), powLog2(y, true)
 		lo := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(down), unit)
 		hi := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(up+1), unit)

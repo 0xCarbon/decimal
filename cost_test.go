@@ -2611,8 +2611,8 @@ func TestQuoRemEstimatesAttained(t *testing.T) {
 		ws = append(ws, witness{MustParse(strings.Repeat("9", q)), MustParse("1"), intDivQuo, intDivQuotient, false})
 	}
 	// q = 0 near with a full-width D, at δ = 0: 60 RemNear 99 is −39.
-	ws = append(ws, witness{MustParse("60"), MustParse("99"), intDivRemNear, intDivQZeroNear, true},
-		witness{MustParse("6" + strings.Repeat("0", 70)), MustParse(strings.Repeat("9", 71)), intDivRemNear, intDivQZeroNear, true})
+	ws = append(ws, witness{MustParse("60"), MustParse("99"), intDivRemNear, intDivQuotientZeroNear, true},
+		witness{MustParse("6" + strings.Repeat("0", 70)), MustParse(strings.Repeat("9", 71)), intDivRemNear, intDivQuotientZeroNear, true})
 	for _, w := range ws {
 		_, _, err, cnt := countedQuoRem(w.x, w.y, w.op, Context{}, Budget{}, intDivForceNone)
 		if err != nil || cnt.taken != w.path {

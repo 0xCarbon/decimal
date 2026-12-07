@@ -24,7 +24,8 @@ func (Hasher) Hash(h *maphash.Hash, value Decimal) {
 		return
 	}
 	if value.slow == nil && value.words.hi == 0 {
-		if value.words.lo&1 != 0 {
+		w := value.words.lo
+		if w&1 != 0 || (w>>1)*inv5Pow1 > maxDiv10 {
 			hashWord(h, value)
 			return
 		}
@@ -40,6 +41,11 @@ func (Hasher) Hash(h *maphash.Hash, value Decimal) {
 		}
 		return
 	}
+	hashSlow(h, value)
+}
+
+//go:noinline
+func hashSlow(h *maphash.Hash, value Decimal) {
 	v := coefficientViewOf(value)
 	k := removableZeros(&v, value.exponent())
 	q, r := int(k/9), uint32(k%9)
@@ -66,8 +72,9 @@ func (Hasher) Hash(h *maphash.Hash, value Decimal) {
 	_, _ = h.Write(buf[:n])
 }
 
-// hashChunk is Hash's stack buffer size: the header (sign, exponent and a
-// uvarint count of at most ten bytes) plus every limb of any inline value.
+// hashChunk is Hash's stack buffer size for slow-band values: the header
+// (sign, exponent and a uvarint count of at most ten bytes) plus a batch of
+// base-10^9 limbs.
 const hashChunk = 128
 
 // hashWord writes Hash's canonical encoding of an already reduced nonzero
@@ -96,11 +103,11 @@ func hashWord(h *maphash.Hash, reduced Decimal) {
 		_, _ = h.Write(buf[:14])
 		return
 	}
-	q2 := q / decimalLimbBase
-	r1 := uint32(q - q2*decimalLimbBase)
+	topLimb := q / decimalLimbBase
+	midLimb := uint32(q - topLimb*decimalLimbBase)
 	buf[5] = 3
-	binary.BigEndian.PutUint32(buf[6:], uint32(q2))
-	binary.BigEndian.PutUint32(buf[10:], r1)
+	binary.BigEndian.PutUint32(buf[6:], uint32(topLimb))
+	binary.BigEndian.PutUint32(buf[10:], midLimb)
 	binary.BigEndian.PutUint32(buf[14:], r0)
 	_, _ = h.Write(buf[:18])
 }
@@ -144,7 +151,7 @@ func (d Decimal) reduceEven() Decimal {
 		}
 		if d.words.hi == 0 {
 			w := d.words.lo
-			q := (w >> 1) * inv5_1
+			q := (w >> 1) * inv5Pow1
 			if q > maxDiv10 {
 				return d
 			}
@@ -153,10 +160,14 @@ func (d Decimal) reduceEven() Decimal {
 				return d
 			}
 			e++
-			if q&1 != 0 || (q>>1)*inv5_1 > maxDiv10 {
+			if q&1 != 0 {
 				return inlineDecimal(uint128{lo: q}, e, d.negative())
 			}
-			return inlineReduce(inlineDecimal(uint128{lo: q}, e, d.negative()))
+			nextQ := (q >> 1) * inv5Pow1
+			if nextQ > maxDiv10 || e == math.MaxInt32 {
+				return inlineDecimal(uint128{lo: q}, e, d.negative())
+			}
+			return inlineReduceTail(nextQ, e+1, d.negative())
 		}
 		// hi*2^64 + lo is congruent to 6*hi + lo modulo 10, so a nonzero
 		// last digit leaves nothing to strip.
@@ -166,8 +177,6 @@ func (d Decimal) reduceEven() Decimal {
 		if reduced, ok := inlineReduceWide(d); ok {
 			return reduced
 		}
-	} else if d.isZero() {
-		return Decimal{}
 	}
 	return reduceGeneral(d)
 }
@@ -179,9 +188,7 @@ func (d Decimal) reduceEven() Decimal {
 // and the reduced coefficient w/10^m = q·10^(19−m) + low/10^m is at most w,
 // so the recombination stays within 128 bits.
 func inlineReduceWide(d Decimal) (Decimal, bool) {
-	const base = 10_000_000_000_000_000_000 // 10^19
-	qhi := d.words.hi / base
-	qlo, low := bits.Div64(d.words.hi-qhi*base, d.words.lo, base)
+	q, low := divPow10Wide(d.words, 19)
 	if low == 0 {
 		return Decimal{}, false
 	}
@@ -191,9 +198,9 @@ func inlineReduceWide(d Decimal) (Decimal, bool) {
 		return d, true
 	}
 	scale := pow10Words[19-m]
-	hi, lo := bits.Mul64(qlo, scale)
+	hi, lo := bits.Mul64(q.lo, scale)
 	lo, carry := bits.Add64(lo, tail.words.lo, 0)
-	return inlineDecimal(uint128{lo, hi + qhi*scale + carry}, tail.exponent(), d.negative()), true
+	return inlineDecimal(uint128{lo, hi + q.hi*scale + carry}, tail.exponent(), d.negative()), true
 }
 
 // reduceGeneral is Reduce's general path for every nonzero carrier.
@@ -296,13 +303,18 @@ func (d Decimal) compareGeneral(other Decimal) int {
 		// limbs: by length, then from the top limb down.
 		cmp = compareSameScaleLimbs(d.slow.limbs, other.slow.limbs)
 	} else {
-		a, b := coefficientViewOf(d), coefficientViewOf(other)
-		cmp = compareMagnitude(&a, int64(d.exponent()), &b, int64(other.exponent()))
+		cmp = d.compareSlow(other)
 	}
 	if d.negative() {
 		return -cmp
 	}
 	return cmp
+}
+
+//go:noinline
+func (d Decimal) compareSlow(other Decimal) int {
+	a, b := coefficientViewOf(d), coefficientViewOf(other)
+	return compareMagnitude(&a, int64(d.exponent()), &b, int64(other.exponent()))
 }
 
 // coefficientView reads either storage band without changing its cohort or

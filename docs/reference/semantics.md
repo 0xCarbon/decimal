@@ -77,8 +77,8 @@ treat a result that is not exact:
   not `DivWithContext` followed by `Quantize`, which could round twice;
   `FMAWithContext` rounds x·y + z once.
 - **Correctly rounded functions.**
-  `SqrtWithContext`, `PowWithContext` and the elementary and
-  trigonometric functions return the correctly rounded result in every
+  `SqrtWithContext`, `PowWithContext` and the elementary, trigonometric and
+  hyperbolic functions return the correctly rounded result in every
   mode. [Correct rounding](correct-rounding.md) lists each claim's
   argument and the tests that check it.
 - **Documented deviation.** 0⁰ is 1 (the empty product); GDA's power
@@ -210,7 +210,7 @@ operation with a fixed target or no rounding takes it as a parameter:
 | --- | --- | --- |
 | parsing | `MaxInputBytes`, `MaxDigits` | `ParseWithContext`, `ParseToExponentWithBudget`, `ParseJSONWithBudget` |
 | arithmetic and rounding | `MaxDigits`, `MaxWork` | the context forms (`AddWithContext`, `QuantizeWithContext` …), `SumWithBudget`, `DivToExponentWithBudget`, `RoundToMultipleWithBudget`, `FromRatToExponentWithBudget`, `FromFloat64ToExponentWithBudget` |
-| display | `MaxOutputBytes`, `MaxWork` | `FixedWithOptions`, `ScientificWithOptions` (budget in `DisplayOptions`), `EngineeringWithBudget`, the `Append` forms; `Text` takes a byte limit |
+| display | `MaxOutputBytes`, `MaxWork` | `FixedWithOptions`, `ScientificWithOptions` (budget in `DisplayOptions`), `EngineeringWithBudget`, `AppendFixed`, `AppendScientific`, `AppendEngineering`; `Text` takes a byte limit |
 | scan | `MaxInputBytes`, `MaxDigits`, `MaxWork` | `ScanWithBudget` |
 | integer conversion | `MaxInputDigits`, `MaxDigits`, `MaxWork` | `FromBigIntWithBudget`, `BigIntWithBudget`, `RatWithBudget`, `ComposeWithBudget`, `NewTwosComplementWithBudget` |
 | adaptive functions | `MaxDigits`, `MaxWork` (evaluation units of a whole attempt) | the context forms (`ExpWithContext` …) |
@@ -226,10 +226,10 @@ operation with a fixed target or no rounding takes it as a parameter:
   the exact form). The budget `Cost.Budget()` builds always admits the
   call. The `Budget` documentation states each family's tariff.
 - **Adaptive functions.** The context's `Budget` caps every phase of
-  one `Exp`, `Ln`, `Log10`, `PowDecimal` or trigonometric attempt;
-  `BoundEvaluation` turns it into a heap bound. There is no completion
-  estimate, because the refinement a correctly rounded result needs is not
-  known in advance ([correct rounding](correct-rounding.md)).
+  one `Exp`, `Ln`, `Log10`, `PowDecimal`, trigonometric or hyperbolic
+  attempt; `BoundEvaluation` turns it into a heap bound. There is no
+  completion estimate, because the refinement a correctly rounded result
+  needs is not known in advance ([correct rounding](correct-rounding.md)).
 - **No cancellation.** Decimal does not take a `context.Context`; budgets
   bound work before a call instead.
 

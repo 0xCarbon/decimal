@@ -1758,9 +1758,9 @@ func TestSqrtWideMatchesBigInt(t *testing.T) {
 		if n == (wide256{}) {
 			continue
 		}
-		got, ok := sqrtWide(n)
+		got, _, ok := sqrtWideRem(n)
 		if !ok {
-			t.Fatalf("sqrtWide declined %v", toBig(n[0], n[1], n[2], n[3]))
+			t.Fatalf("sqrtWideRem declined %v", toBig(n[0], n[1], n[2], n[3]))
 		}
 		want := new(big.Int).Sqrt(toBig(n[0], n[1], n[2], n[3]))
 		if toBig(got.lo, got.hi).Cmp(want) != 0 {
@@ -2806,7 +2806,7 @@ func TestIntDivBudgetedInlineMatchesGeneral(t *testing.T) {
 			t.Fatalf("vacuous coverage: served %v, at the threshold %v, refused %v", served, threshold, refused)
 		}
 	}
-	for _, path := range []intDivPath{intDivQZero, intDivQZeroNear, intDivQuotient, intDivSplit, intDivStream} {
+	for _, path := range []intDivPath{intDivQuotientZero, intDivQuotientZeroNear, intDivQuotient, intDivSplit, intDivStream} {
 		if paths[path] < 300 {
 			t.Fatalf("vacuous coverage of the kernel's paths at the threshold: %v", paths)
 		}
@@ -4024,7 +4024,7 @@ func TestInlineConversionBoundsAtExtremes(t *testing.T) {
 		count = quoRemCount{}
 		_, _, err := dividend.intDivide(wide, intDivRemNear, Context{}, b, "RemNear", &count)
 		return err
-	}); got != inlineIntDivWork || count.taken != intDivQZeroNear {
+	}); got != inlineIntDivWork || count.taken != intDivQuotientZeroNear {
 		t.Fatalf("RemNear admits from %d on path %d, bound %d", got, count.taken, inlineIntDivWork)
 	}
 }
@@ -4197,7 +4197,7 @@ func TestParseContextBudgetedWordsMatchesSource(t *testing.T) {
 				continue
 			}
 			bytesAdmitted := b.MaxInputBytes == 0 || uint64(len(s)) <= b.MaxInputBytes
-			admitted := bytesAdmitted && parseRoundDigitsAdmitted(exact, ctx.precision, b.MaxDigits)
+			admitted := bytesAdmitted && (b.MaxDigits == 0 || min(inlineDigits(exact.words), uint64(ctx.precision)) <= b.MaxDigits)
 			if admitted == refusedForBudget(werr) {
 				t.Fatalf("parse %q p=%d budget %+v: the word path admits %v, the source returns %v", s, ctx.precision, b, admitted, werr)
 			}
@@ -4410,6 +4410,24 @@ func TestSumBudgetedInlineMatchesPlanned(t *testing.T) {
 		t.Fatalf("vacuous coverage: %d served, %d at the bound, %d below it, %d of them admitted by the planned path, %d outside the inline shape, %d zero sums, %d long lists",
 			served, atBound, below, belowAdmitted, outside, zeros, many)
 	}
+}
+
+// sumInlineShape checks whether every operand is inline within 19 exponent
+// places of the smallest exponent emin, matching sumInlineSinglePass's domain.
+func sumInlineShape(values []Decimal) (emin int32, nonzero, ok bool) {
+	emin = values[0].exponent()
+	emax := emin
+	var any uint64
+	for i := range values {
+		v := &values[i]
+		if v.slow != nil {
+			return 0, false, false
+		}
+		e := v.exponent()
+		emin, emax = min(emin, e), max(emax, e)
+		any |= v.words.lo | v.words.hi
+	}
+	return emin, any != 0, int64(emax)-int64(emin) <= 19
 }
 
 // TestSumInlineBoundAtExtremes measures the planned Sum's smallest
