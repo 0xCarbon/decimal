@@ -1184,8 +1184,12 @@ func TestBinary64PlaceSmallMatchesGeneral(t *testing.T) {
 				t.Fatalf("%v: Float64 %v, strconv %v", d, f, s)
 			}
 		}
-		// CompareFloat64 against the nearest double and its neighbours.
-		f, _ := d.Float64()
+		// CompareFloat64 against the nearest double and its neighbours, and
+		// pin Float64's direct fast path (bits and Conditions) to float64Rounded.
+		f, cond := d.Float64()
+		if wf, wcond := d.float64Rounded(TiesToEven); math.Float64bits(f) != math.Float64bits(wf) || cond != wcond {
+			t.Fatalf("%v: Float64 (%v, %v), float64Rounded (%v, %v)", d, f, cond, wf, wcond)
+		}
 		for _, x := range []float64{f, math.Nextafter(f, math.Inf(1)), math.Nextafter(f, math.Inf(-1)), -f, f * 3, f / 3, float64(rng.Int64N(1000)) / 100} {
 			gotCmp, err := d.CompareFloat64(x)
 			if err != nil {
