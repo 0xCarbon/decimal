@@ -1221,7 +1221,7 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 func roundingVocabularyViolations(line string) []string {
 	var bad []string
 	lower := strings.ToLower(line)
-	for _, m := range roundingHalfRE.FindAllStringIndex(lower, -1) {
+	for _, m := range roundingHalfPattern.FindAllStringIndex(lower, -1) {
 		before := lower[:m[0]]
 		inGloss := strings.LastIndex(before, "(= ties") > strings.LastIndex(before, ")")
 		if !inGloss && !strings.HasPrefix(strings.TrimLeft(lower[m[1]:], " "), "(= ties") {
@@ -1236,7 +1236,7 @@ func roundingVocabularyViolations(line string) []string {
 	return bad
 }
 
-var roundingHalfRE = regexp.MustCompile(`half[\s_-]*(up|down)`)
+var roundingHalfPattern = regexp.MustCompile(`half[\s_-]*(up|down)`)
 
 // TestRoundingVocabularyScan checks the rounding vocabulary: no exported identifier,
 // comment or user document of the library contains "half up" or "half

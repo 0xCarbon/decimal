@@ -396,7 +396,7 @@ func quoRemTie(rng *rand.Rand, path intDivPath, q int64) (Decimal, Decimal) {
 	}
 	e := int32(rng.IntN(21) - 10)
 	switch path {
-	case intDivQZeroNear:
+	case intDivQuotientZeroNear:
 		cy := odd(1 + rng.IntN(20))
 		return MustParse(fmt.Sprintf("%sE%d", sign(new(big.Int).Mul(cy, big.NewInt(5))), e-1)), MustParse(fmt.Sprintf("%sE%d", sign(cy), e))
 	case intDivSplit:
@@ -430,9 +430,9 @@ func TestRemNearTiesToEven(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20260928, 61))
 	seen := map[string]int{}
 	for i := range 4000 {
-		path := []intDivPath{intDivQZeroNear, intDivSplit, intDivStream, intDivModular}[i%4]
+		path := []intDivPath{intDivQuotientZeroNear, intDivSplit, intDivStream, intDivModular}[i%4]
 		q := int64(rng.IntN(1000))
-		if path == intDivQZeroNear {
+		if path == intDivQuotientZeroNear {
 			q = 0
 		}
 		x, y := quoRemTie(rng, path, q)
@@ -644,8 +644,8 @@ func TestQuoRemTariffMatchesHandWitnesses(t *testing.T) {
 		b, c, n, W uint64
 		path       intDivPath
 	}{
-		{"1E-40", "1E+40", intDivRem, 0, 3, 0, 1, 6, intDivQZero},
-		{"99", "100", intDivRemNear, 0, 6, 20, 1, 29, intDivQZeroNear},
+		{"1E-40", "1E+40", intDivRem, 0, 3, 0, 1, 6, intDivQuotientZero},
+		{"99", "100", intDivRemNear, 0, 6, 20, 1, 29, intDivQuotientZeroNear},
 		{"12345E-2", "7E+1", intDivRem, 1, 7, 38, 4, 54, intDivSplit},
 		{"1E+40", "1E-40", intDivRem, 81, 3, 153, 1, 159, intDivStream},
 		{"1E+40", "1E-40", intDivQuo, 81, 3, 141, 81, 307, intDivQuotient},

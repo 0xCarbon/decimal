@@ -1367,3 +1367,97 @@ func TestCompareEqualMetaMatchesGeneralPath(t *testing.T) {
 	}
 	t.Logf("Compare fast %d general %d", fast, general)
 }
+
+// TestReduceFastPathsMatchGeneral pins Reduce's inline odd fast path,
+// reduceEven's 0-zero and 1-zero one-word shortcuts, and inlineReduce's
+// tz>=4 gating to reduceGeneral and checks Hasher.Hash agreement.
+func TestReduceFastPathsMatchGeneral(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261207))
+	seed := maphash.MakeSeed()
+	var oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, shortTrailingZeros, longTrailingZeros, wideHit int
+	check := func(d Decimal) {
+		t.Helper()
+		got := d.Reduce()
+		var want Decimal
+		if !d.isZero() {
+			want = reduceGeneral(d)
+		}
+		if !sameRepresentation(got, want) {
+			t.Fatalf("Reduce(%+v) = %+v; reduceGeneral = %+v", d, got, want)
+		}
+		var h1, h2 maphash.Hash
+		h1.SetSeed(seed)
+		h2.SetSeed(seed)
+		(Hasher{}).Hash(&h1, d)
+		hashReference(&h2, d)
+		if h1.Sum64() != h2.Sum64() {
+			t.Fatalf("Hasher.Hash(%v) differs from hashReference", d)
+		}
+	}
+	for _, e := range []int32{math.MinInt32, -2, 0, math.MaxInt32 - 2, math.MaxInt32 - 1, math.MaxInt32} {
+		for _, w := range []uint64{0, 1, 2, 10, 20, 30, 100, 200, 1000, 10_000, 100_000_000, 10_000_000_000_000_000} {
+			for _, neg := range []bool{false, true} {
+				check(inlineDecimal(uint128{lo: w}, e, neg))
+			}
+		}
+	}
+	for i := range 20_000 {
+		var d Decimal
+		e := int32(rng.Intn(40) - 20)
+		if i%97 == 0 {
+			e = math.MaxInt32 - int32(rng.Intn(4))
+		}
+		neg := i%2 == 1
+		switch i % 8 {
+		case 0:
+			d = inlineDecimal(uint128{lo: rng.Uint64() | 1}, e, neg)
+			oddHit++
+		case 1:
+			d = zeroDecimal(e)
+			zeroHit++
+		case 2:
+			// even, not divisible by 10
+			w := uint64(rng.Intn(1_000_000))*10 + uint64([]int{2, 4, 6, 8}[rng.Intn(4)])
+			d = inlineDecimal(uint128{lo: w}, e, neg)
+			evenNoZero++
+		case 3:
+			// single trailing zero, preceding digit odd
+			w := (uint64(rng.Intn(1_000_000))*10 + uint64([]int{1, 3, 5, 7, 9}[rng.Intn(5)])) * 10
+			d = inlineDecimal(uint128{lo: w}, e, neg)
+			oneZeroOdd++
+		case 4:
+			// single trailing zero, preceding digit even nonzero
+			w := (uint64(rng.Intn(1_000_000))*10 + uint64([]int{2, 4, 6, 8}[rng.Intn(4)])) * 10
+			d = inlineDecimal(uint128{lo: w}, e, neg)
+			oneZeroEven++
+		case 5:
+			// 2 or 3 trailing zeros (tests tz < 4 branch in inlineReduce)
+			tz := 2 + rng.Intn(2)
+			w := (uint64(rng.Intn(100_000))*2 + 1) * pow10Words[tz]
+			d = inlineDecimal(uint128{lo: w}, e, neg)
+			shortTrailingZeros++
+		case 6:
+			// 4..18 trailing zeros (tests tz >= 4 branch in inlineReduce)
+			tz := 4 + rng.Intn(15)
+			base := uint64(1 + rng.Intn(9))
+			if tz <= 15 {
+				base = uint64(rng.Intn(1000))*2 + 1
+			}
+			d = inlineDecimal(uint128{lo: base * pow10Words[tz]}, e, neg)
+			longTrailingZeros++
+		default:
+			hi := uint64(1 + rng.Intn(1000))
+			lo := rng.Uint64()
+			if i%16 == 7 {
+				lo |= 1
+			}
+			d = inlineDecimal(uint128{lo: lo, hi: hi}, e, neg)
+			wideHit++
+		}
+		check(d)
+	}
+	if oddHit < 1000 || zeroHit < 1000 || evenNoZero < 1000 || oneZeroOdd < 1000 || oneZeroEven < 1000 || shortTrailingZeros < 1000 || longTrailingZeros < 1000 || wideHit < 1000 {
+		t.Fatalf("vacuous Reduce coverage: odd=%d zero=%d evenNo0=%d oneOdd=%d oneEven=%d shortZeros=%d longZeros=%d wide=%d",
+			oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, shortTrailingZeros, longTrailingZeros, wideHit)
+	}
+}

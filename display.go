@@ -3,6 +3,7 @@
 package decimal
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -28,18 +29,106 @@ func displayFailure(op string, cause ErrorCode) (string, error) {
 // Fixed renders exactly fractionalDigits decimal places, rounding once with
 // TiesToEven. Zero fractional digits renders an integer.
 func (d Decimal) Fixed(fractionalDigits uint64) (string, error) {
-	if text, ok := d.fixedTiesToEven(fractionalDigits); ok {
-		return text, nil
+	// Fused one-word fast path matching fixedTiesToEvenRound's exact domain:
+	// one-word inline value, at most 19 places, scale shift in [-19, 19]
+	// with product fitting 64 bits. Everything else defers to fixedFallback.
+	if d.slow == nil && d.words.hi == 0 && fractionalDigits <= 19 {
+		w := d.words.lo
+		var q uint64
+		ok := true
+		if w != 0 {
+			switch shift := int64(d.exponent()) + int64(fractionalDigits); {
+			case shift == 0:
+				q = w
+			case shift == -1:
+				q = w / 10
+				r := w - q*10
+				_, up := bits.Sub64(5, r+(q&1), 0)
+				q += up
+			case shift < 0:
+				if shift < -19 {
+					ok = false
+				} else {
+					cut := int(-shift)
+					var r uint64
+					q, r = divPow10Word(w, cut)
+					_, up := bits.Sub64(pow10Words[cut]>>1, r+(q&1), 0)
+					q += up
+				}
+			case shift <= 19:
+				var high uint64
+				high, q = bits.Mul64(w, pow10Words[shift])
+				ok = high == 0
+			default:
+				ok = false
+			}
+		}
+		if ok {
+			if fractionalDigits == 2 && q < 1e8 {
+				var neg uint64
+				if q != 0 {
+					neg = uint64(d.meta) >> 63
+				}
+				z := packEightDigits(uint32(q))
+				var lo, hi uint64
+				var n int
+				if q < 1e7 {
+					lo, hi, n = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+				} else {
+					lo, hi, n = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+				}
+				var buf [16]byte
+				binary.LittleEndian.PutUint64(buf[0:8], lo)
+				binary.LittleEndian.PutUint64(buf[8:16], hi)
+				return string(buf[:n]), nil
+			}
+			var buf [24]byte
+			if fractionalDigits == 2 {
+				intPart := q / 100
+				r := uint32(q - intPart*100)
+				t := (r * 103) >> 10
+				buf[21] = '.'
+				buf[22] = byte('0' + t)
+				buf[23] = byte('0' + r - t*10)
+				if intPart < 1e8 {
+					z := packEightDigits(uint32(intPart))
+					binary.LittleEndian.PutUint64(buf[13:21], z|0x3030_3030_3030_3030)
+					i := 13 + bits.TrailingZeros64(z|(1<<56))>>3
+					buf[i-1] = '-'
+					i -= int(d.meta >> 63) // q >= 1e8 != 0
+					return string(buf[i:]), nil
+				}
+				i := emitWord(buf[:], 21, intPart)
+				if d.negative() {
+					i--
+					buf[i] = '-'
+				}
+				return string(buf[i:]), nil
+			}
+			if fractionalDigits == 0 && q < 1e8 {
+				var neg uint64
+				if q != 0 {
+					neg = uint64(d.meta) >> 63
+				}
+				lo, hi, n := alignPackedInt(packEightDigits(uint32(q)), neg)
+				var packedBuf [16]byte
+				binary.LittleEndian.PutUint64(packedBuf[0:8], lo)
+				binary.LittleEndian.PutUint64(packedBuf[8:16], hi)
+				return string(packedBuf[:n]), nil
+			}
+			i := emitInlinePlain(buf[:], q, int(fractionalDigits), d.negative() && q != 0)
+			return string(buf[i:]), nil
+		}
 	}
-	return d.fixedFallback(fractionalDigits, TiesToEven, displayLimits{}, DisplayOptions{}, "Fixed")
+	return d.fixedFallback(fractionalDigits)
 }
 
-func (d Decimal) fixedFallback(fractionalDigits uint64, mode RoundingMode, budget displayLimits, options DisplayOptions, op string) (string, error) {
+func (d Decimal) fixedFallback(fractionalDigits uint64) (string, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, mode, budget); ok {
+	if i, ok := d.fixedInline(&buf, fractionalDigits, TiesToEven, displayLimits{}); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayFixed, fractionalDigits, options, op)
+	return d.display(displayFixed, fractionalDigits, DisplayOptions{}, "Fixed")
 }
 
 // FixedWithOptions renders a fixed number of decimal places with the selected
@@ -50,6 +139,11 @@ func (d Decimal) FixedWithOptions(fractionalDigits uint64, options DisplayOption
 			return text, nil
 		}
 	}
+	return d.fixedWithOptionsFallback(fractionalDigits, options)
+}
+
+//go:noinline
+func (d Decimal) fixedWithOptionsFallback(fractionalDigits uint64, options DisplayOptions) (string, error) {
 	var buf [inlineTextMax]byte
 	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, options.Budget.display()); ok {
 		return string(buf[i:]), nil
@@ -57,39 +151,17 @@ func (d Decimal) FixedWithOptions(fractionalDigits uint64, options DisplayOption
 	return d.display(displayFixed, fractionalDigits, options, "FixedWithOptions")
 }
 
-// fixedTiesToEven serves Fixed with TiesToEven and no budget for a one-word
-// inline value and at most 19 places; ok=false defers to the
-// planner, which owns every other case and every error. The
-// rendered value is the integer q = round(w×10^(e+places)) written with
-// places fractional digits: scaled exactly when e+places >= 0 (deferring
-// when the product leaves 64 bits), otherwise divided once by 10^cut and
-// rounded ties-to-even by comparing the remainder with half the even
-// divisor. Neither path fails, so the planner's refusals, which all need a
-// budget, a mode or places beyond this range, never apply. As in the
-// planner a value that rounds to zero has no sign.
-func (d Decimal) fixedTiesToEven(places uint64) (string, bool) {
-	q, negative, ok := d.fixedTiesToEvenRound(places)
-	if !ok {
-		return "", false
-	}
-	// q < 2^64 has at most 20 digits, so the text is at most a sign, one
-	// integer digit, a point and 19 places, or a sign and 20 digits: 22
-	// bytes, emitted right-aligned without a size plan.
-	var buf [24]byte
-	i := emitInlinePlain(buf[:], q, int(places), negative)
-	return string(buf[i:]), true
-}
-
-// fixedTiesToEvenAdmitted is fixedTiesToEven under a budget: it also
-// defers, before the text is allocated, when the budget does not admit the
-// text, whose refusal is the planner's because displayLimits.admits applies
-// its checks to the exact digit count and size.
+// fixedTiesToEvenAdmitted serves FixedWithOptions under TiesToEven for a
+// one-word inline value and at most 19 places; ok=false defers to the
+// planner (including when the budget does not admit the text, before any
+// allocation).
 func (d Decimal) fixedTiesToEvenAdmitted(places uint64, budget displayLimits) (string, bool) {
 	q, negative, ok := d.fixedTiesToEvenRound(places)
 	if !ok {
 		return "", false
 	}
-	var buf [24]byte // as in fixedTiesToEven
+	// q < 2^64 has at most 20 digits, so the text is at most 22 bytes.
+	var buf [24]byte
 	i := emitInlinePlain(buf[:], q, int(places), negative)
 	if !budget.admitsWord(d.words.lo, len(buf)-i) {
 		return "", false
@@ -104,6 +176,30 @@ func (d Decimal) appendFixedTiesToEven(dst []byte, places uint64, budget display
 	if !ok {
 		return dst, false
 	}
+	if places == 2 && q < 1e8 {
+		var neg uint64
+		if negative {
+			neg = 1
+		}
+		z := packEightDigits(uint32(q))
+		var lo, hi uint64
+		var size int
+		if q < 1e7 {
+			lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+		} else {
+			lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+		}
+		if !budget.admitsWord(d.words.lo, size) {
+			return dst, false
+		}
+		var b [16]byte
+		binary.LittleEndian.PutUint64(b[0:8], lo)
+		binary.LittleEndian.PutUint64(b[8:16], hi)
+		n := len(dst)
+		dst = slices.Grow(dst, size)[:n+size]
+		copy(dst[n:], b[:size])
+		return dst, true
+	}
 	size := plainTextSize(wordDigits(q), int(places))
 	if negative {
 		size++
@@ -117,8 +213,9 @@ func (d Decimal) appendFixedTiesToEven(dst []byte, places uint64, budget display
 	return dst, true
 }
 
-// fixedTiesToEvenRound is the rounded integer q and sign of the
-// fixedTiesToEven direct path, or ok=false when the planner owns the call.
+// fixedTiesToEvenRound returns the rounded integer q and sign for the
+// one-word TiesToEven fixed path (at most 19 places, shift in [-19, 19] with
+// product fitting 64 bits), or ok=false when the planner owns the call.
 func (d Decimal) fixedTiesToEvenRound(places uint64) (q uint64, negative, ok bool) {
 	if d.slow != nil || d.words.hi != 0 || places > 19 {
 		return 0, false, false
@@ -126,7 +223,14 @@ func (d Decimal) fixedTiesToEvenRound(places uint64) (q uint64, negative, ok boo
 	w := d.words.lo
 	switch shift := int64(d.exponent()) + int64(places); {
 	case w == 0:
-	case shift >= 0:
+	case shift == 0:
+		q = w
+	case shift == -1:
+		q = w / 10
+		r := w - q*10
+		_, up := bits.Sub64(5, r+(q&1), 0)
+		q += up
+	case shift > 0:
 		if shift > 19 {
 			return 0, false, false
 		}
@@ -142,9 +246,8 @@ func (d Decimal) fixedTiesToEvenRound(places uint64) (q uint64, negative, ok boo
 		var r uint64
 		q, r = divPow10Word(w, cut)
 		// divisor is even, so half is exact and q+1 cannot overflow.
-		if half := pow10Words[cut] >> 1; r > half || r == half && q&1 == 1 {
-			q++
-		}
+		_, up := bits.Sub64(pow10Words[cut]>>1, r+(q&1), 0)
+		q += up
 	}
 	return q, d.negative() && q != 0, true
 }
@@ -241,15 +344,15 @@ func (d Decimal) Scientific(significantDigits uint64) (string, error) {
 	if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok {
 		return string(buf[i:]), nil
 	}
-	return d.scientificFallback(significantDigits, TiesToEven, displayLimits{}, DisplayOptions{}, "Scientific")
+	return d.scientificFallback(significantDigits)
 }
 
-func (d Decimal) scientificFallback(significantDigits uint64, mode RoundingMode, budget displayLimits, options DisplayOptions, op string) (string, error) {
+func (d Decimal) scientificFallback(significantDigits uint64) (string, error) {
 	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, mode, budget); ok {
+	if i, ok := d.scientificInline(&wide, significantDigits, TiesToEven, displayLimits{}); ok {
 		return string(wide[i:]), nil
 	}
-	return d.display(displayScientific, significantDigits, options, op)
+	return d.display(displayScientific, significantDigits, DisplayOptions{}, "Scientific")
 }
 
 // ScientificWithOptions renders significantDigits coefficient digits with
@@ -261,6 +364,11 @@ func (d Decimal) ScientificWithOptions(significantDigits uint64, options Display
 			return string(buf[i:]), nil
 		}
 	}
+	return d.scientificWithOptionsFallback(significantDigits, options)
+}
+
+//go:noinline
+func (d Decimal) scientificWithOptionsFallback(significantDigits uint64, options DisplayOptions) (string, error) {
 	var wide [inlineTextMax]byte
 	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, options.Budget.display()); ok {
 		return string(wide[i:]), nil
@@ -298,23 +406,23 @@ func (d Decimal) scientificTiesToEven(buf *[scientificInlineMax]byte, places uin
 		} else {
 			cut := n - int(places)
 			q, r := divPow10Word(w, cut)
-			if half := pow10Words[cut] >> 1; r > half || r == half && q&1 == 1 {
-				if q++; q == pow10Words[places] {
-					q = pow10Words[places-1]
-					x++
-				}
+			_, up := bits.Sub64(pow10Words[cut]>>1, r+(q&1), 0)
+			q += up
+			if q == pow10Words[places] {
+				q = pow10Words[places-1]
+				x++
 			}
 			w = q
 		}
 	}
-	magnitude, sign := uint64(x), byte('+')
-	if x < 0 {
-		magnitude, sign = uint64(-x), '-'
-	}
-	i := emitWord(buf[:], len(buf), magnitude)
-	buf[i-1], buf[i-2] = sign, 'E'
-	end := i - 2
-	if w == 0 {
+	end := emitInlineExponentSuffix(buf[:], x)
+	var i int
+	if places <= 8 {
+		// end >= 21 for every int32 exponent, so buf[end-8:end] is in bounds;
+		// w == 0 writes eight '0' bytes and takes the trailing places of them.
+		binary.LittleEndian.PutUint64(buf[end-8:end], packEightDigits(uint32(w))|0x3030_3030_3030_3030)
+		i = end - int(places)
+	} else if w == 0 {
 		i = end - int(places)
 		for k := i; k < end; k++ {
 			buf[k] = '0'
@@ -326,10 +434,8 @@ func (d Decimal) scientificTiesToEven(buf *[scientificInlineMax]byte, places uin
 		buf[i-1], buf[i] = buf[i], '.'
 		i--
 	}
-	if d.negative() {
-		i--
-		buf[i] = '-'
-	}
+	buf[i-1] = '-'
+	i -= int(d.meta >> 63)
 	return i, true
 }
 
@@ -340,7 +446,22 @@ func emitInlineExponentSuffix(buf []byte, x int64) int {
 	if x < 0 {
 		magnitude, sign = uint64(-x), '-'
 	}
-	i := emitWord(buf, len(buf), magnitude)
+	n := len(buf)
+	if magnitude < 10 {
+		buf[n-1] = byte('0' + magnitude)
+		buf[n-2] = sign
+		buf[n-3] = 'E'
+		return n - 3
+	}
+	if magnitude < 100 {
+		t := (uint32(magnitude) * 103) >> 10
+		buf[n-1] = byte('0' + uint32(magnitude) - t*10)
+		buf[n-2] = byte('0' + t)
+		buf[n-3] = sign
+		buf[n-4] = 'E'
+		return n - 4
+	}
+	i := emitWord(buf, n, magnitude)
 	buf[i-1], buf[i-2] = sign, 'E'
 	return i - 2
 }
@@ -439,9 +560,15 @@ func (d Decimal) engineeringInline(buf *[inlineTextMax]byte, budget displayLimit
 	var x int64
 	frac := 0
 	if !d.isZero() {
-		n = inlineDigits(w)
+		if w.hi == 0 {
+			n = uint64(wordDigits(w.lo))
+		} else {
+			n = inlineDigits(w)
+		}
 		adjusted := int64(d.exponent()) + int64(n) - 1
-		leading := (adjusted%3+3)%3 + 1
+		// adjusted >= MinInt32, so adding 3_000_000_000 (a multiple of 3) stays
+		// positive and computes mod 3 with an unsigned multiply instead of IDIVQ.
+		leading := int64(uint64(adjusted+3_000_000_000)%3) + 1
 		x = adjusted - (leading - 1)
 		if pad := leading - int64(n); pad > 0 {
 			w.lo *= pow10Words[pad] // one or two digits padded to at most three
@@ -476,6 +603,11 @@ func (d Decimal) AppendFixed(dst []byte, fractionalDigits uint64, options Displa
 			return out, nil
 		}
 	}
+	return d.appendFixedFallback(dst, fractionalDigits, options)
+}
+
+//go:noinline
+func (d Decimal) appendFixedFallback(dst []byte, fractionalDigits uint64, options DisplayOptions) ([]byte, error) {
 	var buf [inlineTextMax]byte
 	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, options.Budget.display()); ok {
 		return append(dst, buf[i:]...), nil
@@ -496,6 +628,11 @@ func (d Decimal) AppendScientific(dst []byte, significantDigits uint64, options 
 			return append(dst, buf[i:]...), nil
 		}
 	}
+	return d.appendScientificFallback(dst, significantDigits, options)
+}
+
+//go:noinline
+func (d Decimal) appendScientificFallback(dst []byte, significantDigits uint64, options DisplayOptions) ([]byte, error) {
 	var wide [inlineTextMax]byte
 	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, options.Budget.display()); ok {
 		return append(dst, wide[i:]...), nil
@@ -1036,19 +1173,21 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 		return
 	}
 	if err != nil {
-		_, _ = io.WriteString(state, "%!decimal(resource limit)")
+		_, _ = io.WriteString(state, resourceLimitDiagnostic)
 		return
 	}
-	padding := 0
 	if width, ok := state.Width(); ok && width > len(text) {
-		padding = width - len(text)
-	}
-	if !state.Flag('-') && !writePadding(state, padding) {
+		padding := width - len(text)
+		leftAlign := state.Flag('-')
+		if !leftAlign && !writePadding(state, padding) {
+			return
+		}
+		if _, err = io.WriteString(state, text); err == nil && leftAlign {
+			_ = writePadding(state, padding)
+		}
 		return
 	}
-	if _, err = io.WriteString(state, text); err == nil && state.Flag('-') {
-		_ = writePadding(state, padding)
-	}
+	_, _ = io.WriteString(state, text)
 }
 
 // formatSpaces bounds each padding write to 4096 bytes; it is built once so

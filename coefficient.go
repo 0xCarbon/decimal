@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
-	"runtime"
 	"slices"
 )
 
@@ -294,8 +293,12 @@ func inlineBinary(b []byte, little, signed, negative bool, exponent int32) Decim
 
 // bigEndian128 returns the unsigned value of at most 16 big-endian bytes.
 func bigEndian128(b []byte) uint128 {
-	if n := len(b); n >= 8 {
+	n := len(b)
+	if n >= 8 {
 		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> (uint(16-n) * 8)}
+	}
+	if n == 4 {
+		return uint128{lo: uint64(binary.BigEndian.Uint32(b))}
 	}
 	var lo uint64
 	for _, v := range b {
@@ -306,8 +309,12 @@ func bigEndian128(b []byte) uint128 {
 
 // littleEndian128 returns the unsigned value of at most 16 little-endian bytes.
 func littleEndian128(b []byte) uint128 {
-	if n := len(b); n >= 8 {
+	n := len(b)
+	if n >= 8 {
 		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> (uint(16-n) * 8)}
+	}
+	if n == 4 {
+		return uint128{lo: uint64(binary.LittleEndian.Uint32(b))}
 	}
 	var lo uint64
 	for i := len(b); i > 0; i-- {
@@ -540,13 +547,19 @@ func (d Decimal) AppendTwosComplement(dst []byte, width int, order binary.ByteOr
 	if !ok || width < 1 {
 		return dst, newError(op, ErrInvalidOperation)
 	}
-	maxObject, _, known := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	if !known || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > maxObject {
+	maxObject := runtimeBigIntTarget.maxObjectBytes
+	if maxObject == 0 || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > maxObject {
 		return dst, newError(op, ErrInsufficientStorage)
 	}
 	if d.slow == nil {
 		return d.appendInlineTwosComplement(dst, width, little)
 	}
+	return d.appendSlowTwosComplement(dst, width, little)
+}
+
+//go:noinline
+func (d Decimal) appendSlowTwosComplement(dst []byte, width int, little bool) ([]byte, error) {
+	const op = "AppendTwosComplement"
 	// Digit pre-check: more digits than 2^(8w-1) has cannot fit.
 	v := coefficientViewOf(d)
 	digits, _ := arithmeticDigits(&v)
@@ -557,9 +570,6 @@ func (d Decimal) AppendTwosComplement(dst []byte, width int, order binary.ByteOr
 	// value is known to fit.
 	var stack [40]byte
 	mag := limbsToBytes(stack[:0], &v)
-	for len(mag) > 0 && mag[len(mag)-1] == 0 {
-		mag = mag[:len(mag)-1]
-	}
 	if !twosComplementFits(mag, width, d.negative()) {
 		return dst, newError(op, ErrIntegerRange)
 	}
@@ -697,43 +707,23 @@ func limbsToBytes(dst []byte, v *coefficientView) []byte {
 		words = make([]uint64, n)
 	}
 	used := 0
-	i := v.count - 1
-	if v.slow != nil {
-		limbs := v.slow
-		if v.count%2 == 1 {
-			words[0], used = uint64(limbs[i]), 1
-			i--
+	limbs := v.limbs()
+	i := len(limbs) - 1
+	if len(limbs)%2 == 1 {
+		words[0], used = uint64(limbs[i]), 1
+		i--
+	}
+	for ; i >= 1; i -= 2 {
+		carry := uint64(limbs[i])*decimalLimbBase + uint64(limbs[i-1])
+		for j := range used {
+			hi, lo := bits.Mul64(words[j], decimalLimbBase*decimalLimbBase)
+			var c uint64
+			words[j], c = bits.Add64(lo, carry, 0)
+			carry = hi + c
 		}
-		for ; i >= 1; i -= 2 {
-			carry := uint64(limbs[i])*decimalLimbBase + uint64(limbs[i-1])
-			for j := range used {
-				hi, lo := bits.Mul64(words[j], decimalLimbBase*decimalLimbBase)
-				var c uint64
-				words[j], c = bits.Add64(lo, carry, 0)
-				carry = hi + c
-			}
-			if carry != 0 {
-				words[used] = carry
-				used++
-			}
-		}
-	} else {
-		if v.count%2 == 1 {
-			words[0], used = uint64(v.limb(i)), 1
-			i--
-		}
-		for ; i >= 1; i -= 2 {
-			carry := uint64(v.limb(i))*decimalLimbBase + uint64(v.limb(i-1))
-			for j := range used {
-				hi, lo := bits.Mul64(words[j], decimalLimbBase*decimalLimbBase)
-				var c uint64
-				words[j], c = bits.Add64(lo, carry, 0)
-				carry = hi + c
-			}
-			if carry != 0 {
-				words[used] = carry
-				used++
-			}
+		if carry != 0 {
+			words[used] = carry
+			used++
 		}
 	}
 	for _, w := range words[:used] {
@@ -756,33 +746,48 @@ func limbWords(count int) int {
 // coefficient. When dst lacks room it allocates once, with exactly the
 // needed length and capacity.
 func appendMagnitude(dst []byte, d Decimal) []byte {
-	if d.slow != nil {
-		v := coefficientViewOf(d)
-		// Every limb is below 2^30, so the magnitude fits ⌈30·count/64⌉
-		// words: limbsToBytes never grows this scratch.
-		bound := limbWords(v.count) * 8
-		var scratch [64]byte
-		little := scratch[:0]
-		if bound > len(scratch) {
-			little = make([]byte, 0, bound)
+	if d.slow == nil {
+		hi, lo := d.words.hi, d.words.lo
+		if hi == 0 {
+			if lo == 0 {
+				return dst
+			}
+			n := (bits.Len64(lo) + 7) >> 3
+			out, tail := growExact(dst, n)
+			_ = tail[n-1]
+			for i := n; i > 0; i-- {
+				tail[i-1] = byte(lo)
+				lo >>= 8
+			}
+			return out
 		}
-		little = limbsToBytes(little, &v)
-		out, tail := growExact(dst, len(little))
-		for i, b := range little {
-			tail[len(tail)-1-i] = b
+		n := 8 + (bits.Len64(hi)+7)>>3
+		out, tail := growExact(dst, n)
+		binary.BigEndian.PutUint64(tail[n-8:], lo)
+		for i := n - 8; i > 0; i-- {
+			tail[i-1] = byte(hi)
+			hi >>= 8
 		}
 		return out
 	}
-	hi, lo := d.words.hi, d.words.lo
-	n := (bits.Len64(lo) + 7) / 8
-	if hi != 0 {
-		n = 8 + (bits.Len64(hi)+7)/8
+	return appendMagnitudeSlow(dst, d)
+}
+
+func appendMagnitudeSlow(dst []byte, d Decimal) []byte {
+	v := coefficientViewOf(d)
+	// Every limb is below 2^30, so the magnitude fits ⌈30·count/64⌉
+	// words: limbsToBytes never grows this scratch.
+	bound := limbWords(v.count) * 8
+	var scratch [64]byte
+	little := scratch[:0]
+	if bound > len(scratch) {
+		little = make([]byte, 0, bound)
 	}
-	var be [16]byte
-	binary.BigEndian.PutUint64(be[:8], hi)
-	binary.BigEndian.PutUint64(be[8:], lo)
-	out, tail := growExact(dst, n)
-	copy(tail, be[16-n:])
+	little = limbsToBytes(little, &v)
+	out, tail := growExact(dst, len(little))
+	for i, b := range little {
+		tail[len(tail)-1-i] = b
+	}
 	return out
 }
 

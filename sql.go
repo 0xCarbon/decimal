@@ -5,6 +5,7 @@ package decimal
 import (
 	"database/sql/driver"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 )
@@ -38,6 +39,31 @@ type decimalDecomposer interface {
 // that unwrap to ErrConversionSyntax; text whose exponent leaves the int32
 // domain unwraps to ErrExponentRange. The receiver changes only on success.
 func (d *Decimal) Scan(src any) error {
+	if d != nil {
+		switch s := src.(type) {
+		case string:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+				return nil
+			}
+		case []byte:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+				return nil
+			}
+		case SQLDecimal:
+			*d = s.Decimal
+			return nil
+		case int64:
+			*d = inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0)
+			return nil
+		}
+	}
+	return d.scanDefault(src)
+}
+
+//go:noinline
+func (d *Decimal) scanDefault(src any) error {
 	return d.scan(src, Budget{}, "Scan")
 }
 
@@ -76,6 +102,34 @@ type NullDecimal struct {
 // Scan implements sql.Scanner with Decimal.Scan's source rules, plus SQL
 // NULL. On error both fields are unchanged.
 func (n *NullDecimal) Scan(src any) error {
+	if n != nil {
+		switch s := src.(type) {
+		case nil:
+			*n = NullDecimal{}
+			return nil
+		case string:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+				return nil
+			}
+		case []byte:
+			if c, exponent, negative, ok := parseInline(s); ok {
+				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+				return nil
+			}
+		case SQLDecimal:
+			*n = NullDecimal{Decimal: s.Decimal, Valid: true}
+			return nil
+		case int64:
+			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0), Valid: true}
+			return nil
+		}
+	}
+	return n.scanDefault(src)
+}
+
+//go:noinline
+func (n *NullDecimal) scanDefault(src any) error {
 	return n.scan(src, Budget{}, "Scan")
 }
 
@@ -106,7 +160,11 @@ func (n NullDecimal) Value() (driver.Value, error) {
 	if !n.Valid {
 		return nil, nil
 	}
-	return n.Decimal.Value()
+	text, err := n.Decimal.text(0, math.MaxInt)
+	if err != nil {
+		return nil, err
+	}
+	return text, nil
 }
 
 // scanValue classifies the source by its exact dynamic type and converts

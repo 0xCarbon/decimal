@@ -84,9 +84,6 @@ func sumScan(values []Decimal) (sumPlan, bool) {
 		switch {
 		case v.slow != nil:
 			inline = false
-			if v.isZero() {
-				continue
-			}
 			view := coefficientViewOf(*v)
 			var valid bool
 			digits, valid = arithmeticDigits(&view)
@@ -110,25 +107,6 @@ func sumScan(values []Decimal) (sumPlan, bool) {
 	p.inline = inline && int64(maxExponent)-int64(minExponent) <= 19
 	p.envelope, ok = sumEnvelope(p.shape, ok)
 	return p, ok
-}
-
-// sumInlineShape is sumScan's inline verdict without the digit counts an
-// unbudgeted call never reads: ok when every operand is inline within 19
-// exponent places of the smallest exponent emin.
-func sumInlineShape(values []Decimal) (emin int32, nonzero, ok bool) {
-	emin = values[0].exponent()
-	emax := emin
-	var any uint64
-	for i := range values {
-		v := &values[i]
-		if v.slow != nil {
-			return 0, false, false
-		}
-		e := v.exponent()
-		emin, emax = min(emin, e), max(emax, e)
-		any |= v.words.lo | v.words.hi
-	}
-	return emin, any != 0, int64(emax)-int64(emin) <= 19
 }
 
 // sumEnvelope is L = amax − emin + 1 + ⌈log10 k⌉, or 1 when every operand

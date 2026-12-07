@@ -17,6 +17,27 @@ func (d Decimal) MarshalJSON() ([]byte, error) {
 // success. JSON null is refused as ErrConversionSyntax, because Decimal has
 // no null state: decode nullable fields into NullDecimal.
 func (d *Decimal) UnmarshalJSON(raw []byte) error {
+	if d != nil && len(raw) > 0 && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
+		var c uint64
+		var exponent int32
+		var negative, ok bool
+		if raw[0] == '"' {
+			if len(raw) >= 2 && raw[len(raw)-1] == '"' {
+				c, exponent, negative, ok = parseInline(raw[1 : len(raw)-1])
+			}
+		} else {
+			c, exponent, negative, ok = parseJSONBareInline(raw)
+		}
+		if ok {
+			*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+			return nil
+		}
+	}
+	return d.unmarshalJSONFallback(raw)
+}
+
+//go:noinline
+func (d *Decimal) unmarshalJSONFallback(raw []byte) error {
 	if d == nil {
 		return newError("UnmarshalJSON", ErrInvalidOperation)
 	}
@@ -41,6 +62,31 @@ func (n NullDecimal) MarshalJSON() ([]byte, error) {
 // otherwise decodes as Decimal.UnmarshalJSON does with Valid true. On error
 // both fields are unchanged.
 func (n *NullDecimal) UnmarshalJSON(raw []byte) error {
+	if n != nil && len(raw) > 0 && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
+		if string(raw) == "null" {
+			*n = NullDecimal{}
+			return nil
+		}
+		var c uint64
+		var exponent int32
+		var negative, ok bool
+		if raw[0] == '"' {
+			if len(raw) >= 2 && raw[len(raw)-1] == '"' {
+				c, exponent, negative, ok = parseInline(raw[1 : len(raw)-1])
+			}
+		} else {
+			c, exponent, negative, ok = parseJSONBareInline(raw)
+		}
+		if ok {
+			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+			return nil
+		}
+	}
+	return n.unmarshalJSONFallback(raw)
+}
+
+//go:noinline
+func (n *NullDecimal) unmarshalJSONFallback(raw []byte) error {
 	if n == nil {
 		return newError("UnmarshalJSON", ErrInvalidOperation)
 	}

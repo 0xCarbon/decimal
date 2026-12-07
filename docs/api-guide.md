@@ -61,7 +61,8 @@ Other suffixes follow the same pattern: `ToExponent` rounds once to a
 stored exponent (`DivToExponent`, `ParseToExponent`,
 `FromFloat64ToExponent`, `FromRatToExponent`), `WithOptions` takes display
 options (`FixedWithOptions`, `ScientificWithOptions`), `Append` writes into
-a caller buffer (`AppendFixed`, `AppendScientific`, `AppendEngineering`),
+a caller buffer (`AppendText`, `AppendFixed`, `AppendScientific`,
+`AppendEngineering`, `AppendTwosComplement`),
 and each budgeted operation has one `Estimate` function, named after it,
 that returns its `Cost` before the call (`EstimateAdd(x, y, ctx)`,
 `EstimateParse`, `EstimateFixed`). The adaptive functions (`Exp` …
@@ -89,7 +90,7 @@ success.
 | round to significant digits | `RoundToPrecision` |
 | round to a cash increment such as 0.05 | `RoundToMultiple` |
 | arithmetic at IEEE decimal64 precision | the `WithContext` forms with `Decimal64Context()` |
-| exp, ln, log10, powers, trigonometry | `ExpWithContext`, `LnWithContext`, `PowDecimalWithContext`, `SinWithContext` … |
+| exp, ln, log10, powers, trigonometry and hyperbolic functions | `ExpWithContext`, `LnWithContext`, `PowDecimalWithContext`, `SinWithContext`, `SinhWithContext` … |
 | compare, sort, test equality | `Compare` (with `slices.SortFunc`), `Equal` |
 | map keys | `Reduce().Text(0)` or `Hasher`; see the [cookbook](cookbook.md#keys-for-maps) |
 | show a number to a person | `Fixed`, `Scientific`, `Engineering`, `fmt` verbs |
@@ -107,9 +108,8 @@ success.
 - `(Decimal, Conditions, error)`: `Conditions` tells you what the
   rounding did (`Inexact`, `Rounded`, `Increased`, `Decreased`, guard
   events). A nil error with `Inexact` is a successful rounding. A trapped
-  condition becomes an `*Error`; context arithmetic and `Quantize`
-  still return their finite result beside it, while an `Exact` refusal
-  returns none.
+  condition becomes an `*Error`; the `WithContext` operations still return
+  their finite result beside it, while an `Exact` refusal returns none.
 - Match errors with `errors.Is(err, decimal.ErrInexact)` and friends, and
   inspect them with `errors.As` into `*decimal.Error`, whose fields are
   listed in the [semantics reference](reference/semantics.md#errors).

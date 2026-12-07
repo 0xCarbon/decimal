@@ -128,7 +128,7 @@ func ratToExponentInlineAdmitted(n, d uint64, target int32, result Decimal, budg
 //go:noinline
 func ratExactInlineAdmitted(n, d uint64, q Decimal, budget limits) bool {
 	bn, bd, a := uint64(bits.Len64(n)), uint64(bits.Len64(d)), uint64(bits.TrailingZeros64(d))
-	bMax := ratBMax(bd, a)
+	bMax := ratMaxFives(bd, a)
 	charge, words, bound, ok := ratExactTerms(bn, bd, bMax, max(a, bMax))
 	if !ok || !ratAdmitted(words, bound+1) {
 		return false
@@ -161,7 +161,7 @@ func ratContextInlineAdmitted(n, d uint64, ctx *Context, budget limits) bool {
 	var spent uint64
 	if uint64(ctx.precision) > s.bn+s.bd {
 		a := uint64(bits.TrailingZeros64(d))
-		bMax := ratBMax(s.bd, a)
+		bMax := ratMaxFives(s.bd, a)
 		charge, words, bound, ok := ratExactTerms(s.bn, s.bd, bMax, max(a, bMax))
 		if !ok || !ratAdmitted(words, bound+1) {
 			return false
@@ -750,14 +750,14 @@ func (s *ratSource) exactPlan() ratExactPlan {
 		e.a = uint64(s.d.TrailingZeroBits())
 	}
 	e.shared = min(uint64(s.n.TrailingZeroBits()), e.a)
-	e.bMax = ratBMax(s.bd, e.a)
+	e.bMax = ratMaxFives(s.bd, e.a)
 	e.charge, e.operandWords, e.quotientBound, e.ok = ratExactTerms(s.bn, s.bd, e.bMax, max(e.a, e.bMax))
 	return e
 }
 
-// ratBMax bounds the fives of a denominator of bd bits with a trailing zero
+// ratMaxFives bounds the fives of a denominator of bd bits with a trailing zero
 // bits: ⌊(bd − a)·log5 2⌋.
-func ratBMax(bd, a uint64) uint64 {
+func ratMaxFives(bd, a uint64) uint64 {
 	hi, lo := bits.Mul64(bd-a, 430676558073393051)
 	q, _ := bits.Div64(hi, lo, 1_000_000_000_000_000_000)
 	return q
@@ -785,7 +785,7 @@ func ratExactTerms(bn, bd, bMax, m uint64) (charge, operandWords, quotientBound 
 // V-shaped (maximum at an endpoint), so the sum of per-term maxima is
 // computed in O(1).
 func ratExactWorst(bn, bd uint64) (charge, operandWords, quotientBound uint64, ok bool) {
-	bMax := ratBMax(bd, 0)
+	bMax := ratMaxFives(bd, 0)
 	m := bMax
 	if bd > 0 {
 		m = max(bMax, bd-1)

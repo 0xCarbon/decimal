@@ -1092,6 +1092,52 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 	}
 }
 
+// expandDyadic is the repeated-multiply reference for expandDyadicPoint.
+func expandDyadic(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64) {
+	n := 0
+	for v := m; v != 0; v /= decimalLimbBase {
+		buf[n] = uint32(v % decimalLimbBase)
+		n++
+	}
+	if e < 0 {
+		k := -e
+		for ; k >= 13; k -= 13 {
+			n = multiplyLimbsSmall(buf, n, 1220703125) // 5^13
+		}
+		if k > 0 {
+			factor := uint64(1)
+			for range k {
+				factor *= 5
+			}
+			n = multiplyLimbsSmall(buf, n, factor)
+		}
+		return buf[:n], e
+	}
+	k := e
+	for ; k >= 29; k -= 29 {
+		n = multiplyLimbsSmall(buf, n, 1<<29)
+	}
+	if k > 0 {
+		n = multiplyLimbsSmall(buf, n, 1<<uint(k))
+	}
+	return buf[:n], 0
+}
+
+func multiplyLimbsSmall(buf *[binary64Limbs]uint32, n int, factor uint64) int {
+	var carry uint64
+	for i := range n {
+		product := uint64(buf[i])*factor + carry
+		buf[i] = uint32(product % decimalLimbBase)
+		carry = product / decimalLimbBase
+	}
+	for carry != 0 {
+		buf[n] = uint32(carry % decimalLimbBase)
+		carry /= decimalLimbBase
+		n++
+	}
+	return n
+}
+
 // TestBinary64PlaceSmallMatchesGeneral pins the one-division placement to
 // the bounded and general placements, Float64 to strconv, and CompareFloat64
 // to the enclosure comparison, over random and boundary money-shaped values.
@@ -1138,8 +1184,12 @@ func TestBinary64PlaceSmallMatchesGeneral(t *testing.T) {
 				t.Fatalf("%v: Float64 %v, strconv %v", d, f, s)
 			}
 		}
-		// CompareFloat64 against the nearest double and its neighbours.
-		f, _ := d.Float64()
+		// CompareFloat64 against the nearest double and its neighbours, and
+		// pin Float64's direct fast path (bits and Conditions) to float64Rounded.
+		f, cond := d.Float64()
+		if wf, wcond := d.float64Rounded(TiesToEven); math.Float64bits(f) != math.Float64bits(wf) || cond != wcond {
+			t.Fatalf("%v: Float64 (%v, %v), float64Rounded (%v, %v)", d, f, cond, wf, wcond)
+		}
 		for _, x := range []float64{f, math.Nextafter(f, math.Inf(1)), math.Nextafter(f, math.Inf(-1)), -f, f * 3, f / 3, float64(rng.Int64N(1000)) / 100} {
 			gotCmp, err := d.CompareFloat64(x)
 			if err != nil {

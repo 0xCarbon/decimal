@@ -990,3 +990,86 @@ func TestOneWordPlainTextMatchesPlannedPath(t *testing.T) {
 		t.Fatalf("vacuous: %d direct-path texts", served)
 	}
 }
+
+// TestTextPackedFastPathsMatchGeneral pins the packed-word fast paths in
+// Decimal.text, marshalCanonical, and appendInlineText (e==0 w<1e8 and w<1e16,
+// e==-2 and e==-3 with w<1e7 and 1e7<=w<1e8, e==-1 w<1e7, plus textInlinePlain
+// fallback and maxBytes boundaries) against textSlow on the slow-band equivalent.
+func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
+	rng := rand.New(rand.NewPCG(20261207, 2))
+	var exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain int
+	samples := []uint64{
+		0, 1, 9, 10, 99, 100, 999, 9999, 999_999, 1_000_000,
+		9_999_999, 10_000_000, 12_345_678, 99_999_999, 100_000_000,
+		999_999_999, 9_999_999_999_999_999, 10_000_000_000_000_000, math.MaxUint64,
+	}
+	for range 6000 {
+		switch rng.IntN(5) {
+		case 0:
+			samples = append(samples, rng.Uint64N(10_000_000))
+		case 1:
+			samples = append(samples, 10_000_000+rng.Uint64N(90_000_000))
+		case 2:
+			samples = append(samples, 100_000_000+rng.Uint64N(9_999_999_900_000_000))
+		case 3:
+			samples = append(samples, 10_000_000_000_000_000+rng.Uint64N(math.MaxUint64-10_000_000_000_000_000))
+		default:
+			samples = append(samples, rng.Uint64N(1000))
+		}
+	}
+	for i, w := range samples {
+		neg := i%2 == 1
+		for _, e := range []int32{0, -1, -2, -3, -6} {
+			d := inlineDecimal(uint128{lo: w}, e, neg)
+			want, err := d.textSlow(0, math.MaxInt)
+			if err != nil {
+				t.Fatalf("textSlow(%v): %v", d, err)
+			}
+			got, err := d.Text(0)
+			if err != nil || got != want {
+				t.Fatalf("Text(%v) = %q, %v; want %q", d, got, err, want)
+			}
+			mt, err := d.MarshalText()
+			if err != nil || string(mt) != want {
+				t.Fatalf("MarshalText(%v) = %q, %v; want %q", d, mt, err, want)
+			}
+			at, err := d.AppendText([]byte("pre:"))
+			if err != nil || string(at) != "pre:"+want {
+				t.Fatalf("AppendText(%v) = %q, %v; want %q", d, at, err, "pre:"+want)
+			}
+			// Pin exact maxBytes admission and refusal.
+			if gotExact, err := d.Text(uint64(len(want))); err != nil || gotExact != want {
+				t.Fatalf("Text(%v, %d) = %q, %v; want %q", d, len(want), gotExact, err, want)
+			}
+			if len(want) > 1 {
+				if refused, err := d.Text(uint64(len(want) - 1)); refused != "" || !errors.Is(err, ErrInsufficientStorage) {
+					t.Fatalf("Text(%v, %d) = %q, %v; want ErrInsufficientStorage", d, len(want)-1, refused, err)
+				}
+			}
+			switch {
+			case e == 0 && w < 1e8:
+				exp0Under1e8++
+			case e == 0 && w < 1e16:
+				exp0Under1e16++
+			case e == 0:
+				exp0Large++
+			case e == -2 && w < 1e7:
+				expNeg2Under1e7++
+			case e == -2 && w < 1e8:
+				expNeg2EightDigits++
+			case e == -3 && w < 1e7:
+				expNeg3Under1e7++
+			case e == -3 && w < 1e8:
+				expNeg3EightDigits++
+			case e == -1 && w < 1e7:
+				expNeg1Under1e7++
+			default:
+				otherPlain++
+			}
+		}
+	}
+	if exp0Under1e8 < 1000 || exp0Under1e16 < 1000 || exp0Large < 500 || expNeg2Under1e7 < 1000 || expNeg2EightDigits < 1000 || expNeg3Under1e7 < 1000 || expNeg3EightDigits < 1000 || expNeg1Under1e7 < 1000 || otherPlain < 5000 {
+		t.Fatalf("vacuous Text packed coverage: exp0=%d/%d/%d expNeg2=%d/%d expNeg3=%d/%d expNeg1=%d other=%d",
+			exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain)
+	}
+}

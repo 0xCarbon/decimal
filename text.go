@@ -36,21 +36,76 @@ func (d Decimal) Text(maxBytes uint64) (string, error) {
 // at most inlineTextMax bytes, far below any real address limit.
 func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 	if d.slow == nil {
-		if e := int64(d.exponent()); d.words.hi == 0 && e <= 0 && (-e <= 6 || -e <= int64(wordDigits(d.words.lo))+5) {
-			// One-word plain text is emitted right-aligned in a stack
-			// buffer without a size plan: at most a sign, 20
-			// digits, a point and 5 leading fraction zeros. The refusal
-			// still precedes the one allocation.
-			var b [inlineTextMax]byte
-			i := emitInlinePlain(b[:], d.words.lo, int(-e), d.negative())
-			if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
-				return "", newError("Text", ErrInsufficientStorage)
+		if d.words.hi == 0 {
+			w := d.words.lo
+			e := int64(d.exponent())
+			neg := uint64(d.meta) >> 63 // zero always has sign bit clear
+			if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
+				z := packEightDigits(uint32(w))
+				var lo, hi uint64
+				var n int
+				switch e {
+				case 0:
+					lo, hi, n = alignPackedInt(z, neg)
+				case -2:
+					if w < 1e7 {
+						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+					} else {
+						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+					}
+				case -3:
+					if w < 1e7 {
+						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
+					} else {
+						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
+					}
+				default: // e == -1 && w < 1e7
+					lo, hi, n = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
+				}
+				if maxBytes != 0 && uint64(n) > maxBytes {
+					return "", newError("Text", ErrInsufficientStorage)
+				}
+				var b [16]byte
+				binary.LittleEndian.PutUint64(b[0:8], lo)
+				binary.LittleEndian.PutUint64(b[8:16], hi)
+				return string(b[:n]), nil
 			}
-			return string(b[i:]), nil
+			if e == 0 && w < 1e16 {
+				hi := uint32(w / 1e8)
+				lo := uint32(w - uint64(hi)*1e8)
+				zHi := packEightDigits(hi)
+				zLo := packEightDigits(lo)
+				lz := bits.TrailingZeros64(zHi|(1<<56)) >> 3 // 0..7
+				i := 8 + lz - int(neg)
+				if maxBytes != 0 && uint64(24-i) > maxBytes {
+					return "", newError("Text", ErrInsufficientStorage)
+				}
+				var b [24]byte
+				binary.LittleEndian.PutUint64(b[16:24], zLo|0x3030_3030_3030_3030)
+				binary.LittleEndian.PutUint64(b[8:16], zHi|0x3030_3030_3030_3030)
+				if neg != 0 {
+					b[i] = '-'
+				}
+				return string(b[i:]), nil
+			}
+			if e <= 0 && (-e <= 6 || -e <= int64(wordDigits(w))+5) {
+				return d.textInlinePlain(maxBytes, int(-e))
+			}
 		}
 		return d.textInlineOther(maxBytes)
 	}
 	return d.textSlow(maxBytes, addressLimit)
+}
+
+func (d Decimal) textInlinePlain(maxBytes uint64, frac int) (string, error) {
+	// One-word plain text is at most a sign, 20 digits, a point and 5 leading
+	// fraction zeros: 28 bytes, which fits in [32]byte.
+	var b [32]byte
+	i := emitInlinePlain(b[:], d.words.lo, frac, d.negative())
+	if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
+		return "", newError("Text", ErrInsufficientStorage)
+	}
+	return string(b[i:]), nil
 }
 
 func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
@@ -271,11 +326,47 @@ const inlineTextMax = 56
 
 // appendInlineText appends Text's canonical form for an inline coefficient,
 // refusing before any append when the exact size exceeds a positive quota.
-// The text is sized exactly and emitted once, right to left, into the
-// appended tail.
+// Common short plain scales pack left-aligned in 64-bit words; all
+// other inline shapes are sized and emitted right to left into the tail.
 func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 	if d.words.hi == 0 {
-		n := wordDigits(d.words.lo)
+		w := d.words.lo
+		e := int64(d.exponent())
+		if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
+			z := packEightDigits(uint32(w))
+			neg := uint64(d.meta) >> 63
+			var lo, hi uint64
+			var size int
+			switch e {
+			case 0:
+				lo, hi, size = alignPackedInt(z, neg)
+			case -2:
+				if w < 1e7 {
+					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
+				} else {
+					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
+				}
+			case -3:
+				if w < 1e7 {
+					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
+				} else {
+					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
+				}
+			default: // e == -1 && w < 1e7
+				lo, hi, size = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
+			}
+			if maxBytes != 0 && uint64(size) > maxBytes {
+				return dst, newError("Text", ErrInsufficientStorage)
+			}
+			var b [16]byte
+			binary.LittleEndian.PutUint64(b[0:8], lo)
+			binary.LittleEndian.PutUint64(b[8:16], hi)
+			start := len(dst)
+			dst = slices.Grow(dst, size)[:start+size]
+			copy(dst[start:], b[:size])
+			return dst, nil
+		}
+		n := wordDigits(w)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
 			return dst, newError("Text", ErrInsufficientStorage)
@@ -305,20 +396,16 @@ type wideCoefficient struct {
 	groups, n      int
 }
 
-// splitWide splits an inline coefficient of at least 2^64 with one
-// hardware division, and a second only at or above 10^19×2^64.
+// splitWide splits an inline coefficient of at least 2^64 using precomputed
+// 10^19 reciprocals, with a second split only at or above 10^19×2^64.
 func splitWide(w uint128) wideCoefficient {
-	const base = 10_000_000_000_000_000_000 // 10^19, the largest power below 2^64
-	// w = q×10^19 + low. q's high word is w.hi/10^19, a division by a
-	// constant, and its remainder seeds the one hardware division.
-	qhi := w.hi / base
-	qlo, low := bits.Div64(w.hi-qhi*base, w.lo, base)
-	if qhi == 0 {
-		return wideCoefficient{head: qlo, low: low, groups: 1, n: 19 + wordDigits(qlo)}
+	q, low := divPow10Wide(w, 19)
+	if q.hi == 0 {
+		return wideCoefficient{head: q.lo, low: low, groups: 1, n: 19 + wordDigits(q.lo)}
 	}
 	// q < 2^128/10^19 < 4×10^19: one leading digit and nineteen more.
-	top, mid := bits.Div64(qhi, qlo, base)
-	return wideCoefficient{head: top, mid: mid, low: low, groups: 2, n: 39}
+	top, mid := divPow10Wide(q, 19)
+	return wideCoefficient{head: top.lo, mid: mid, low: low, groups: 2, n: 39}
 }
 
 // emitDigits writes c's n digits so that they end just before dst[end] and
@@ -400,10 +487,11 @@ func plainTextSize(n, frac int) int {
 	return max(n-frac, 1) + 1 + frac
 }
 
-// emitInlinePlain fills dst, exactly plainTextSize long plus one byte for a
-// sign, right to left with w×10^-frac: frac fractional digits two per
-// division (zero once w is exhausted, which writes the left padding), the
-// point, then the integer digits, at least one, and '-' when negative.
+// emitInlinePlain writes w×10^-frac right-aligned at the end of dst (which
+// holds at least plainTextSize plus one sign byte) and returns the starting
+// index: frac fractional digits (eight or two per division, zero-padded on
+// the left), the point, the integer digits (at least one), and '-' when
+// negative.
 func emitInlinePlain(dst []byte, w uint64, frac int, negative bool) int {
 	i := len(dst)
 	if frac > 0 {
@@ -523,19 +611,55 @@ func emitWord(dst []byte, end int, w uint64) int {
 	return i
 }
 
-// emitEight writes v < 10^8 as exactly eight digits ending just before
-// dst[end] with one store. It splits v into four-digit halves in 32-bit
-// lanes, then each lane into two-digit 16-bit lanes and those into digit
-// bytes, dividing by 100 and 10 with exact multiply-shift reciprocals
-// (x×10486>>20 = x/100 below 10^4, x×103>>10 = x/10 below 100).
-func emitEight(dst []byte, end int, v uint32) {
+// packEightDigits converts v < 10^8 into eight packed decimal digit values
+// (0..9) in little-endian byte order, most significant digit in byte 0. It
+// splits v into four-digit halves in 32-bit lanes, then each lane into
+// two-digit 16-bit lanes and those into digit bytes, dividing by 100 and 10
+// with exact multiply-shift reciprocals (x×10486>>20 = x/100 below 10^4,
+// x×103>>10 = x/10 below 100).
+func packEightDigits(v uint32) uint64 {
 	hi := v / 10000
 	x := uint64(hi) | uint64(v-hi*10000)<<32
 	q := x * 10486 >> 20 & 0x0000007f_0000007f
 	y := q | (x-q*100)<<16
 	t := y * 103 >> 10 & 0x000f_000f_000f_000f
-	z := t | (y-t*10)<<8
-	binary.LittleEndian.PutUint64(dst[end-8:], z|0x3030_3030_3030_3030)
+	return t | (y-t*10)<<8
+}
+
+// alignPackedInt left-aligns packed 8-digit integer z (from packEightDigits)
+// with sign bit neg (0 or 1) into two little-endian words (lo, hi) of length n (1..9).
+func alignPackedInt(z, neg uint64) (lo, hi uint64, n int) {
+	lz := bits.TrailingZeros64(z|(1<<56)) >> 3 // 0..7
+	word := (z | 0x3030_3030_3030_3030) >> ((uint(lz) * 8) & 63)
+	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 8 - lz + int(neg)
+}
+
+// alignPackedFrac7 left-aligns packed 7-digit value z (w < 1e7) with a decimal
+// point placed by (highMask, dotWord, lowMask, unitBit) and sign bit neg
+// into (lo, hi) of length n (3..9).
+func alignPackedFrac7(z, neg, highMask, dotWord, lowMask, unitBit uint64) (lo, hi uint64, n int) {
+	ascii := z | 0x3030_3030_3030_3030
+	word := (ascii & highMask) | dotWord | ((ascii >> 8) & lowMask)
+	lz := bits.TrailingZeros64(z|unitBit) >> 3
+	word >>= (uint(lz-1) * 8) & 63
+	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 9 - lz + int(neg)
+}
+
+// alignPackedFrac8 left-aligns packed 8-digit value z (1e7 <= w < 1e8) with a
+// decimal point placed by (intMask, dotWord, fracMask) and sign bit neg
+// into (lo, hi) of length n (9..10).
+func alignPackedFrac8(z, neg, intMask, dotWord, fracMask uint64) (lo, hi uint64, n int) {
+	ascii := z | 0x3030_3030_3030_3030
+	signShift := (neg * 8) & 63
+	lowWord := (ascii & intMask) | dotWord | ((ascii & fracMask) << 8)
+	lastDigit := ascii >> 56
+	return (lowWord << signShift) | (neg * '-'), (lastDigit << signShift) | (neg * (lowWord >> 56)), 9 + int(neg)
+}
+
+// emitEight writes v < 10^8 as exactly eight digits ending just before
+// dst[end] with one store.
+func emitEight(dst []byte, end int, v uint32) {
+	binary.LittleEndian.PutUint64(dst[end-8:], packEightDigits(v)|0x3030_3030_3030_3030)
 }
 
 // emitNine writes a base-10^9 limb as exactly nine digits ending just

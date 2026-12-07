@@ -65,13 +65,13 @@ const (
 type intDivPath uint8
 
 const (
-	intDivZeroDividend intDivPath = iota // x = 0
-	intDivQZero                          // q = 0: Quo zero, Rem x, RemNear with δ ≤ −2
-	intDivQZeroNear                      // q = 0, RemNear with δ ≥ −1: compare |x| with |y| − |x|
-	intDivQuotient                       // q ≠ 0, Quo: the division kernel at exponent 0
-	intDivSplit                          // q ≠ 0, remainder, k < 0: kernel on the high part
-	intDivStream                         // q ≠ 0, remainder, k ≥ 0: kernel on Cx·10^k
-	intDivModular                        // q ≠ 0, remainder, k ≥ 0: Cx·10^k mod 2Cy
+	intDivZeroDividend     intDivPath = iota // x = 0
+	intDivQuotientZero                       // q = 0: Quo zero, Rem x, RemNear with δ ≤ −2
+	intDivQuotientZeroNear                   // q = 0, RemNear with δ ≥ −1: compare |x| with |y| − |x|
+	intDivQuotient                           // q ≠ 0, Quo: the division kernel at exponent 0
+	intDivSplit                              // q ≠ 0, remainder, k < 0: kernel on the high part
+	intDivStream                             // q ≠ 0, remainder, k ≥ 0: kernel on Cx·10^k
+	intDivModular                            // q ≠ 0, remainder, k ≥ 0: Cx·10^k mod 2Cy
 )
 
 // intDivForce is the test seam that pins the stream/modular choice
@@ -206,7 +206,7 @@ func planIntDiv(op intDivOp, s intDivShape, qZero bool, q uint64, force intDivFo
 	k := s.k()
 	if qZero {
 		if op == intDivQuo {
-			return intDivPlan{path: intDivQZero, nEnv: 1, ok: true}
+			return intDivPlan{path: intDivQuotientZero, nEnv: 1, ok: true}
 		}
 		var pad uint64
 		nEnv := s.dx
@@ -223,9 +223,9 @@ func planIntDiv(op intDivOp, s intDivShape, qZero bool, q uint64, force intDivFo
 			}
 			l := max(s.dx+sx, s.dy+sy) // δ ≥ −1 bounds the offset: l ≤ max(dx+1, dy)
 			c, ok := checkedSum(4*s.dx, 4*s.dy, pad)
-			return intDivPlan{path: intDivQZeroNear, c: c, nEnv: max(l, nEnv), arena: digitLimbs(l), ok: ok}
+			return intDivPlan{path: intDivQuotientZeroNear, c: c, nEnv: max(l, nEnv), arena: digitLimbs(l), ok: ok}
 		}
-		return intDivPlan{path: intDivQZero, c: pad, nEnv: nEnv, ok: true}
+		return intDivPlan{path: intDivQuotientZero, c: pad, nEnv: nEnv, ok: true}
 	}
 	kp, s0, ok := s.kernelPlan()
 	if op == intDivQuo {
@@ -349,10 +349,10 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	switch plan.path {
 	case intDivZeroDividend:
 		r = intDivResult{n: 1, zero: true}
-	case intDivQZero:
-		r = qZeroResult(op, s, d.negative())
-	case intDivQZeroNear:
-		r = qZeroNearResult(arena, &x, &y, s, d.negative(), c.pathCounter())
+	case intDivQuotientZero:
+		r = quotientZeroResult(op, s, d.negative())
+	case intDivQuotientZeroNear:
+		r = quotientZeroNearResult(arena, &x, &y, s, d.negative(), c.pathCounter())
 	case intDivQuotient, intDivSplit, intDivStream:
 		r = kernelResult(arena, op, &x, &y, s, d.negative(), other.negative(), c.pathCounter())
 	case intDivModular:
@@ -628,9 +628,9 @@ func shiftedLimb(v *coefficientView, shift uint64, i int) uint32 {
 	return uint32(r)
 }
 
-// qZeroResult is q = 0 without a comparison: Quo zero, and Rem (and
+// quotientZeroResult is q = 0 without a comparison: Quo zero, and Rem (and
 // RemNear with δ ≤ −2, where 2|x| < |y|) the dividend at min(ex, ey).
-func qZeroResult(op intDivOp, s intDivShape, negative bool) intDivResult {
+func quotientZeroResult(op intDivOp, s intDivShape, negative bool) intDivResult {
 	if op == intDivQuo {
 		return intDivResult{n: 1, zero: true}
 	}
@@ -641,11 +641,11 @@ func qZeroResult(op intDivOp, s intDivShape, negative bool) intDivResult {
 	return intDivResult{emit: intDivEmitShifted, n: s.dx + uint64(k), negative: negative, shift: uint64(k)}
 }
 
-// qZeroNearResult is RemNear with q = 0 and δ ≥ −1: D = |y| − |x| at
+// quotientZeroNearResult is RemNear with q = 0 and δ ≥ −1: D = |y| − |x| at
 // min(ex, ey) is formed in the arena, and n = ±1 iff |x| > D, when the
 // result is D with the sign opposite to x's. The tie 2|x| = |y|
 // keeps the even n = 0.
-func qZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape, negative bool, c *divCount) intDivResult {
+func quotientZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape, negative bool, c *divCount) intDivResult {
 	k := s.k()
 	var sx, sy uint64
 	if k >= 0 {
@@ -676,7 +676,7 @@ func qZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape, negat
 		dl := trimLimbs(arena)
 		return intDivResult{limbs: dl, n: limbsDigits(dl), negative: !negative}
 	}
-	return qZeroResult(intDivRem, s, negative)
+	return quotientZeroResult(intDivRem, s, negative)
 }
 
 // kernelResult runs the division kernel at division exponent 0:

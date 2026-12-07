@@ -920,7 +920,7 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 	// The no-high-part path (dy=1, dx+k=0) through the direct twin.
 	five, one := MustParse("5"), One()
 	s := newDivSource(five, one)
-	if plan := s.plan(1); plan.path != divHZero {
+	if plan := s.plan(1); plan.path != divHighZero {
 		t.Fatalf("H=0 witness took path %d", plan.path)
 	}
 	if _, _, err := five.DivToExponentWithBudget(one, 1, TiesToEven, Budget{MaxWork: 5}); !errors.Is(err, ErrInsufficientStorage) {

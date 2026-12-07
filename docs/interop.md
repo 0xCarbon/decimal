@@ -11,11 +11,12 @@ test keeps this page equal to it.
 - **Binding.** A `Decimal` parameter binds as its canonical text
   (`Value` returns a string such as `19.90`), which every listed driver
   accepts; the engine parses it into the column type.
-- **Scanning.** `Scan` reads text (`string`,
-  `[]byte`) with its written scale, `int64`, `float64` as its exact binary
-  value, `big.Int` and `*big.Int`, terminating `big.Rat` and `*big.Rat`,
-  and any value with a `Decompose` method. It refuses `big.Float` with a
-  remedy, a non-terminating rational with `ErrInexact`, and SQL NULL.
+- **Scanning.** `Scan` reads text (`string`, `[]byte`) with its written
+  scale, every Go integer type except `uintptr`, `float64` and `float32` as
+  their exact binary values, `big.Int` and `*big.Int`, terminating `big.Rat`
+  and `*big.Rat`, and any value with a `Decompose` method. It refuses
+  `big.Float` with a remedy, a non-terminating rational with `ErrInexact`,
+  and SQL NULL.
 - **NULL.** Scan nullable columns into `NullDecimal`; its
   `Value` is nil when `Valid` is false.
 - **Decompose binding.** `SQLDecimal{d}` binds through the database/sql
@@ -73,13 +74,14 @@ The first four drivers transport the `Value` string losslessly. Only godror impl
 decompose convention, on its own type, and no listed driver consumes a
 foreign decomposer on bind, so none of them needs `SQLDecimal`.
 
-Scale lost upstream is not restored by `Scan`: a rational source (Spanner,
-BigQuery) carries no column scale and scans at the largest exponent not
-above 0, so a Spanner NUMERIC 1.10 scans as 1.1; ClickHouse's std mode
-trims trailing zeros; SQLite's NUMERIC affinity stores decimal text as
-REAL; godror's `NumberAsFloat64` option delivers `float64`; and in
-MariaDB's `sql_mode=ORACLE` a plain `NUMBER` column is a DOUBLE, not a
-DECIMAL.
+Scale lost upstream is not restored by `Scan`:
+
+- A rational source (Spanner, BigQuery) carries no column scale and scans at
+  the largest exponent not above 0, so a Spanner NUMERIC 1.10 scans as 1.1.
+- ClickHouse's std mode trims trailing zeros.
+- SQLite's NUMERIC affinity stores decimal text as REAL, godror's
+  `NumberAsFloat64` option delivers `float64`, and in MariaDB's
+  `sql_mode=ORACLE` a plain `NUMBER` column is a DOUBLE, not a DECIMAL.
 
 ## SQL DECIMAL(p,s) columns
 
@@ -160,7 +162,9 @@ it refuses 1234.5. Engine result-type rules compose from the same calls;
 
 - **JSON.** `MarshalJSON` emits a bare canonical number, never a
   string and never through `float64`; `UnmarshalJSON` accepts a number or
-  a string and keeps the written scale.
+  a string and keeps the written scale. `NullDecimal` also implements
+  `json.Marshaler` and `json.Unmarshaler`, encoding and decoding JSON
+  `null` as `Valid: false`.
 - **Text formats.** YAML and other text encoders use
   `MarshalText` and `UnmarshalText`; non-finite spellings such as `.nan`
   are rejected.
@@ -211,8 +215,9 @@ rational exactly and refuses one such as 1/3 with a remedy;
 `FromRatWithContext` and `FromRatToExponent` round it once, as
 `DivWithContext` and `DivToExponent` do. `BigInt` and `Rat` fill a
 caller's destination (`d.BigInt(z)`, `d.Rat(z)`; nil allocates). Each
-conversion is bounded by a `Budget`: the context forms read it from
-`Context.WithBudget`, the others take it in a `…WithBudget` form
+conversion is bounded by a `Budget`: `FromRatWithContext` reads it from
+`Context.WithBudget` (use `Context{}.WithBudget(b)` for budgeted exact
+`FromRat`), the others take it in a `…WithBudget` form
 (`FromBigIntWithBudget`, `BigIntWithBudget`, `RatWithBudget`,
 `FromRatToExponentWithBudget`), and a `big.Float` is never converted
 implicitly.

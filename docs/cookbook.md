@@ -32,7 +32,7 @@ fmt.Println(refund)
 // -2.15
 ```
 
-The exact product 2.145 is a tie at the cent. `TiesToEven` gives 2.14, and
+The exact product 2.145 is a tie at the cent. `TiesToEven` gives 2.14;
 `TiesAwayFromZero` gives 2.15, and −2.15 for the refund. The returned
 conditions report exactness and the direction of each rounding. The
 source is `ExampleRoundingMode_monetary`. The `RoundingMode` documentation
