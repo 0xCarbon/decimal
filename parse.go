@@ -31,8 +31,8 @@ func MustParse[T Literal](s T) Decimal {
 // everything else, including every refusal, is parseGeneral's.
 func parseWithBudget[T Literal](s T, budget textLimits, op string) (Decimal, error) {
 	if len(s) <= inlineParseMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
-		if c, exponent, negative, significant, ok := parseInline(s); ok &&
-			(budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits) {
+		if c, exponent, negative, ok := parseInline(s); ok &&
+			(budget.MaxDigits == 0 || uint64(wordDigits(c)) <= budget.MaxDigits) {
 			return inlineDecimal(uint128{lo: c}, exponent, negative), nil
 		}
 	}
@@ -106,14 +106,13 @@ const inlineParseMax = 30
 // [+-]?D*(.D*)?([eE][+-]?D{1,9})? with at least one coefficient digit and
 // at most 19 significant digits, which fit one word. It returns the
 // coefficient, the effective exponent (|lexical| < 10^9 and fewer than 30
-// fraction digits keep it inside int32), the written sign and the
-// significant-digit count parseWithBudget charges: leading zeros are free,
-// written trailing zeros count, and a zero counts one digit. ok=false only
-// means defer: the general path owns every error and every literal outside
-// these bounds.
-func parseInline[T Literal](s T) (c uint64, exponent int32, negative bool, significant int, ok bool) {
+// fraction digits keep it inside int32) and the written sign; the
+// significant-digit count is wordDigits(c), computed only when a caller
+// needs it. ok=false only means defer: the general path owns every error
+// and every literal outside these bounds.
+func parseInline[T Literal](s T) (c uint64, exponent int32, negative, ok bool) {
 	if len(s) == 0 || len(s) > inlineParseMax {
-		return 0, 0, false, 0, false
+		return 0, 0, false, false
 	}
 	i := 0
 	if s[0] == '-' || s[0] == '+' {
@@ -151,7 +150,7 @@ func parseInline[T Literal](s T) (c uint64, exponent int32, negative bool, signi
 		digits += fraction
 	}
 	if digits == 0 {
-		return 0, 0, false, 0, false
+		return 0, 0, false, false
 	}
 	if digits > 19 {
 		// Only leading zeros can keep the significant digits within 19.
@@ -160,12 +159,12 @@ func parseInline[T Literal](s T) (c uint64, exponent int32, negative bool, signi
 			lead += zeroSpan(s[i-fraction : i])
 		}
 		if digits-lead > 19 {
-			return 0, 0, false, 0, false
+			return 0, 0, false, false
 		}
 	}
 	if i < len(s) {
 		if s[i]|0x20 != 'e' { // only 'e' and 'E' map to 'e'
-			return 0, 0, false, 0, false
+			return 0, 0, false, false
 		}
 		i++
 		negativeExp := false
@@ -174,12 +173,12 @@ func parseInline[T Literal](s T) (c uint64, exponent int32, negative bool, signi
 			i++
 		}
 		if n := len(s) - i; n == 0 || n > 9 {
-			return 0, 0, false, 0, false
+			return 0, 0, false, false
 		}
 		for ; i < len(s); i++ {
 			d := s[i] - '0'
 			if d > 9 {
-				return 0, 0, false, 0, false
+				return 0, 0, false, false
 			}
 			exponent = exponent*10 + int32(d)
 		}
@@ -187,13 +186,7 @@ func parseInline[T Literal](s T) (c uint64, exponent int32, negative bool, signi
 			exponent = -exponent
 		}
 	}
-	// c < 10^19 now, and its decimal width is the significant-digit count:
-	// leading zeros are absent from c and trailing zeros are in it.
-	significant = bits.Len64(c) * 1233 >> 12 // ⌊log10 2^len⌋, within one
-	if c >= pow10Words[significant] {
-		significant++
-	}
-	return c, exponent - int32(fraction), negative, max(significant, 1), true
+	return c, exponent - int32(fraction), negative, true
 }
 
 // eightDigitsIn reports whether the little-endian word x holds eight ASCII
@@ -250,6 +243,16 @@ func coefficientLimbs[T Literal](parts decimalParts[T], count int) []uint32 {
 func fillCoefficientLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
 	integral, fraction := parts.integral, parts.fraction
 	i, end := 0, len(fraction)
+	for ; i+4 <= len(limbs) && end >= 36; i += 4 {
+		end -= 36
+		s := fraction[end : end+36]
+		_ = s[35]
+		out := limbs[i : i+4]
+		out[0] = nineDigits(s[27], load64(s[28:36]))
+		out[1] = nineDigits(s[18], load64(s[19:27]))
+		out[2] = nineDigits(s[9], load64(s[10:18]))
+		out[3] = nineDigits(s[0], load64(s[1:9]))
+	}
 	for ; i < len(limbs) && end >= 9; i++ {
 		end -= 9
 		limbs[i] = nineDigits(fraction[end], load64(fraction[end+1:end+9]))
@@ -264,6 +267,16 @@ func fillCoefficientLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
 		end = start
 	} else {
 		end = len(integral)
+	}
+	for ; i+4 <= len(limbs) && end >= 36; i += 4 {
+		end -= 36
+		s := integral[end : end+36]
+		_ = s[35]
+		out := limbs[i : i+4]
+		out[0] = nineDigits(s[27], load64(s[28:36]))
+		out[1] = nineDigits(s[18], load64(s[19:27]))
+		out[2] = nineDigits(s[9], load64(s[10:18]))
+		out[3] = nineDigits(s[0], load64(s[1:9]))
 	}
 	for ; i < len(limbs) && end >= 9; i++ {
 		end -= 9
@@ -511,7 +524,7 @@ func parseToExponent[T Literal](s T, target int32, mode RoundingMode, budget tex
 	// digits and the rounded coefficient both stay below 2^128.
 	if (budget.MaxDigits == 0 || budget.MaxDigits >= inlineResultDigits) && len(s) <= parseRoundInlineMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
 		if len(s) <= inlineParseMax {
-			if c, exponent, negative, _, ok := parseInline(s); ok {
+			if c, exponent, negative, ok := parseInline(s); ok {
 				if c == 0 {
 					return zeroDecimal(target), 0, nil
 				}
@@ -568,8 +581,8 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 		// grammar and range refusals: parseWithBudget's
 		// body, inlined here to keep the call depth of a direct Parse.
 		if len(s) <= inlineParseMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
-			if c, exponent, negative, significant, ok := parseInline(s); ok &&
-				(budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits) {
+			if c, exponent, negative, ok := parseInline(s); ok &&
+				(budget.MaxDigits == 0 || uint64(wordDigits(c)) <= budget.MaxDigits) {
 				return inlineDecimal(uint128{lo: c}, exponent, negative), 0, nil
 			}
 		}
@@ -580,12 +593,14 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 	// guards' normal range is published as written with no Conditions: the
 	// finisher has nothing to round, raise or flag. Zero keeps its exponent.
 	if len(s) <= inlineParseMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
-		if c, exponent, negative, significant, ok := parseInline(s); ok &&
-			(budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits) {
-			adjusted := int64(exponent) + int64(significant) - 1
-			if c == 0 || uint64(significant) <= uint64(ctx.precision) &&
-				(!ctx.guarded || adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax)) {
-				return inlineDecimal(uint128{lo: c}, exponent, negative), 0, nil
+		if c, exponent, negative, ok := parseInline(s); ok {
+			significant := wordDigits(c)
+			if budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits {
+				adjusted := int64(exponent) + int64(significant) - 1
+				if c == 0 || uint64(significant) <= uint64(ctx.precision) &&
+					(!ctx.guarded || adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax)) {
+					return inlineDecimal(uint128{lo: c}, exponent, negative), 0, nil
+				}
 			}
 		}
 	}
@@ -595,12 +610,16 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 	// guard, Exact or range case defer to the rounding source, and so does
 	// a budget that source refuses.
 	if len(s) <= parseRoundInlineMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
-		if exact, ok := parseExactWords(s); ok && !exact.isZero() && parseRoundDigitsAdmitted(exact, ctx.precision, budget.MaxDigits) {
-			if contextExactFits(exact, ctx) {
-				return exact, 0, nil
-			}
-			if rounded, events, ok := contextRoundInline(exact, ctx); ok {
-				return contextOutcome(rounded, events, ctx.traps, op)
+		if exact, ok := parseExactWords(s); ok && !exact.isZero() {
+			n := inlineDigits(exact.words)
+			if budget.MaxDigits == 0 || min(n, uint64(ctx.precision)) <= budget.MaxDigits {
+				if n <= uint64(ctx.precision) {
+					if !ctx.guarded || (int64(exact.exponent())+int64(n)-1 >= int64(ctx.guards.Emin) && int64(exact.exponent())+int64(n)-1 <= int64(ctx.guards.Emax)) {
+						return exact, 0, nil
+					}
+				} else if rounded, events, ok := contextRoundInlineDigits(exact, n, ctx); ok {
+					return contextOutcome(rounded, events, ctx.traps, op)
+				}
 			}
 		}
 	}
@@ -676,12 +695,70 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	if ctx.guarded {
 		tPrime = max(tPrime, etiny)
 	}
+	// Direct inline retention when a longer literal rounds to at most 38
+	// digits in normal range: accumulate the leading p digits straight into
+	// uint128 without building base-10^9 limbs or invoking finishContext.
+	if digits > precision && precision <= 38 && tPrime >= math.MinInt32 && tPrime <= math.MaxInt32 &&
+		(budget.MaxDigits == 0 || uint64(precision) <= budget.MaxDigits) &&
+		(!ctx.guarded || e+digits-1 >= int64(ctx.guards.Emin) && e+digits-1 <= int64(ctx.guards.Emax)) {
+		if d, events, ok := src.roundInline(&ctx, tPrime); ok {
+			return parseOutcome(s, op)(contextOutcome(d, events, ctx.traps, op))
+		}
+	}
 	drop := uint64(tPrime - e)
 	r, class, ok := src.retainedDigits(&stack, drop, 0, budget)
 	if !ok {
 		return Decimal{}, 0, parseFailure(s, op, ErrInsufficientStorage, InsufficientStorage)
 	}
 	return parseOutcome(s, op)(finishContext(r, class, tPrime, etiny, e, src.parts.negative, &ctx, 0, limits{MaxDigits: budget.MaxDigits}, op))
+}
+
+// roundInline rounds a longer scanned literal directly to ctx.precision <= 38
+// inline digits at tPrime = e + digits - p (in int32 and inside any normal
+// guard window). Exact refusals and carry overflows defer (ok=false).
+func (p *parsedDigits[T]) roundInline(ctx *Context, tPrime int64) (Decimal, Conditions, bool) {
+	k := uint64(ctx.precision)
+	class := p.class(k)
+	inexact := class != divExactClass
+	if inexact && ctx.rounding == Exact {
+		return Decimal{}, 0, false
+	}
+	intPart, fracPart := p.parts.integral, p.parts.fraction
+	if n := uint64(len(intPart)); k <= n {
+		intPart, fracPart = intPart[:k], fracPart[:0]
+	} else {
+		fracPart = fracPart[:k-n]
+	}
+	lo, hi, ok := accumulateWords(0, 0, intPart)
+	if ok && len(fracPart) != 0 {
+		lo, hi, ok = accumulateWords(lo, hi, fracPart)
+	}
+	if !ok {
+		return Decimal{}, 0, false
+	}
+	q := uint128{lo, hi}
+	events := Rounded
+	negative := p.parts.negative
+	if inexact {
+		guard, sticky := class.guardSticky()
+		up := contextRoundUp(ctx.rounding, negative, guard, sticky, uint32(q.lo&1))
+		events |= Inexact | roundingDirection(up, negative)
+		if up {
+			var carry uint64
+			q.lo, carry = bits.Add64(q.lo, 1, 0)
+			q.hi += carry
+		}
+	}
+	if q == pow10Wide[k] {
+		if tPrime++; tPrime > math.MaxInt32 {
+			return Decimal{}, 0, false
+		}
+		q = pow10Wide[k-1]
+	}
+	if ctx.guarded && tPrime+int64(k)-1 > int64(ctx.guards.Emax) {
+		return Decimal{}, 0, false
+	}
+	return inlineDecimal(q, int32(tPrime), negative), events, true
 }
 
 // parseOutcome adapts a finisher's resource or range refusal to the parse

@@ -160,13 +160,9 @@ func sumValues(values []Decimal, budget limits, op string) (Decimal, error) {
 	}
 	if budget.MaxDigits|budget.MaxWork == 0 || sumInlineBoundAdmitted(len(values), budget) {
 		// Nothing is charged, or the budget admits every charge of the
-		// inline shape, so that shape needs no digit counts: only the
-		// exponent window and whether any operand is nonzero.
-		if emin, nonzero, ok := sumInlineShape(values); ok {
-			if !nonzero {
-				return zeroDecimal(emin), nil
-			}
-			return sumInline(values, emin), nil
+		// inline shape: accumulate inline operands in a single pass.
+		if result, ok := sumInlineSinglePass(values); ok {
+			return result, nil
 		}
 	}
 	return sumPlanned(values, budget, op)
@@ -217,74 +213,121 @@ func sumPlanned(values []Decimal, budget limits, op string) (Decimal, error) {
 	return sumLimbs(values, p, op)
 }
 
-// sumInline adds inline operands within 19 exponent places of emin in two
-// 256-bit accumulators: each scaled operand is below 2^128·10^19 < 2^192,
-// so fewer than 2^64 of them cannot overflow. It returns exactly what
-// sumLimbs returns (TestSumInlineMatchesLimbs).
-func sumInline(values []Decimal, emin int32) Decimal {
-	var positive, negative [4]uint64
+// sumInlineSinglePass accumulates inline operands within 19 exponent places
+// in one pass using a signed 256-bit two's-complement register accumulator.
+// Each scaled operand is below 2^128·10^19 < 2^192, so fewer than 2^63 of
+// them stay strictly inside (-2^255, 2^255), and rescaling the accumulator
+// on a new minimum exponent is exact modulo 2^256. ok is false if any operand
+// is slow or the exponent window exceeds 19.
+func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
+	v0 := values[0]
+	if v0.slow != nil {
+		return Decimal{}, false
+	}
+	emin := v0.exponent()
+	emax := emin
+	var a0, a1, a2, a3 uint64
 	for i := range values {
 		v := values[i]
-		if v.isZero() {
-			continue
+		if v.slow != nil {
+			return Decimal{}, false
 		}
-		scale := pow10Words[v.exponent()-emin]
-		h0, l0 := bits.Mul64(v.words.lo, scale)
-		h1, l1 := bits.Mul64(v.words.hi, scale)
-		mid, carry := bits.Add64(h0, l1, 0)
-		top := h1 + carry
-		acc := &positive
-		if v.negative() {
-			acc = &negative
+		e := v.exponent()
+		if e < emin {
+			if int64(emax)-int64(e) > 19 {
+				return Decimal{}, false
+			}
+			if a0|a1|a2|a3 != 0 {
+				m := pow10Words[emin-e]
+				var h0, h1, h2, c uint64
+				h0, a0 = bits.Mul64(a0, m)
+				h1, a1 = bits.Mul64(a1, m)
+				a1, c = bits.Add64(a1, h0, 0)
+				h2, a2 = bits.Mul64(a2, m)
+				a2, c = bits.Add64(a2, h1, c)
+				a3 = a3*m + h2 + c
+			}
+			emin = e
+		} else if e > emax {
+			emax = e
+			if int64(emax)-int64(emin) > 19 {
+				return Decimal{}, false
+			}
 		}
+		scale := pow10Words[e-emin]
+		t1, t0 := bits.Mul64(v.words.lo, scale)
+		var t2 uint64
+		if v.words.hi != 0 {
+			h1, l1 := bits.Mul64(v.words.hi, scale)
+			var c uint64
+			t1, c = bits.Add64(t1, l1, 0)
+			t2 = h1 + c
+		}
+		// Branchless two's-complement add/subtract: sign is 0 or 1, mask is
+		// 0 or ^0, so (t^mask)+sign equals +t for nonnegative and -t for negative.
+		sign := uint64(v.meta) >> 63
+		mask := uint64(int64(v.meta) >> 63)
 		var c uint64
-		acc[0], c = bits.Add64(acc[0], l0, 0)
-		acc[1], c = bits.Add64(acc[1], mid, c)
-		acc[2], c = bits.Add64(acc[2], top, c)
-		acc[3] += c
+		a0, c = bits.Add64(a0, t0^mask, sign)
+		a1, c = bits.Add64(a1, t1^mask, c)
+		a2, c = bits.Add64(a2, t2^mask, c)
+		a3 += mask + c
 	}
-	result, resultNegative := positive, false
-	if sumLess(positive, negative) {
-		result, resultNegative = negative, true
-		sumSubtract(&result, negative, positive)
-	} else {
-		sumSubtract(&result, positive, negative)
-	}
-	if result == [4]uint64{} {
+	return finishSumWide(a0, a1, a2, a3, emin), true
+}
+
+func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
+	if a0|a1|a2|a3 == 0 {
 		return zeroDecimal(emin)
 	}
-	if result[2] == 0 && result[3] == 0 {
-		return inlineDecimal(uint128{result[0], result[1]}, emin, resultNegative)
+	resultNegative := int64(a3) < 0
+	if resultNegative {
+		var b uint64
+		a0, b = bits.Sub64(0, a0, 0)
+		a1, b = bits.Sub64(0, a1, b)
+		a2, b = bits.Sub64(0, a2, b)
+		a3 = 0 - a3 - b
 	}
-	// At most 2^256 < 10^78: nine base-10^9 limbs.
+	if a2|a3 == 0 {
+		return inlineDecimal(uint128{a0, a1}, emin, resultNegative)
+	}
+	// At most 2^255 < 10^77: nine base-10^9 limbs.
+	w := wide256{a0, a1, a2, a3}
 	var limbs [slowSmallLimbs]uint32
 	n := 0
-	for result != [4]uint64{} {
-		var r uint64
-		for j := 3; j >= 0; j-- {
-			result[j], r = bits.Div64(r, result[j], decimalLimbBase)
-		}
-		limbs[n] = uint32(r)
+	for w != (wide256{}) {
+		limbs[n] = uint32(w.divPow10(9))
 		n++
 	}
 	return publishScratch(limbs[:n], emin, resultNegative)
 }
 
-func sumLess(a, b [4]uint64) bool {
-	for j := 3; j >= 0; j-- {
-		if a[j] != b[j] {
-			return a[j] < b[j]
+// sumInline adds inline operands within 19 exponent places of emin in a
+// signed 256-bit register accumulator: each scaled operand is below
+// 2^128·10^19 < 2^192, so fewer than 2^63 of them stay inside (-2^255, 2^255).
+// It returns exactly what sumLimbs returns (TestSumInlineMatchesLimbs).
+func sumInline(values []Decimal, emin int32) Decimal {
+	var a0, a1, a2, a3 uint64
+	for i := range values {
+		v := values[i]
+		scale := pow10Words[v.exponent()-emin]
+		t1, t0 := bits.Mul64(v.words.lo, scale)
+		var t2 uint64
+		if v.words.hi != 0 {
+			h1, l1 := bits.Mul64(v.words.hi, scale)
+			var c uint64
+			t1, c = bits.Add64(t1, l1, 0)
+			t2 = h1 + c
 		}
+		sign := uint64(v.meta) >> 63
+		mask := uint64(int64(v.meta) >> 63)
+		var c uint64
+		a0, c = bits.Add64(a0, t0^mask, sign)
+		a1, c = bits.Add64(a1, t1^mask, c)
+		a2, c = bits.Add64(a2, t2^mask, c)
+		a3 += mask + c
 	}
-	return false
-}
-
-// sumSubtract sets *dst = a − b for a ≥ b.
-func sumSubtract(dst *[4]uint64, a, b [4]uint64) {
-	var borrow uint64
-	for j := range 4 {
-		dst[j], borrow = bits.Sub64(a[j], b[j], borrow)
-	}
+	return finishSumWide(a0, a1, a2, a3, emin)
 }
 
 // sumLimbs is the general path: two accumulators of 64-bit sums of

@@ -1691,3 +1691,69 @@ func TestBigIntInlineMatchesGeneral(t *testing.T) {
 		t.Fatalf("FromBigInt(nil): %v", err)
 	}
 }
+
+// TestBigIntFillPairedAndGeneralPairedMatchBigInt pins the tiered base-10^18
+// paired bigIntFill (<=16 limbs, 17..128 limbs, >128 limbs) and 64-bit paired
+// bigIntGeneral egress (odd/even limbs and positive exponents mod 18) against
+// math/big.
+func TestBigIntFillPairedAndGeneralPairedMatchBigInt(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261206))
+	one := big.NewInt(1)
+	// Bit widths spanning inline (<=128), tier-1 <=16 limbs (~470 bits),
+	// tier-2 17..128 limbs (~3820 bits) and >128 limbs fallback (~4200 bits).
+	bitWidths := []uint{129, 133, 192, 256, 420, 460, 470, 480, 512, 1024, 3700, 3810, 3830, 3850, 4200}
+	for _, bw := range bitWidths {
+		samples := []*big.Int{
+			new(big.Int).Lsh(one, bw-1),
+			new(big.Int).Sub(new(big.Int).Lsh(one, bw), one),
+		}
+		for range 6 {
+			words := make([]big.Word, (bw+bits.UintSize-1)/bits.UintSize)
+			for i := range words {
+				words[i] = big.Word(rng.Uint64())
+			}
+			topShift := (bw - 1) % bits.UintSize
+			words[len(words)-1] &= (big.Word(1) << (topShift + 1)) - 1
+			words[len(words)-1] |= big.Word(1) << topShift
+			samples = append(samples, new(big.Int).SetBits(words))
+		}
+		for _, v := range samples {
+			for _, neg := range []bool{false, true} {
+				in := new(big.Int).Set(v)
+				if neg {
+					in.Neg(in)
+				}
+				d, err := FromBigInt(in)
+				if err != nil {
+					t.Fatalf("FromBigInt(%d bits): %v", bw, err)
+				}
+				if d.String() != in.String() {
+					t.Fatalf("FromBigInt(%d bits) = %s, want %s", bw, d.String(), in.String())
+				}
+				// Round-trip back via BigInt() (exercises paired bigIntGeneral).
+				back, err := d.BigInt(nil)
+				if err != nil || back.Cmp(in) != 0 {
+					t.Fatalf("BigInt round-trip (%d bits): got %v (%v), want %s", bw, back, err, in.String())
+				}
+			}
+		}
+	}
+	// Exercise positive exponents (extra % 18 = 0..17, extra >= 18) on both odd
+	// and even slow limb counts.
+	ten := big.NewInt(10)
+	for _, digits := range []int{40, 45, 50, 55, 100, 109} {
+		s := strings.Repeat("987654321", digits/9+1)[:digits]
+		baseBig, _ := new(big.Int).SetString(s, 10)
+		for exp := int32(0); exp <= 38; exp++ {
+			d := MustParse(s + "E+" + strconv.Itoa(int(exp)))
+			if d.slow == nil {
+				t.Fatalf("expected slow Decimal for %d digits", digits)
+			}
+			got, err := d.BigInt(nil)
+			want := new(big.Int).Mul(baseBig, new(big.Int).Exp(ten, big.NewInt(int64(exp)), nil))
+			if err != nil || got.Cmp(want) != 0 {
+				t.Fatalf("%d digits E+%d: BigInt() = %v (%v), want %s", digits, exp, got, err, want.String())
+			}
+		}
+	}
+}

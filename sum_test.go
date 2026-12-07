@@ -285,3 +285,76 @@ func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
 		}
 	}
 }
+
+// TestSumInlineSinglePassMatchesLimbs pins sumInlineSinglePass against
+// sumLimbs and math/big across dynamic minimum-exponent decreases, negative
+// running accumulators, rescaling under negative accumulators, exact
+// cancellation, >128-bit sums and the 19-digit exponent window boundary.
+func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
+	r := rand.New(rand.NewPCG(20261206, 5))
+	var served, deferred, rescaledNeg, wide, cancelled int
+	for i := range 8000 {
+		k := 1 + r.IntN(24)
+		base := int32(r.IntN(41) - 20)
+		span := int32(20)
+		if i%10 == 0 {
+			span = 25 // cross the 19-digit deferral boundary
+		}
+		values := make([]Decimal, k)
+		for j := range values {
+			var w uint128
+			switch r.IntN(4) {
+			case 0:
+				w = uint128{r.Uint64(), r.Uint64()}
+			case 1:
+				w = uint128{r.Uint64(), 0}
+			case 2:
+				w = uint128{uint64(r.IntN(100000)), 0}
+			}
+			// Bias exponents downward over the slice to force repeated accumulator rescaling.
+			e := base + int32(r.IntN(int(span)))
+			if j > 0 && i%3 == 0 {
+				e = values[j-1].exponent() - int32(r.IntN(3))
+			}
+			values[j] = inlineDecimal(w, e, r.IntN(2) == 0)
+		}
+		if i%8 == 0 {
+			// Exact cancellation after mixed signs and exponent drops.
+			orig := len(values)
+			values = append(values, values...)
+			for j := orig; j < len(values); j++ {
+				values[j] = values[j].Neg()
+			}
+		}
+		got, ok := sumInlineSinglePass(values)
+		p, scanOK := sumScan(values)
+		if !scanOK {
+			continue
+		}
+		if ok != p.inline {
+			t.Fatalf("i=%d: sumInlineSinglePass ok=%v, sumScan.inline=%v", i, ok, p.inline)
+		}
+		if !ok {
+			deferred++
+			continue
+		}
+		served++
+		general, err := sumLimbs(values, p, "Sum")
+		if err != nil || !got.Equal(general) || got.exponent() != general.exponent() || got.negative() != general.negative() || (got.slow == nil) != (general.slow == nil) {
+			t.Fatalf("i=%d: singlePass %s (exp %d neg=%v), limbs %s (exp %d neg=%v err=%v)",
+				i, got, got.exponent(), got.negative(), general, general.exponent(), general.negative(), err)
+		}
+		if got.slow != nil {
+			wide++
+		}
+		if got.isZero() && p.shape.Nonzero {
+			cancelled++
+		}
+		if len(values) >= 2 && values[0].negative() && values[len(values)-1].exponent() < values[0].exponent() {
+			rescaledNeg++
+		}
+	}
+	if served < 5000 || deferred < 200 || rescaledNeg < 500 || wide < 200 || cancelled < 200 {
+		t.Fatalf("vacuous coverage: served=%d deferred=%d rescaledNeg=%d wide=%d cancelled=%d", served, deferred, rescaledNeg, wide, cancelled)
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
-	"slices"
 )
 
 const decimalLimbBase = uint64(1_000_000_000)
@@ -71,25 +70,35 @@ const hashChunk = 128
 // one-word value in one call: sign byte, reduced exponent, uvarint limb
 // count (at most three below 2^64) and big-endian base-10^9 limbs.
 func hashWord(h *maphash.Hash, reduced Decimal) {
-	var limbs [3]uint32
-	count := 0
-	for w := reduced.words.lo; w != 0; w /= decimalLimbBase {
-		limbs[count] = uint32(w % decimalLimbBase)
-		count++
-	}
 	var buf [1 + 4 + 1 + 3*4]byte
 	buf[0] = 1
 	if reduced.negative() {
 		buf[0] = 2
 	}
 	binary.BigEndian.PutUint32(buf[1:], uint32(reduced.exponent()))
-	buf[5] = byte(count) // a one-byte uvarint
-	n := 6
-	for i := count - 1; i >= 0; i-- {
-		binary.BigEndian.PutUint32(buf[n:], limbs[i])
-		n += 4
+	w := reduced.words.lo
+	if w < decimalLimbBase {
+		buf[5] = 1
+		binary.BigEndian.PutUint32(buf[6:], uint32(w))
+		_, _ = h.Write(buf[:10])
+		return
 	}
-	_, _ = h.Write(buf[:n])
+	q := w / decimalLimbBase
+	r0 := uint32(w - q*decimalLimbBase)
+	if q < decimalLimbBase {
+		buf[5] = 2
+		binary.BigEndian.PutUint32(buf[6:], uint32(q))
+		binary.BigEndian.PutUint32(buf[10:], r0)
+		_, _ = h.Write(buf[:14])
+		return
+	}
+	q2 := q / decimalLimbBase
+	r1 := uint32(q - q2*decimalLimbBase)
+	buf[5] = 3
+	binary.BigEndian.PutUint32(buf[6:], uint32(q2))
+	binary.BigEndian.PutUint32(buf[10:], r1)
+	binary.BigEndian.PutUint32(buf[14:], r0)
+	_, _ = h.Write(buf[:18])
 }
 
 // hashWide is hashWord for an already reduced two-word value, of three to
@@ -218,9 +227,10 @@ func compareSameScaleLimbs(a, b []uint32) int {
 		}
 		return 1
 	}
-	for i, v := range slices.Backward(a) {
-		if v != b[i] {
-			if v < b[i] {
+	for i := len(a); i > 0; i-- {
+		av, bv := a[i-1], b[i-1]
+		if av != bv {
+			if av < bv {
 				return -1
 			}
 			return 1
@@ -330,6 +340,13 @@ func wordLimbs(out *[5]uint32, hi, lo uint64) int {
 	return n
 }
 
+func (v *coefficientView) limbs() []uint32 {
+	if v.slow != nil {
+		return v.slow
+	}
+	return v.inline[:v.count]
+}
+
 func (v *coefficientView) limb(i int) uint32 {
 	if v.slow != nil {
 		return v.slow[i]
@@ -428,15 +445,60 @@ func compareMagnitude(a *coefficientView, ae int64, b *coefficientView, be int64
 	da, oka := arithmeticDigits(a)
 	db, okb := arithmeticDigits(b)
 	if oka && okb {
-		length := max(da, db)
-		for group := (length-1)/9 + 1; group > 0; {
-			group--
-			x, y := alignedLimb(a, length-da, group), alignedLimb(b, length-db, group)
-			if x != y {
-				if x < y {
-					return -1
+		if da == db {
+			return compareSameScaleLimbs(a.limbs(), b.limbs())
+		}
+		sign := 1
+		if da > db {
+			a, b, da, db, sign = b, a, db, da, -1
+		}
+		shift := db - da
+		whole, rem := shift/9, shift%9
+		as, bs := a.limbs(), b.limbs()
+		if rem == 0 {
+			w := int(whole)
+			for i := len(bs); i > 0; i-- {
+				g := i - 1
+				var x uint32
+				if g >= w {
+					x = as[g-w]
 				}
-				return 1
+				bv := bs[g]
+				if x != bv {
+					if x < bv {
+						return -sign
+					}
+					return sign
+				}
+			}
+			return 0
+		}
+		mul := uint64(decimalPowers[rem])
+		idx := len(bs) - 1 - int(whole)
+		var loCarry uint32
+		if idx < len(as) {
+			p := uint64(as[idx]) * mul
+			hi := p / decimalLimbBase
+			loCarry = uint32(p - hi*decimalLimbBase)
+		}
+		for i := len(bs); i > 0; i-- {
+			g := i - 1
+			x := loCarry
+			idx--
+			if idx >= 0 {
+				p := uint64(as[idx]) * mul
+				hi := uint32(p / decimalLimbBase)
+				loCarry = uint32(p - uint64(hi)*decimalLimbBase)
+				x += hi
+			} else {
+				loCarry = 0
+			}
+			bv := bs[g]
+			if x != bv {
+				if x < bv {
+					return -sign
+				}
+				return sign
 			}
 		}
 		return 0
@@ -478,17 +540,31 @@ func removableZeros(v *coefficientView, exponent int32) uint64 {
 		return 0
 	}
 	limit := (distance + 8) / 9
+	limbs := v.limbs()
+	maxLimbs := min(limit, uint64(len(limbs)))
 	var lowZeros uint64
-	for lowZeros < limit && lowZeros < uint64(v.count) && v.limb(int(lowZeros)) == 0 {
+	for lowZeros < maxLimbs && limbs[lowZeros] == 0 {
 		lowZeros++
 	}
 	k := saturatedZeroLimbDigits(lowZeros, distance)
 	if k == distance {
 		return k
 	}
-	limb := v.limb(int(lowZeros)) // nonzero by the carrier invariant
-	for k < distance && limb%10 == 0 {
-		limb /= 10
+	limb := limbs[lowZeros] // nonzero by the carrier invariant
+	if limb&1 != 0 {
+		return k
+	}
+	rem := distance - k
+	if limb%10000 == 0 && rem >= 4 {
+		limb, k, rem = limb/10000, k+4, rem-4
+		if limb%10000 == 0 && rem >= 4 {
+			return k + 4
+		}
+	}
+	if limb%100 == 0 && rem >= 2 {
+		limb, k, rem = limb/100, k+2, rem-2
+	}
+	if limb%10 == 0 && rem >= 1 {
 		k++
 	}
 	return k
@@ -503,37 +579,39 @@ func reducedLimbCount(v *coefficientView, q int, r uint32) int {
 }
 
 type reducedCursor struct {
-	v         *coefficientView
-	index     int
-	floor     int
-	divisor   uint64
-	remainder uint64
-	skipTop   bool
+	limbs []uint32
+	index int
+	floor int
+	scale uint64 // 10^(9-r) when r != 0; 0 when r == 0
+	carry uint64
 }
 
 func newReducedCursor(v *coefficientView, q int, r uint32) reducedCursor {
-	divisor := uint64(1)
+	limbs := v.limbs()
+	idx := len(limbs) - 1
+	var scale, carry uint64
 	if r != 0 {
-		divisor = uint64(decimalPowers[r])
+		scale = uint64(decimalPowers[9-r])
+		if top := limbs[idx]; top < decimalPowers[r] {
+			carry = uint64(top) * scale
+			idx--
+		}
 	}
-	return reducedCursor{v: v, index: v.count - 1, floor: q, divisor: divisor,
-		skipTop: r != 0 && v.limb(v.count-1) < uint32(divisor)}
+	return reducedCursor{limbs: limbs, index: idx, floor: q, scale: scale, carry: carry}
 }
 
 func (c *reducedCursor) next() (uint32, bool) {
-	for c.index >= c.floor {
-		index := c.index
-		c.index--
-		if c.divisor == 1 {
-			return c.v.limb(index), true
-		}
-		numerator := c.remainder*decimalLimbBase + uint64(c.v.limb(index))
-		quotient := uint32(numerator / c.divisor)
-		c.remainder = numerator % c.divisor
-		if c.skipTop && index == c.v.count-1 {
-			continue
-		}
-		return quotient, true
+	if c.index < c.floor {
+		return 0, false
 	}
-	return 0, false
+	limb := c.limbs[c.index]
+	c.index--
+	if c.scale == 0 {
+		return limb, true
+	}
+	p := uint64(limb) * c.scale
+	hi := p / decimalLimbBase
+	q := uint32(c.carry + hi)
+	c.carry = p - hi*decimalLimbBase
+	return q, true
 }

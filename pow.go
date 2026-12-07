@@ -301,12 +301,22 @@ func powView(r []uint32) coefficientView { return coefficientView{slow: r, count
 // powTop returns the leading 19 digits of a dfull-digit coefficient,
 // padded with zeros when it is shorter.
 func powTop(v *coefficientView, dfull uint64) uint64 {
-	var m uint64
-	for i := range uint64(19) {
-		m *= 10
-		if i < dfull {
-			m += uint64(quantizeDigit(v, dfull-1-i))
-		}
+	limbs := v.limbs()
+	i := len(limbs) - 1
+	m := uint64(limbs[i])
+	digits := int(limbDigits(limbs[i]))
+	for i--; i >= 0 && digits+9 <= 19; i-- {
+		m = m*decimalLimbBase + uint64(limbs[i])
+		digits += 9
+	}
+	if i >= 0 && digits < 19 {
+		keep := 19 - digits
+		q, _ := divPow10Word(uint64(limbs[i]), 9-keep)
+		m = m*pow10Words[keep] + q
+		return m
+	}
+	if digits < 19 {
+		m *= pow10Words[19-digits]
 	}
 	return m
 }
@@ -315,14 +325,29 @@ func powTop(v *coefficientView, dfull uint64) uint64 {
 // it trimmed.
 func powTruncate(v *coefficientView, s uint64, out []uint32) []uint32 {
 	clear(out)
-	whole := s / 9
-	for i := range out {
-		if whole+uint64(i) >= uint64(v.count) {
-			break
-		}
-		out[i] = quantizeQuotientLimb(v, s, i)
+	whole, part := int(s/9), s%9
+	vs := v.limbs()
+	if whole >= len(vs) {
+		return out[:0]
 	}
-	return trimLimbs(out)
+	kept := min(len(out), len(vs)-whole)
+	if part == 0 {
+		copy(out[:kept], vs[whole:whole+kept])
+		return trimLimbs(out[:kept])
+	}
+	scale := uint64(decimalPowers[9-part])
+	prevHi := uint32((uint64(vs[whole]) * scale) / decimalLimbBase)
+	for i := range kept {
+		var nextLo, nextHi uint32
+		if whole+i+1 < len(vs) {
+			p := uint64(vs[whole+i+1]) * scale
+			nextHi = uint32(p / decimalLimbBase)
+			nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
+		}
+		out[i] = prevHi + nextLo
+		prevHi = nextHi
+	}
+	return trimLimbs(out[:kept])
 }
 
 // powStrip is c = C/10^z as a view: a subslice of C's limbs when z is a

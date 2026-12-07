@@ -3,7 +3,6 @@
 package decimal
 
 import (
-	"bytes"
 	"math/bits"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -119,44 +118,111 @@ func parseJSONGeneral(raw []byte, budget textLimits, op string) (Decimal, error)
 // a bare token in the strict RFC 8259 number subset, or a quoted token
 // whose body parseInline accepts. That body's alphabet [0-9.eE+-] has no
 // escape, quote, control or non-ASCII byte, so walkJSONQuoted would accept
-// it unchanged, and a bare token that parseInline accepts in jsonShape is a
-// jsonNumber; either way the general path would reach parseWithBudget's
-// parseInline on the same bytes. ok is false whenever that path might
-// decide anything else, including the coefficient-digit refusal.
+// it unchanged, and parseJSONBareInline enforces RFC 8259's stricter bare
+// number rules (no '+', no leading integral zero, digits on both sides of
+// '.') in the same single pass without rescanning. ok is false whenever
+// the general path might decide anything else, including a digit refusal.
 func decodeJSONInline(token []byte, maxDigits uint64) (Decimal, bool) {
 	if len(token) == 0 {
 		return Decimal{}, false
 	}
-	body := token
+	var c uint64
+	var exponent int32
+	var negative, ok bool
 	if token[0] == '"' {
 		if len(token) < 2 || token[len(token)-1] != '"' {
 			return Decimal{}, false
 		}
-		body = token[1 : len(token)-1]
-	} else if !jsonShape(token) {
-		return Decimal{}, false
+		c, exponent, negative, ok = parseInline(token[1 : len(token)-1])
+	} else {
+		c, exponent, negative, ok = parseJSONBareInline(token)
 	}
-	c, exponent, negative, significant, ok := parseInline(body)
-	if !ok || maxDigits != 0 && uint64(significant) > maxDigits {
+	if !ok || maxDigits != 0 && uint64(wordDigits(c)) > maxDigits {
 		return Decimal{}, false
 	}
 	return inlineDecimal(uint128{lo: c}, exponent, negative), true
 }
 
-// jsonShape checks what RFC 8259 adds to parseInline's grammar: no '+'
-// sign, an integral digit with no leading zero, and a digit after the
-// point. A literal in both is a JSON number, since parseInline's exponent
-// already requires a digit and its grammar admits one point.
-func jsonShape(b []byte) bool {
+// parseJSONBareInline is parseInline fused with RFC 8259's bare number
+// grammar (-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?) in one pass.
+func parseJSONBareInline(s []byte) (c uint64, exponent int32, negative, ok bool) {
+	if len(s) == 0 || len(s) > inlineParseMax {
+		return 0, 0, false, false
+	}
 	i := 0
-	if b[0] == '-' {
+	if s[0] == '-' {
+		negative = true
 		i = 1
 	}
-	if i == len(b) || b[i]-'0' > 9 || b[i] == '0' && i+1 < len(b) && b[i+1]-'0' <= 9 {
-		return false
+	start := i
+	for ; len(s)-i >= 8; i += 8 {
+		x := load64(s[i : i+8])
+		if !eightDigitsIn(x) {
+			break
+		}
+		c = c*100_000_000 + uint64(eightDigits(x))
 	}
-	p := bytes.IndexByte(b, '.')
-	return p < 0 || p+1 < len(b) && b[p+1]-'0' <= 9
+	for ; i < len(s) && s[i]-'0' <= 9; i++ {
+		c = c*10 + uint64(s[i]-'0')
+	}
+	integral := i - start
+	if integral == 0 || integral > 1 && s[start] == '0' {
+		return 0, 0, false, false
+	}
+	digits, fraction := integral, 0
+	if i < len(s) && s[i] == '.' {
+		i++
+		fstart := i
+		for ; len(s)-i >= 8; i += 8 {
+			x := load64(s[i : i+8])
+			if !eightDigitsIn(x) {
+				break
+			}
+			c = c*100_000_000 + uint64(eightDigits(x))
+		}
+		for ; i < len(s) && s[i]-'0' <= 9; i++ {
+			c = c*10 + uint64(s[i]-'0')
+		}
+		fraction = i - fstart
+		if fraction == 0 {
+			return 0, 0, false, false
+		}
+		digits += fraction
+	}
+	if digits > 19 {
+		lead := zeroSpan(s[start : start+integral])
+		if lead == integral && fraction != 0 {
+			lead += zeroSpan(s[i-fraction : i])
+		}
+		if digits-lead > 19 {
+			return 0, 0, false, false
+		}
+	}
+	if i < len(s) {
+		if s[i]|0x20 != 'e' {
+			return 0, 0, false, false
+		}
+		i++
+		negativeExp := false
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			negativeExp = s[i] == '-'
+			i++
+		}
+		if n := len(s) - i; n == 0 || n > 9 {
+			return 0, 0, false, false
+		}
+		for ; i < len(s); i++ {
+			d := s[i] - '0'
+			if d > 9 {
+				return 0, 0, false, false
+			}
+			exponent = exponent*10 + int32(d)
+		}
+		if negativeExp {
+			exponent = -exponent
+		}
+	}
+	return c, exponent - int32(fraction), negative, true
 }
 
 // jsonNumber reports whether b is exactly one RFC 8259 number token:
@@ -203,6 +269,9 @@ func jsonSyntaxError(op string, token []byte) (Decimal, error) {
 }
 
 func trimJSONSpace(raw []byte) []byte {
+	if len(raw) > 0 && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
+		return raw
+	}
 	for len(raw) > 0 && jsonSpace(raw[0]) {
 		raw = raw[1:]
 	}

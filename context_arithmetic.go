@@ -38,10 +38,10 @@ func (d Decimal) contextAddSub(other Decimal, ctx Context, op string, subtract, 
 	}
 	if budget.admits(inlineResultDigits, inlineContextAddSubWork) && d.slow == nil && other.slow == nil {
 		if exact, ok := inlineAddSub(d, other, subtract); ok {
-			if contextExactFits(exact, ctx) {
-				return exact, 0, nil
-			}
-			if rounded, events, ok := contextRoundInline(exact, ctx); ok {
+			if rounded, events, served := contextFinishInline(exact, ctx); served {
+				if events == 0 {
+					return rounded, 0, nil
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		} else if sum, exponent, negative, ok := wideAddSub(d, other, subtract); ok {
@@ -64,10 +64,10 @@ func (d Decimal) contextAddSubInline(other Decimal, ctx Context, op string, subt
 		return Decimal{}, 0, false, nil
 	}
 	if exact, ok := inlineAddSub(d, other, subtract); ok {
-		if contextExactFits(exact, ctx) {
-			return exact, 0, true, nil
-		}
-		if rounded, events, ok := contextRoundInline(exact, ctx); ok {
+		if rounded, events, served := contextFinishInline(exact, ctx); served {
+			if events == 0 {
+				return rounded, 0, true, nil
+			}
 			result, events, err = contextOutcome(rounded, events, ctx.traps, op)
 			return result, events, true, err
 		}
@@ -565,6 +565,27 @@ func contextExactFits(exact Decimal, ctx Context) bool {
 	return adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax)
 }
 
+// contextFinishInline returns exact as-is when it fits ctx (with events 0),
+// or rounds it once to ctx.precision when it exceeds precision and no guard
+// intervenes, computing inlineDigits(exact.words) once.
+func contextFinishInline(exact Decimal, ctx Context) (rounded Decimal, events Conditions, ok bool) {
+	if exact.isZero() {
+		return exact, 0, true
+	}
+	n, p := inlineDigits(exact.words), uint64(ctx.precision)
+	if n <= p {
+		if !ctx.guarded {
+			return exact, 0, true
+		}
+		adjusted := int64(exact.exponent()) + int64(n) - 1
+		if adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax) {
+			return exact, 0, true
+		}
+		return Decimal{}, 0, false
+	}
+	return contextRoundInlineDigits(exact, n, ctx)
+}
+
 // contextRoundInline rounds an exact inline result at its ideal exponent,
 // longer than the precision, once to the precision: the context result
 // whenever no guard intervenes. The inline quantize kernel drops the excess
@@ -573,10 +594,15 @@ func contextExactFits(exact Decimal, ctx Context) bool {
 // path, for the Exact mode's refusal, an exponent leaving int32, and under
 // guards a tiny exact value or a result above Emax.
 func contextRoundInline(exact Decimal, ctx Context) (rounded Decimal, events Conditions, ok bool) {
-	n, p := inlineDigits(exact.words), uint64(ctx.precision)
-	if n <= p {
+	n := inlineDigits(exact.words)
+	if n <= uint64(ctx.precision) {
 		return Decimal{}, 0, false
 	}
+	return contextRoundInlineDigits(exact, n, ctx)
+}
+
+func contextRoundInlineDigits(exact Decimal, n uint64, ctx Context) (rounded Decimal, events Conditions, ok bool) {
+	p := uint64(ctx.precision)
 	cut := n - p
 	target := int64(exact.exponent()) + int64(cut)
 	if target > math.MaxInt32 || ctx.guarded && int64(exact.exponent())+int64(n)-1 < int64(ctx.guards.Emin) {
@@ -587,7 +613,7 @@ func contextRoundInline(exact Decimal, ctx Context) (rounded Decimal, events Con
 	if rounded, events, refused, ok = inlineQuantize(exact, int32(target), ctx.rounding); !ok || refused {
 		return Decimal{}, 0, false
 	}
-	if inlineCompare(rounded.words, pow10Wide[p]) == 0 {
+	if rounded.words == pow10Wide[p] {
 		if target++; target > math.MaxInt32 {
 			return Decimal{}, 0, false
 		}
@@ -656,28 +682,40 @@ func contextRoundWide(w wide256, exponent int64, negative bool, ctx Context) (ro
 		return Decimal{}, 0, false
 	}
 	sticky := false
-	for cut--; cut > 0; {
-		step := min(cut, 19)
-		sticky = w.divSmall(pow10Words[step]) != 0 || sticky
-		cut -= step
+	for cut > 19 {
+		sticky = w.divPow10(19) != 0 || sticky
+		cut -= 19
 	}
-	guard := uint32(w.divSmall(10))
-	inexact := guard != 0 || sticky
-	if inexact && ctx.rounding == Exact {
-		return Decimal{}, 0, false
+	step := int(cut)
+	rem := w.divPow10(step)
+	var guard uint32
+	inexact := rem != 0 || sticky
+	if inexact {
+		if ctx.rounding == Exact {
+			return Decimal{}, 0, false
+		}
+		half := pow10Words[step] >> 1
+		switch {
+		case rem < half:
+			guard, sticky = 1, true
+		case rem == half && !sticky:
+			guard, sticky = 5, false
+		default:
+			guard, sticky = 5, true
+		}
 	}
 	events = Rounded
 	q := uint128{w[0], w[1]} // below 10^p ≤ 10^38
-	up := contextRoundUp(ctx.rounding, negative, guard, sticky, uint32(q.lo&1))
 	if inexact {
+		up := contextRoundUp(ctx.rounding, negative, guard, sticky, uint32(q.lo&1))
 		events |= Inexact | roundingDirection(up, negative)
+		if up {
+			var carry uint64
+			q.lo, carry = bits.Add64(q.lo, 1, 0)
+			q.hi += carry
+		}
 	}
-	if up {
-		var carry uint64
-		q.lo, carry = bits.Add64(q.lo, 1, 0)
-		q.hi += carry
-	}
-	if inlineCompare(q, pow10Wide[p]) == 0 {
+	if q == pow10Wide[p] {
 		if target++; target > math.MaxInt32 {
 			return Decimal{}, 0, false
 		}
@@ -731,10 +769,10 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 	e := int64(d.exponent()) + int64(other.exponent())
 	if !stream && d.slow == nil && other.slow == nil && (budget.MaxDigits|budget.MaxWork == 0 || inlineMulAdmitted(d, other, budget, uint64(ctx.precision))) {
 		if exact, ok := inlineMul(d, other); ok {
-			if contextExactFits(exact, ctx) {
-				return exact, 0, nil
-			}
-			if rounded, events, ok := contextRoundInline(exact, ctx); ok {
+			if rounded, events, served := contextFinishInline(exact, ctx); served {
+				if events == 0 {
+					return rounded, 0, nil
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		} else if !d.isZero() && !other.isZero() {

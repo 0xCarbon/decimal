@@ -19,10 +19,48 @@ type contextPlan struct {
 	negative, zero     bool
 }
 
+type shiftState struct {
+	whole uint64
+	mul   uint64
+	carry uint32
+}
+
+func newShiftState(shift uint64) shiftState {
+	var mul uint64
+	if rem := shift % 9; rem != 0 {
+		mul = uint64(decimalPowers[rem])
+	}
+	return shiftState{whole: shift / 9, mul: mul}
+}
+
+func (s *shiftState) next(v *coefficientView, i uint64) uint32 {
+	if i < s.whole {
+		return 0
+	}
+	idx := i - s.whole
+	if s.mul == 0 {
+		if idx < uint64(v.count) {
+			return v.limb(int(idx))
+		}
+		return 0
+	}
+	var lo, nextCarry uint32
+	if idx < uint64(v.count) {
+		p := uint64(v.limb(int(idx))) * s.mul
+		hi := p / decimalLimbBase
+		lo = uint32(p - hi*decimalLimbBase)
+		nextCarry = uint32(hi)
+	}
+	res := lo + s.carry
+	s.carry = nextCarry
+	return res
+}
+
 type contextGroupStream struct {
 	plan             *contextPlan
 	index            uint64
 	carryLo, carryHi uint64
+	sa, sb           shiftState
 }
 
 func (s *contextGroupStream) next() (uint32, bool) {
@@ -30,12 +68,21 @@ func (s *contextGroupStream) next() (uint32, bool) {
 	index := s.index
 	s.index++
 	if !p.mul {
-		ad := uint64(alignedLimb(&p.a, p.sa, index))
-		bd := uint64(alignedLimb(&p.b, p.sb, index))
+		if index == 0 {
+			s.sa = newShiftState(p.sa)
+			s.sb = newShiftState(p.sb)
+		}
+		ad := uint64(s.sa.next(&p.a, index))
+		bd := uint64(s.sb.next(&p.b, index))
 		if p.add {
 			sum := ad + bd + s.carryLo
-			s.carryLo = sum / decimalLimbBase
-			return uint32(sum % decimalLimbBase), true
+			if sum >= decimalLimbBase {
+				sum -= decimalLimbBase
+				s.carryLo = 1
+			} else {
+				s.carryLo = 0
+			}
+			return uint32(sum), true
 		}
 		high, low := ad, bd
 		if !p.greaterA {
@@ -255,9 +302,25 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 			if !ok {
 				return contextFailure(op, ErrInsufficientStorage)
 			}
-			for place := 0; place < 9 && position < length; place++ {
-				digit := limb % 10
-				limb /= 10
+			span := min(uint64(9), length-position)
+			if position+span <= cut-1 {
+				if limb != 0 {
+					sticky = true
+				}
+				position += span
+				continue
+			}
+			if position > cut && span == 9 {
+				if limb != uint32(decimalLimbBase-1) {
+					allNines = false
+				}
+				position += 9
+				continue
+			}
+			for range span {
+				q := limb / 10
+				digit := limb - q*10
+				limb = q
 				switch {
 				case position < cut-1:
 					sticky = sticky || digit != 0
@@ -384,33 +447,53 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 		}
 		return true
 	}
-	position := uint64(0)
-	for i := uint64(0); i < p.groups && position < length; i++ {
-		limb, ok := stream.next()
-		if !ok {
-			return false
-		}
-		for place := 0; place < 9 && position < length; place++ {
-			digit := limb % 10
-			limb /= 10
-			if position >= cut {
-				output := position - cut
-				out[output/9] += digit * decimalPowers[output%9]
+	whole, part := cut/9, cut%9
+	totalGroups := min(p.groups, (length+8)/9)
+	if part == 0 {
+		for i := range totalGroups {
+			limb, ok := stream.next()
+			if !ok {
+				return false
 			}
-			position++
+			if i >= whole && int(i-whole) < len(out) {
+				out[i-whole] = limb
+			}
+		}
+	} else {
+		scale := uint64(decimalPowers[9-part])
+		var prevHi uint32
+		outIdx := 0
+		for i := range totalGroups {
+			limb, ok := stream.next()
+			if !ok {
+				return false
+			}
+			if i < whole {
+				continue
+			}
+			prod := uint64(limb) * scale
+			hi := uint32(prod / decimalLimbBase)
+			lo := uint32(prod - uint64(hi)*decimalLimbBase)
+			if i > whole && outIdx < len(out) {
+				out[outIdx] = prevHi + lo
+				outIdx++
+			}
+			prevHi = hi
+		}
+		if prevHi != 0 && outIdx < len(out) {
+			out[outIdx] = prevHi
 		}
 	}
 	if up {
-		carry := uint64(1)
+		carry := true
 		for i := range out {
-			sum := uint64(out[i]) + carry
-			out[i] = uint32(sum % decimalLimbBase)
-			carry = sum / decimalLimbBase
-			if carry == 0 {
+			if out[i]++; uint64(out[i]) < decimalLimbBase {
+				carry = false
 				break
 			}
+			out[i] = 0
 		}
-		return carry == 0
+		return !carry
 	}
 	return true
 }

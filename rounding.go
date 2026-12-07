@@ -2,6 +2,11 @@
 
 package decimal
 
+import (
+	"math"
+	"math/bits"
+)
+
 // RoundToPrecision rounds to at most precision significant digits under the
 // selected mode. A value that already fits returns unchanged, cohort included,
 // with no Conditions (GDA plus); precision 0 is the identity. Otherwise the
@@ -28,15 +33,142 @@ func (d Decimal) RoundToPrecisionWithContext(ctx Context) (Decimal, Conditions, 
 // so it takes the context addition's inline steps directly, under the same
 // budget gate: returned as it is when it fits, or rounded once in words.
 func (d Decimal) roundToPrecision(ctx Context, op string) (Decimal, Conditions, error) {
-	if d.slow == nil && ctx.precision != 0 && ctx.arith.admits(inlineResultDigits, inlineContextAddSubWork) {
-		if contextExactFits(d, ctx) {
-			return d, 0, nil
-		}
-		if rounded, events, ok := contextRoundInline(d, ctx); ok {
-			return contextOutcome(rounded, events, ctx.traps, op)
+	if ctx.precision != 0 {
+		if d.slow == nil && ctx.arith.admits(inlineResultDigits, inlineContextAddSubWork) {
+			if rounded, events, served := contextFinishInline(d, ctx); served {
+				if events == 0 {
+					return rounded, 0, nil
+				}
+				return contextOutcome(rounded, events, ctx.traps, op)
+			}
+		} else if d.slow != nil && ctx.precision <= 38 {
+			if rounded, events, served := roundSlowToInline(d, ctx); served {
+				return contextOutcome(rounded, events, ctx.traps, op)
+			}
 		}
 	}
 	return d.contextAddSub(zeroDecimal(d.exponent()), ctx, op, false, true, nil)
+}
+
+// roundSlowToInline rounds a slow Decimal directly to ctx.precision <= 38
+// inline digits without constructing a two-operand context stream. Every
+// refusal, guard exception, and Exact-mode refusal defers (ok=false) to
+// contextAddSub.
+func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
+	limbs := d.slow.limbs
+	if uint64(len(limbs)) > math.MaxUint64/18 {
+		return Decimal{}, 0, false
+	}
+	n := limbsDigits(limbs)
+	p := uint64(ctx.precision)
+	if n <= p {
+		return Decimal{}, 0, false
+	}
+	if ctx.arith.MaxDigits|ctx.arith.MaxWork != 0 {
+		work, ok := contextFinalCharge(n, p)
+		if !ok || !ctx.arith.admits(p, work) {
+			return Decimal{}, 0, false
+		}
+	}
+	cut := n - p
+	target := int64(d.exponent()) + int64(cut)
+	if target > math.MaxInt32 {
+		return Decimal{}, 0, false
+	}
+	if ctx.guarded {
+		adjusted := int64(d.exponent()) + int64(n) - 1
+		if adjusted < int64(ctx.guards.Emin) || adjusted > int64(ctx.guards.Emax) {
+			return Decimal{}, 0, false
+		}
+	}
+	whole := int(cut / 9)
+	part := int(cut % 9)
+	sticky := false
+	var rem, half, keptLow uint64
+	if part == 0 {
+		for i := range whole - 1 {
+			if limbs[i] != 0 {
+				sticky = true
+				break
+			}
+		}
+		rem = uint64(limbs[whole-1])
+		half = decimalLimbBase >> 1
+	} else {
+		for i := range whole {
+			if limbs[i] != 0 {
+				sticky = true
+				break
+			}
+		}
+		keptLow, rem = divPow10Word(uint64(limbs[whole]), part)
+		half = pow10Words[part] >> 1
+	}
+	inexact := rem != 0 || sticky
+	if inexact && ctx.rounding == Exact {
+		return Decimal{}, 0, false
+	}
+	// Assemble the retained p <= 38 digits directly into uint128.
+	var q uint128
+	start := whole
+	if part != 0 {
+		start = whole + 1
+	}
+	for i := len(limbs) - 1; i >= start; i-- {
+		if q.hi == 0 {
+			hi, lo := bits.Mul64(q.lo, decimalLimbBase)
+			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			q = uint128{lo, hi + c}
+		} else {
+			c0, lo := bits.Mul64(q.lo, decimalLimbBase)
+			hi := q.hi*decimalLimbBase + c0
+			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			q = uint128{lo, hi + c}
+		}
+	}
+	if part != 0 {
+		scale := pow10Words[9-part]
+		if q.hi == 0 {
+			hi, lo := bits.Mul64(q.lo, scale)
+			lo, c := bits.Add64(lo, keptLow, 0)
+			q = uint128{lo, hi + c}
+		} else {
+			c0, lo := bits.Mul64(q.lo, scale)
+			hi := q.hi*scale + c0
+			lo, c := bits.Add64(lo, keptLow, 0)
+			q = uint128{lo, hi + c}
+		}
+	}
+	events := Rounded
+	negative := d.negative()
+	if inexact {
+		var guard uint32
+		switch {
+		case rem < half:
+			guard, sticky = 1, true
+		case rem == half && !sticky:
+			guard, sticky = 5, false
+		default:
+			guard, sticky = 5, true
+		}
+		up := contextRoundUp(ctx.rounding, negative, guard, sticky, uint32(q.lo&1))
+		events |= Inexact | roundingDirection(up, negative)
+		if up {
+			var carry uint64
+			q.lo, carry = bits.Add64(q.lo, 1, 0)
+			q.hi += carry
+		}
+	}
+	if q == pow10Wide[p] {
+		if target++; target > math.MaxInt32 {
+			return Decimal{}, 0, false
+		}
+		q = pow10Wide[p-1]
+	}
+	if ctx.guarded && target+int64(p)-1 > int64(ctx.guards.Emax) {
+		return Decimal{}, 0, false
+	}
+	return inlineDecimal(q, int32(target), negative), events, true
 }
 
 // The inline RoundToMultiple path serves a budgeted call when the budget

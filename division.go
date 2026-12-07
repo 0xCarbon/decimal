@@ -5,8 +5,6 @@ package decimal
 import (
 	"math"
 	"math/bits"
-	"runtime"
-	"slices"
 )
 
 // Division design: one exact-source kernel produces the truncated coefficient at a chosen
@@ -330,20 +328,26 @@ func (s *divSource) buildNumerator(p divPlan, num []uint32, c *divCount) int {
 		return int(top)
 	}
 	j := uint64(-p.k)
-	whole, part := j/9, j%9
-	low := uint64(decimalPowers[part])
-	high := uint64(0)
-	if part != 0 {
-		high = uint64(decimalPowers[9-part])
-	}
+	whole, part := int(j/9), j%9
+	xs := s.x.limbs()
 	n := 0
-	for i := int(whole); i < s.x.count; i++ {
-		v := uint64(s.x.limb(i)) / low
-		if high != 0 && i+1 < s.x.count {
-			v += uint64(s.x.limb(i+1)) % low * high
+	if whole < len(xs) {
+		if part == 0 {
+			n = copy(num, xs[whole:])
+		} else {
+			scale := uint64(decimalPowers[9-part])
+			prevHi := uint32((uint64(xs[whole]) * scale) / decimalLimbBase)
+			for i := whole + 1; i < len(xs); i++ {
+				prod := uint64(xs[i]) * scale
+				hi := uint32(prod / decimalLimbBase)
+				lo := uint32(prod - uint64(hi)*decimalLimbBase)
+				num[n] = prevHi + lo
+				n++
+				prevHi = hi
+			}
+			num[n] = prevHi
+			n++
 		}
-		num[n] = uint32(v)
-		n++
 	}
 	for n > 1 && num[n-1] == 0 {
 		n--
@@ -487,8 +491,13 @@ func doubleCompare(r []uint32, vn int, y *coefficientView, remZero bool) divHalf
 	var carry uint64
 	for i := range vn {
 		t := uint64(r[i])*2 + carry
-		r[i] = uint32(t % decimalLimbBase)
-		carry = t / decimalLimbBase
+		if t >= decimalLimbBase {
+			t -= decimalLimbBase
+			carry = 1
+		} else {
+			carry = 0
+		}
+		r[i] = uint32(t)
 	}
 	r[vn] = uint32(carry)
 	switch compareLimbs(r[:vn+1], y) {
@@ -504,11 +513,11 @@ func doubleCompare(r []uint32, vn int, y *coefficientView, remZero bool) divHalf
 // incrementCompareEqual adds one to the doubled remainder and reports
 // whether it then equals y (the D = 1 case).
 func incrementCompareEqual(r []uint32, vn int, y *coefficientView) bool {
-	carry := uint64(1)
-	for i := 0; i <= vn && carry != 0; i++ {
-		t := uint64(r[i]) + carry
-		r[i] = uint32(t % decimalLimbBase)
-		carry = t / decimalLimbBase
+	for i := 0; i <= vn; i++ {
+		if r[i]++; uint64(r[i]) < decimalLimbBase {
+			break
+		}
+		r[i] = 0
 	}
 	return compareLimbs(r[:vn+1], y) == 0
 }
@@ -522,9 +531,11 @@ func compareLimbs(a []uint32, y *coefficientView) int {
 		}
 		return 1
 	}
-	for i, v := range slices.Backward(a) {
-		if v != y.limb(i) {
-			if v < y.limb(i) {
+	ys := y.limbs()
+	for i := len(a); i > 0; i-- {
+		av, yv := a[i-1], ys[i-1]
+		if av != yv {
+			if av < yv {
 				return -1
 			}
 			return 1
@@ -572,25 +583,34 @@ func dropDigits(r []uint32, class divHalf, n uint64) ([]uint32, divHalf) {
 	}
 }
 
-// shiftRightDigits divides little-endian limbs by 10^n in place.
+// shiftRightDigits divides little-endian limbs by 10^n in place using
+// constant /1e9 division instead of variable DIVQ.
 func shiftRightDigits(r []uint32, n uint64) {
+	if n == 0 || len(r) == 0 {
+		return
+	}
 	whole, part := int(n/9), n%9
-	low := uint64(decimalPowers[part])
-	high := uint64(0)
-	if part != 0 {
-		high = uint64(decimalPowers[9-part])
+	if whole >= len(r) {
+		clear(r)
+		return
 	}
-	for i := range r {
-		src := i + whole
-		var v uint64
-		if src < len(r) {
-			v = uint64(r[src]) / low
-			if high != 0 && src+1 < len(r) {
-				v += uint64(r[src+1]) % low * high
-			}
-		}
-		r[i] = uint32(v)
+	kept := len(r) - whole
+	if part == 0 {
+		copy(r[:kept], r[whole:])
+		clear(r[kept:])
+		return
 	}
+	scale := uint64(decimalPowers[9-part])
+	prevHi := uint32((uint64(r[whole]) * scale) / decimalLimbBase)
+	for i := range kept - 1 {
+		p := uint64(r[whole+i+1]) * scale
+		hi := uint32(p / decimalLimbBase)
+		lo := uint32(p - uint64(hi)*decimalLimbBase)
+		r[i] = prevHi + lo
+		prevHi = hi
+	}
+	r[kept-1] = prevHi
+	clear(r[kept:])
 }
 
 // trailingZeroDigits counts trailing decimal zeros of nonzero limbs.
@@ -601,9 +621,19 @@ func trailingZeroDigits(r []uint32) uint64 {
 			z += 9
 			continue
 		}
-		for limb%10 == 0 {
-			limb /= 10
-			z++
+		if limb&1 == 0 {
+			if limb%10000 == 0 {
+				limb, z = limb/10000, z+4
+				if limb%10000 == 0 {
+					return z + 4
+				}
+			}
+			if limb%100 == 0 {
+				limb, z = limb/100, z+2
+			}
+			if limb%10 == 0 {
+				z++
+			}
 		}
 		break
 	}
@@ -660,8 +690,8 @@ func divScratchHeap(limbs, stackLimit uint64) (uint64, bool) {
 	if limbs <= stackLimit {
 		return 0, true
 	}
-	maxObject, _, ok := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	if !ok || limbs > uint64(math.MaxInt)/4 {
+	maxObject := runtimeBigIntTarget.maxObjectBytes
+	if maxObject == 0 || limbs > uint64(math.MaxInt)/4 {
 		return 0, false
 	}
 	bytes, ok := bigIntRoundObject(limbs * 4)
@@ -672,8 +702,9 @@ func divScratchHeap(limbs, stackLimit uint64) (uint64, bool) {
 // arenas. Splitting Pow's power and division arenas must not bypass the
 // aggregate addressability limit.
 func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
-	maxObject, maxAddress, ok := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	if !ok {
+	maxObject := runtimeBigIntTarget.maxObjectBytes
+	maxAddress := runtimeBigIntTarget.maxAddressBytes
+	if maxObject == 0 {
 		return false
 	}
 	scratchBytes, ok := divScratchHeap(scratchLimbs, divStackLimbs)
@@ -1212,14 +1243,21 @@ func inlineDivTruncWide(x, y uint128, k int64) (uint128, divHalf, bool) {
 
 // divWide is the truncated quotient and remainder of a 256-bit numerator
 // by a two-word divisor (v.hi ≠ 0): Knuth's algorithm D over 64-bit digits,
-// three quotient digits from a normalized divisor. ok is false when the
-// quotient reaches 2^127.
+// two quotient digits from a normalized divisor once u < 2^128·v is verified.
+// ok is false when the quotient reaches 2^127.
 func divWide(u wide256, v uint128) (q, r uint128, ok bool) {
 	s := uint(bits.LeadingZeros64(v.hi))
 	v1, v0 := v.hi<<s|v.lo>>(64-s), v.lo<<s
 	un := [5]uint64{u[0] << s, u[1]<<s | u[0]>>(64-s), u[2]<<s | u[1]>>(64-s), u[3]<<s | u[2]>>(64-s), u[3] >> (64 - s)}
-	var quotient [3]uint64
-	for j := 2; j >= 0; j-- {
+	// If the top three normalized words already reach v, quotient >= 2^128.
+	if un[4] != 0 || un[3] > v1 || un[3] == v1 && un[2] >= v0 {
+		return uint128{}, uint128{}, false
+	}
+	var quotient [2]uint64
+	for j := 1; j >= 0; j-- {
+		if un[j+2] == 0 && un[j+1] < v1 {
+			continue
+		}
 		// Estimate from the top two words; the remainder invariant keeps
 		// un[j+2] ≤ v1, and equality means the digit is 2^64−1 or one less.
 		var qhat, rhat uint64
@@ -1254,7 +1292,7 @@ func divWide(u wide256, v uint128) (q, r uint128, ok bool) {
 		un[j+2] -= ph1 + carry + borrow
 		quotient[j] = qhat
 	}
-	if quotient[2] != 0 || quotient[1]>>63 != 0 {
+	if quotient[1]>>63 != 0 {
 		return uint128{}, uint128{}, false
 	}
 	return uint128{quotient[0], quotient[1]}, uint128{un[0]>>s | un[1]<<(64-s), un[1] >> s}, true
@@ -1270,24 +1308,37 @@ func inlineDivWord(x uint128, y uint64) (q uint128, r uint64) {
 	return q, r
 }
 
+// inlineHalfWord classifies a one-word remainder r of a division by d
+// (0 <= r < d) against half of d without forming 2r.
+func inlineHalfWord(r, d uint64) divHalf {
+	if r == 0 {
+		return divExactClass
+	}
+	rest := d - r
+	if r < rest {
+		return divBelow
+	}
+	if r == rest {
+		return divHalfClass
+	}
+	return divAbove
+}
+
 // inlineHalf classifies a remainder r of a division by d (0 <= r < d)
 // against half of d without forming 2r, which could overflow.
 func inlineHalf(r, d uint128) divHalf {
-	if r == (uint128{}) {
+	if r.lo|r.hi == 0 {
 		return divExactClass
 	}
-	var rest uint128
-	var borrow uint64
-	rest.lo, borrow = bits.Sub64(d.lo, r.lo, 0)
-	rest.hi, _ = bits.Sub64(d.hi, r.hi, borrow)
-	switch inlineCompare(r, rest) {
-	case -1:
+	restLo, borrow := bits.Sub64(d.lo, r.lo, 0)
+	restHi := d.hi - r.hi - borrow
+	if r.hi < restHi || r.hi == restHi && r.lo < restLo {
 		return divBelow
-	case 0:
-		return divHalfClass
-	default:
-		return divAbove
 	}
+	if r.hi == restHi && r.lo == restLo {
+		return divHalfClass
+	}
+	return divAbove
 }
 
 // inlineDivTrunc is divDigits for an inline dividend x and one-word divisor
@@ -1305,7 +1356,7 @@ func inlineDivTrunc(x uint128, y uint64, k int64) (uint128, divHalf, bool) {
 			return inlineDivTruncScaled(x, y, k)
 		}
 		q, r := inlineDivWord(n, y)
-		return q, inlineHalf(uint128{lo: r}, uint128{lo: y}), true
+		return q, inlineHalfWord(r, y), true
 	case k <= -39:
 		// x < 2^128 and 2x < 10^39 <= y·10^-k: R = 0 below half.
 		return uint128{}, divBelow, true
@@ -1316,7 +1367,7 @@ func inlineDivTrunc(x uint128, y uint64, k int64) (uint128, divHalf, bool) {
 	// with 0 <= r2·y + r1 < y·10^j.
 	p := pow10Words[-k]
 	q1, r1 := inlineDivWord(x, y)
-	q, r2 := inlineDivWord(q1, p)
+	q, r2 := divPow10Wide(q1, int(-k))
 	var rem uint128
 	var carry uint64
 	rem.hi, rem.lo = bits.Mul64(r2, y)
@@ -1390,21 +1441,80 @@ func inlineDivToExponent(d, other Decimal, target int32, mode RoundingMode) (res
 // strip stops at the ideal exponent or at a nonzero digit. Long division
 // finds k one digit at a time. Nontermination, a quotient leaving 128 bits
 // and exponents outside int32 defer to the general path.
+// pow5Words holds 5^0 through 5^27, every power of five below 2^64.
+var pow5Words = [28]uint64{
+	1, 5, 25, 125, 625, 3_125, 15_625, 78_125, 390_625, 1_953_125,
+	9_765_625, 48_828_125, 244_140_625, 1_220_703_125, 6_103_515_625,
+	30_517_578_125, 152_587_890_625, 762_939_453_125, 3_814_697_265_625,
+	19_073_486_328_125, 95_367_431_640_625, 476_837_158_203_125,
+	2_384_185_791_015_625, 11_920_928_955_078_125, 59_604_644_775_390_625,
+	298_023_223_876_953_125, 1_490_116_119_384_765_625, 7_450_580_596_923_828_125,
+}
+
 func inlineDivExact(d, other Decimal) (Decimal, bool) {
 	ideal := int64(d.exponent()) - int64(other.exponent())
 	if ideal < math.MinInt32 || ideal > math.MaxInt32 {
 		return Decimal{}, false
 	}
 	y := other.words.lo
+	// Power-of-two divisor: shift right by shared twos, then multiply by 5^k
+	// without any division. Since the shifted numerator is odd when k > 0, the
+	// product is odd and free of trailing decimal zeros, matching the cohort.
+	if y&(y-1) == 0 {
+		a := uint(bits.TrailingZeros64(y))
+		if a == 0 {
+			return inlineDecimal(d.words, int32(ideal), d.negative() != other.negative()), true
+		}
+		var tz uint
+		if d.words.lo != 0 {
+			tz = uint(bits.TrailingZeros64(d.words.lo))
+		} else {
+			tz = 64 + uint(bits.TrailingZeros64(d.words.hi))
+		}
+		s := min(a, tz)
+		var w uint128
+		if s >= 64 {
+			w = uint128{lo: d.words.hi >> (s - 64)}
+		} else if s > 0 {
+			w = uint128{lo: d.words.lo>>s | d.words.hi<<(64-s), hi: d.words.hi >> s}
+		} else {
+			w = d.words
+		}
+		k := a - s
+		if k == 0 {
+			return inlineDecimal(w, int32(ideal), d.negative() != other.negative()), true
+		}
+		if ideal-int64(k) < math.MinInt32 {
+			return Decimal{}, false
+		}
+		if k <= 27 {
+			f := pow5Words[k]
+			if w.hi == 0 {
+				hi, lo := bits.Mul64(w.lo, f)
+				return inlineDecimal(uint128{lo, hi}, int32(ideal-int64(k)), d.negative() != other.negative()), true
+			}
+			carry, lo := bits.Mul64(w.lo, f)
+			overflow, hi := bits.Mul64(w.hi, f)
+			hi, c := bits.Add64(hi, carry, 0)
+			if overflow|c == 0 {
+				return inlineDecimal(uint128{lo, hi}, int32(ideal-int64(k)), d.negative() != other.negative()), true
+			}
+			return Decimal{}, false
+		}
+	}
 	q, r := inlineDivWord(d.words, y)
 	k := int64(0)
 	if r != 0 {
 		a := bits.TrailingZeros64(y)
 		m, b := y>>a, 0
-		for m%5 == 0 {
-			m, b = m/5, b+1
+		for {
+			q5 := m * inv5_1
+			if q5 > math.MaxUint64/5 {
+				break
+			}
+			m, b = q5, b+1
 		}
-		if r%m != 0 {
+		if m != 1 && r%m != 0 {
 			return Decimal{}, false // m | y, so x ≡ r (mod m): nonterminating
 		}
 		for r != 0 {
@@ -1489,15 +1599,14 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 			return Decimal{}, 0, nil, false
 		}
 		var rem uint64
-		q, rem = inlineDivWord(q, pow10Words[drop])
-		guard := rem / pow10Words[drop-1]
-		sticky := class != divExactClass || rem%pow10Words[drop-1] != 0
+		q, rem = divPow10Wide(q, int(drop))
+		half := pow10Words[drop] >> 1
 		switch {
-		case guard == 0 && !sticky:
+		case rem == 0 && class == divExactClass:
 			class = divExactClass
-		case guard < 5:
+		case rem < half:
 			class = divBelow
-		case guard == 5 && !sticky:
+		case rem == half && class == divExactClass:
 			class = divHalfClass
 		default:
 			class = divAbove
@@ -1538,8 +1647,8 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 		var carry uint64
 		q.lo, carry = bits.Add64(q.lo, 1, 0)
 		q.hi += carry
-		if int64(inlineDigits(q)) > precision {
-			q, _ = inlineDivWord(q, 10)
+		if precision <= 38 && q == pow10Wide[precision] {
+			q = pow10Wide[precision-1]
 			t++
 		}
 	}

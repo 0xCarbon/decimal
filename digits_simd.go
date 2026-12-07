@@ -21,40 +21,59 @@ func vectorDigitSpanBytes(b []byte) int {
 }
 
 // vectorDigitSpan subtracts '0' from every byte, so digits become 0..9 and
-// every other byte wraps above 9. The running unsigned maximum of eight
-// vectors is checked once per chunk (the portable API has no mask-to-bits
-// or horizontal reduction, so the check stores one vector). A chunk that
-// holds a non-digit stops the vector loop, and the SWAR kernel locates the
-// exact byte within it and scans the final partial chunk.
+// every other byte wraps above 9. A balanced 3-deep unsigned-max tree over
+// eight vectors is reduced once per chunk without spilling vector constants
+// across a call; a failing chunk halves to four vectors and finishes full
+// single vectors before SWAR locates the exact byte within the last vector.
 func vectorDigitSpan(b []byte) int {
 	zero := simd.BroadcastUint8s('0')
 	nine := simd.BroadcastUint8s(9)
 	n := zero.Len()
+	stride := 8 * n
+	var lanes [8]uint64 // 512 bits, the widest portable vector
 	i := 0
-	for len(b)-i >= 8*n {
-		acc := simd.LoadUint8s(b[i:]).Sub(zero)
-		acc = acc.Max(simd.LoadUint8s(b[i+n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+2*n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+3*n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+4*n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+5*n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+6*n:]).Sub(zero))
-		acc = acc.Max(simd.LoadUint8s(b[i+7*n:]).Sub(zero))
-		if !allDigits(acc, nine) {
-			return i + swarDigitSpan(b[i:])
+	for len(b)-i >= stride {
+		c := b[i : i+stride : i+stride]
+		v0 := simd.LoadUint8s(c).Sub(zero)
+		v1 := simd.LoadUint8s(c[n:]).Sub(zero)
+		v2 := simd.LoadUint8s(c[2*n:]).Sub(zero)
+		v3 := simd.LoadUint8s(c[3*n:]).Sub(zero)
+		lo := v0.Max(v1).Max(v2.Max(v3))
+		v4 := simd.LoadUint8s(c[4*n:]).Sub(zero)
+		v5 := simd.LoadUint8s(c[5*n:]).Sub(zero)
+		v6 := simd.LoadUint8s(c[6*n:]).Sub(zero)
+		v7 := simd.LoadUint8s(c[7*n:]).Sub(zero)
+		hi := v4.Max(v5).Max(v6.Max(v7))
+		acc := lo.Max(hi)
+		count := acc.SubSaturated(nine).ReshapeToUint64s().StorePart(lanes[:])
+		var over uint64
+		for j := range count {
+			over |= lanes[j]
 		}
-		i += 8 * n
+		if over != 0 {
+			countLo := lo.SubSaturated(nine).ReshapeToUint64s().StorePart(lanes[:])
+			var overLo uint64
+			for j := range countLo {
+				overLo |= lanes[j]
+			}
+			if overLo == 0 {
+				i += 4 * n
+			}
+			break
+		}
+		i += stride
+	}
+	for len(b)-i >= n {
+		v := simd.LoadUint8s(b[i:]).Sub(zero)
+		count := v.SubSaturated(nine).ReshapeToUint64s().StorePart(lanes[:])
+		var over uint64
+		for j := range count {
+			over |= lanes[j]
+		}
+		if over != 0 {
+			break
+		}
+		i += n
 	}
 	return i + swarDigitSpan(b[i:])
-}
-
-// allDigits reports whether every lane of x (bytes minus '0') is at most 9.
-func allDigits(x, nine simd.Uint8s) bool {
-	var lanes [64]byte // 512 bits, the widest portable vector
-	count := x.SubSaturated(nine).StorePart(lanes[:])
-	var over uint64
-	for j := 0; j < count; j += 8 {
-		over |= load64(lanes[j : j+8])
-	}
-	return over == 0
 }
