@@ -210,11 +210,12 @@ func TestParseCoefficientAgainstIndependentBigInt(t *testing.T) {
 			t.Fatalf("trial %d: got %q, want %s", trial, got.coefficientDigits(), want)
 		}
 		if got.slow != nil {
-			if got.words != (uint128{}) || got.slow.limbs[len(got.slow.limbs)-1] == 0 {
+			gl := got.slowLimbs()
+			if got.words != (uint128{}) || gl[len(gl)-1] == 0 {
 				t.Fatalf("trial %d: bad slow normalization", trial)
 			}
-			for _, limb := range got.slow.limbs {
-				if limb >= 1_000_000_000 {
+			for _, limb := range gl {
+				if limb >= decimalLimbBase {
 					t.Fatalf("trial %d: limb out of range", trial)
 				}
 			}
@@ -520,8 +521,12 @@ func TestParseRoundingAllocations(t *testing.T) {
 			t.Fatalf("%s allocated %v times", name, allocs)
 		}
 	}
-	if allocs := testing.AllocsPerRun(5, func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), long, -99) }); allocs != 2 {
-		t.Fatalf("100-digit result allocated %v times, want 2", allocs)
+	wantAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		wantAllocs = 2
+	}
+	if allocs := testing.AllocsPerRun(5, func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), long, -99) }); allocs != wantAllocs {
+		t.Fatalf("100-digit result allocated %v times, want %v", allocs, wantAllocs)
 	}
 }
 
@@ -1194,15 +1199,15 @@ func checkParsedDigits(t *testing.T, got Decimal, digits string) {
 		}
 		return
 	}
-	limbs := got.slow.limbs
-	if want := (len(digits) + 8) / 9; len(limbs) != want {
+	limbs := got.slowLimbs()
+	if want := (len(digits) + 17) / 18; len(limbs) != want {
 		t.Fatalf("limb count %d, want %d", len(limbs), want)
 	}
 	end := len(digits)
 	for i, limb := range limbs {
-		start := max(end-9, 0)
-		want, err := strconv.ParseUint(digits[start:end], 10, 32)
-		if err != nil || uint64(limb) != want {
+		start := max(end-18, 0)
+		want, err := strconv.ParseUint(digits[start:end], 10, 64)
+		if err != nil || limb != want {
 			t.Fatalf("limb %d = %d, want %s", i, limb, digits[start:end])
 		}
 		end = start
@@ -1297,7 +1302,7 @@ func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePi
 			general, generalErr = parseGeneral([]byte(s), budgetText(budget), "ParseContext")
 		}
 		if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
-			(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
+			(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slowLimbs(), general.slowLimbs()) {
 			t.Fatalf("%s %q under %+v: (%+v %#x %v, %v) differs from the general path (%+v %#x %v, %v)", carrier, s, budget,
 				got.words, uint64(got.meta), got.slow != nil, gotErr, general.words, uint64(general.meta), general.slow != nil, generalErr)
 		}
@@ -1592,21 +1597,21 @@ func parseReferenceZeroPrecision[T Literal](s T, budget Budget) (Decimal, error)
 	return parseWithBudget(s, textLimits{MaxDigits: budget.MaxDigits}, op)
 }
 
-// straddleSwitchLimbs is the reference for fillCoefficientLimbs: every limb is the nine-digit window [end-9, end) of the joined
+// straddleSwitchLimbs is the reference for fillCoefficientLimbs: every limb is the 18-digit window [end-18, end) of the joined
 // spans, classified by a three-way switch on the decimal point.
-func straddleSwitchLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
+func straddleSwitchLimbs[T Literal](limbs []uint64, parts decimalParts[T]) {
 	split := len(parts.integral)
 	end := split + len(parts.fraction)
 	for i := range limbs {
-		start := max(end-9, 0)
+		start := max(end-18, 0)
 		switch {
 		case end <= split:
-			limbs[i] = digitGroup(parts.integral[start:end])
+			limbs[i] = digitGroup18(parts.integral[start:end])
 		case start >= split:
-			limbs[i] = digitGroup(parts.fraction[start-split : end-split])
+			limbs[i] = digitGroup18(parts.fraction[start-split : end-split])
 		default:
-			high, low := digitGroup(parts.integral[start:]), digitGroup(parts.fraction[:end-split])
-			limbs[i] = high*decimalPowers[end-split] + low
+			high, low := digitGroup18(parts.integral[start:]), digitGroup18(parts.fraction[:end-split])
+			limbs[i] = high*pow10Words[end-split] + low
 		}
 		end = start
 	}
@@ -1643,7 +1648,6 @@ func longLiteralDigits(rng *rand.Rand, n int) string {
 func TestFillCoefficientLimbsMatchesStraddleSwitch(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(88, 1))
-	billion := big.NewInt(1_000_000_000)
 	var spans, straddles, fullGroups int
 	for range 20000 {
 		integral := longLiteralDigits(rng, rng.IntN(131))
@@ -1656,18 +1660,19 @@ func TestFillCoefficientLimbsMatchesStraddleSwitch(t *testing.T) {
 			continue
 		}
 		spans++
-		if len(fraction)%9 != 0 && len(integral) != 0 {
+		if len(fraction)%18 != 0 && len(integral) != 0 {
 			straddles++
 		}
 		if total >= 81 {
 			fullGroups++
 		}
-		full := 1 + (total-1)/9
+		full := 1 + (total-1)/18
+		limbBase := new(big.Int).SetUint64(decimalLimbBase)
 		for count := 1; count <= full; count++ {
-			got, want := make([]uint32, count), make([]uint32, count)
+			got, want := make([]uint64, count), make([]uint64, count)
 			fillCoefficientLimbs(got, decimalParts[string]{integral: integral, fraction: fraction})
 			straddleSwitchLimbs(want, decimalParts[string]{integral: integral, fraction: fraction})
-			gotBytes := make([]uint32, count)
+			gotBytes := make([]uint64, count)
 			fillCoefficientLimbs(gotBytes, decimalParts[[]byte]{integral: []byte(integral), fraction: []byte(fraction)})
 			if !slices.Equal(got, want) || !slices.Equal(gotBytes, want) {
 				t.Fatalf("%q.%q count %d: %v / bytes %v, reference %v", integral, fraction, count, got, gotBytes, want)
@@ -1677,10 +1682,10 @@ func TestFillCoefficientLimbsMatchesStraddleSwitch(t *testing.T) {
 			}
 			value := new(big.Int)
 			for i := count - 1; i >= 0; i-- {
-				if got[i] >= 1_000_000_000 {
+				if got[i] >= decimalLimbBase {
 					t.Fatalf("%q.%q: limb %d = %d", integral, fraction, i, got[i])
 				}
-				value.Mul(value, billion).Add(value, big.NewInt(int64(got[i])))
+				value.Mul(value, limbBase).Add(value, new(big.Int).SetUint64(got[i]))
 			}
 			oracle, _ := new(big.Int).SetString("0"+integral+fraction, 10)
 			if value.Cmp(oracle) != 0 {

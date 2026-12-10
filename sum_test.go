@@ -274,9 +274,13 @@ func TestSumAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(small...) }); n != 0 {
 		t.Fatalf("inline Sum: %v allocations", n)
 	}
+	wantSlow := float64(1)
+	if slowHolderBytes != 0 {
+		wantSlow = 2
+	}
 	wide := []Decimal{MustParse(strings.Repeat("9", 38)), MustParse(strings.Repeat("9", 38)), MustParse("1E-30")}
-	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(wide...) }); n != 1 {
-		t.Fatalf("limb-held Sum: %v allocations", n)
+	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(wide...) }); n != wantSlow {
+		t.Fatalf("limb-held Sum: %v allocations, want %v", n, wantSlow)
 	}
 }
 

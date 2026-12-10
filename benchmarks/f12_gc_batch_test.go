@@ -29,8 +29,9 @@ func TestF12GCBatchOracle(t *testing.T) {
 	}
 }
 
-// BenchmarkF12GCBatch measures []Decimal GC mark/scan pause and same-scale /
-// mixed-scale Sum batch throughput.
+// BenchmarkF12GCBatch measures []Decimal vs pointer-free []fixed.Dec128 /
+// []fixed.Dec64 GC mark/scan pause and same-scale / mixed-scale Sum batch
+// throughput.
 func BenchmarkF12GCBatch(b *testing.B) {
 	workloads.BenchDecimalF12GCBatch(b)
 }

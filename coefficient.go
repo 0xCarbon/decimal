@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
@@ -40,7 +41,7 @@ func CoefficientInt128(d Decimal) (hi int64, lo uint64, ok bool) {
 	if d.slow != nil {
 		// Published slow coefficients are at least 2^128 (the canonical
 		// band); the limbs decide rather than the band.
-		inline, fits := publishInline(d.slow.limbs, d.exponent(), d.negative())
+		inline, fits := publishInline(d.slowLimbs(), d.exponent(), d.negative())
 		if !fits {
 			return 0, 0, false
 		}
@@ -238,7 +239,7 @@ func fromBinaryGeneral(b []byte, little, signed, negativeFlag bool, exponent int
 	if !binaryAdmitted(uint64(len(b)), u) {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
-	if err := publishAllocCheck(budgetArith(budget), u, 1+(u-1)/9, op); err != nil {
+	if err := publishAllocCheck(budgetArith(budget), u, digitLimbs(u), op); err != nil {
 		return Decimal{}, err
 	}
 	start := 0
@@ -324,97 +325,28 @@ func littleEndian128(b []byte) uint128 {
 }
 
 // binaryHorner is the general conversion: Horner over bytes from index
-// start into base-10^9 limbs. With invert, a negative two's-complement
+// start into base-10^18 limbs. With invert, a negative two's-complement
 // input converts as ~x + 1 without mutating the caller's bytes. A result
 // whose envelope fits conversionScratchLimbs is built on the stack and
 // published with one allocation.
 func binaryHorner(r binaryReader, start int, invert, negative bool, exponent int32) Decimal {
 	strippedBits := uint64(len(r.b)-start) * 8
 	digits, _, _ := binaryEnvelope(strippedBits)
-	count := 1 + (digits-1)/9 + 1
+	count := digitLimbs(digits) + 1
 	if count <= conversionScratchLimbs {
-		var scratch [conversionScratchLimbs]uint32
+		var scratch [conversionScratchLimbs]uint64
 		used := hornerFill(scratch[:count], r, start, invert)
 		return publishScratch(scratch[:used], exponent, negative)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	used := hornerFill(out, r, start, invert)
 	return publishOwned(out[:used], exponent, negative)
 }
 
-// hornerFill writes binaryHorner's limbs into out, sized by the envelope,
-// and returns the count used.
-func hornerFill(out []uint32, r binaryReader, start int, invert bool) int {
-	if len(out) <= 16 {
-		var pairs [8]uint64
-		return hornerFillPairedBuf(out, pairs[:], r, start, invert)
-	}
-	if len(out) <= 128 {
-		return hornerFillPaired64(out, r, start, invert)
-	}
-	used := 0
-	feed := func(v uint64, factor uint64) {
-		carry := v
-		for i := range used {
-			t := uint64(out[i])*factor + carry
-			carry = t / decimalLimbBase
-			out[i] = uint32(t - carry*decimalLimbBase)
-		}
-		for carry != 0 {
-			q := carry / decimalLimbBase
-			out[used] = uint32(carry - q*decimalLimbBase)
-			carry = q
-			used++
-		}
-	}
-	// The leading bytes that do not fill a group of four go one at a
-	// time; the rest go four per pass over the limbs.
-	i := start
-	for lead := (len(r.b) - start) % 4; lead > 0; lead-- {
-		v := r.at(i)
-		if invert {
-			v = ^v
-		}
-		feed(uint64(v), 1<<8)
-		i++
-	}
-	for ; i < len(r.b); i += 4 {
-		v := uint32(r.at(i))<<24 | uint32(r.at(i+1))<<16 | uint32(r.at(i+2))<<8 | uint32(r.at(i+3))
-		if invert {
-			v = ^v
-		}
-		feed(uint64(v), 1<<32)
-	}
-	if invert {
-		carry := uint64(1)
-		for i := 0; carry != 0; i++ {
-			if i == used {
-				out[used] = 0
-				used++
-			}
-			t := uint64(out[i]) + carry
-			if t >= decimalLimbBase {
-				out[i] = uint32(t - decimalLimbBase)
-				carry = 1
-			} else {
-				out[i] = uint32(t)
-				carry = 0
-			}
-		}
-	}
-	return used
-}
-
-//go:noinline
-func hornerFillPaired64(out []uint32, r binaryReader, start int, invert bool) int {
-	var pairs [64]uint64
-	return hornerFillPairedBuf(out, pairs[:], r, start, invert)
-}
-
-// hornerFillPairedBuf converts binary bytes into base-10^18 pairs in caller
-// stack storage using 64-bit chunks and reciprocal pairDivStep, then unpacks
-// to base-10^9 limbs in out.
-func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int, invert bool) int {
+// hornerFill writes binaryHorner's base-10^18 limbs into out, sized by the
+// envelope, using 64-bit chunks and Möller–Granlund reciprocal division, and
+// returns the count used.
+func hornerFill(out []uint64, r binaryReader, start int, invert bool) int {
 	used := 0
 	i := start
 	var leadVal uint64
@@ -427,7 +359,7 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		i++
 	}
 	if leadVal != 0 {
-		pairs[0] = leadVal
+		out[0] = leadVal // < 2^56 < 10^18
 		used = 1
 	}
 	for ; i < len(r.b); i += 8 {
@@ -442,16 +374,13 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		}
 		carry := w
 		for j := range used {
-			p := pairs[j]
-			u1 := p<<pairShift | carry>>(64-pairShift)
-			u0 := carry << pairShift
-			q, rem := pairDivStep(u1, u0)
-			pairs[j] = rem >> pairShift
+			q, rem := limbs.DivBase128(out[j], carry)
+			out[j] = rem
 			carry = q
 		}
 		for carry != 0 {
-			q := carry / pairBase
-			pairs[used] = carry - q*pairBase
+			q := carry / decimalLimbBase
+			out[used] = carry - q*decimalLimbBase
 			carry = q
 			used++
 		}
@@ -460,32 +389,20 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		carry := uint64(1)
 		for j := 0; carry != 0; j++ {
 			if j == used {
-				pairs[used] = 0
+				out[used] = 0
 				used++
 			}
-			s := pairs[j] + carry
-			if s >= pairBase {
-				pairs[j] = s - pairBase
+			s := out[j] + carry
+			if s >= decimalLimbBase {
+				out[j] = s - decimalLimbBase
 				carry = 1
 			} else {
-				pairs[j] = s
+				out[j] = s
 				carry = 0
 			}
 		}
 	}
-	outUsed := 0
-	for j := range used {
-		p := pairs[j]
-		hi := p / decimalLimbBase
-		lo := p - hi*decimalLimbBase
-		out[outUsed] = uint32(lo)
-		outUsed++
-		if j+1 < used || hi != 0 {
-			out[outUsed] = uint32(hi)
-			outUsed++
-		}
-	}
-	return outUsed
+	return used
 }
 
 // binaryEnvelope is the FromBigInt envelope for an n-bit magnitude:
@@ -518,11 +435,11 @@ func binaryAdmitted(sourceBytes, digits uint64) bool {
 	if rt.MaxObjectBytes == 0 {
 		return false
 	}
-	limbs := 1 + (digits-1)/9
-	if limbs > uint64(math.MaxInt)/4 {
+	count := digitLimbs(digits)
+	if count > maxPhysicalLimbs {
 		return false
 	}
-	result, ok := tariff.RoundPage(limbs*4 + 64)
+	result, ok := tariff.RoundPage(count*8 + slowHolderBytes)
 	if !ok || result > rt.MaxObjectBytes {
 		return false
 	}
@@ -696,9 +613,9 @@ func twosComplementFits(mag []byte, width int, negative bool) bool {
 }
 
 // limbsToBytes appends the minimal little-endian binary magnitude of
-// base-10^9 limbs: Horner accumulation in 64-bit words, two limbs per pass.
-// The value is below 2^(30·count), so ⌈30·count/64⌉ words hold it; they are
-// on the stack for up to 68 limbs.
+// base-10^18 limbs: Horner accumulation in 64-bit words, one limb per pass.
+// Every limb is below 2^60, so ⌈60·count/64⌉ = ⌈15·count/16⌉ words hold it;
+// they fit on the stack for up to 34 limbs (612 digits).
 func limbsToBytes(dst []byte, v *coefficientView) []byte {
 	var stack [32]uint64
 	words := stack[:]
@@ -706,16 +623,11 @@ func limbsToBytes(dst []byte, v *coefficientView) []byte {
 		words = make([]uint64, n)
 	}
 	used := 0
-	limbs := v.limbs()
-	i := len(limbs) - 1
-	if len(limbs)%2 == 1 {
-		words[0], used = uint64(limbs[i]), 1
-		i--
-	}
-	for ; i >= 1; i -= 2 {
-		carry := uint64(limbs[i])*decimalLimbBase + uint64(limbs[i-1])
+	ls := v.limbs()
+	for i := len(ls) - 1; i >= 0; i-- {
+		carry := ls[i]
 		for j := range used {
-			hi, lo := bits.Mul64(words[j], decimalLimbBase*decimalLimbBase)
+			hi, lo := bits.Mul64(words[j], decimalLimbBase)
 			var c uint64
 			words[j], c = bits.Add64(lo, carry, 0)
 			carry = hi + c
@@ -734,11 +646,10 @@ func limbsToBytes(dst []byte, v *coefficientView) []byte {
 	return dst
 }
 
-// limbWords is ⌈30·count/64⌉, the 64-bit words that hold count base-10^9
-// limbs, computed without the product 30·count, which leaves a 32-bit int
-// from 71,582,789 limbs.
+// limbWords is ⌈60·count/64⌉ = ⌈15·count/16⌉, the 64-bit words that hold
+// count base-10^18 limbs, computed without overflowing a 32-bit int.
 func limbWords(count int) int {
-	return count/32*15 + (count%32*30+63)/64
+	return count/16*15 + (count%16*15+15)/16
 }
 
 // appendMagnitude appends the minimal big-endian magnitude of d's

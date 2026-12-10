@@ -626,8 +626,8 @@ func TestSqrtGuards(t *testing.T) {
 // below, half and above, and δ = 0 with N = r² is exact.
 func TestSqrtKernelClass(t *testing.T) {
 	t.Parallel()
-	var stack [sqrtStackLimbs]uint32
-	run := func(c *big.Int, k int64) ([]uint32, divHalf) {
+	var stack [sqrtStackLimbs]uint64
+	run := func(c *big.Int, k int64) ([]uint64, divHalf) {
 		d := sqrtDecimal(c, 0)
 		v := coefficientViewOf(d)
 		dx, _ := arithmeticDigits(&v)
@@ -697,7 +697,7 @@ func TestSqrtKernelClass(t *testing.T) {
 }
 
 // limbsString renders little-endian limbs in decimal ("0" when empty).
-func limbsString(r []uint32) string {
+func limbsString(r []uint64) string {
 	r = trimLimbs(r)
 	if len(r) == 0 {
 		return "0"
@@ -705,7 +705,7 @@ func limbsString(r []uint32) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d", r[len(r)-1])
 	for i := len(r) - 2; i >= 0; i-- {
-		fmt.Fprintf(&b, "%09d", r[i])
+		fmt.Fprintf(&b, "%018d", r[i])
 	}
 	return b.String()
 }
@@ -1105,6 +1105,10 @@ func TestSqrtAllocations(t *testing.T) {
 	two, square := MustParse("2"), MustParse("1522756")
 	nines, _ := new(big.Int).SetString(strings.Repeat("9", 38), 10)
 	long38 := MustParse(new(big.Int).Mul(nines, nines).String())
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
@@ -1114,9 +1118,9 @@ func TestSqrtAllocations(t *testing.T) {
 		{"bare 38 digits", func() { _, _ = long38.Sqrt() }, 0},
 		{"context inline", func() { _, _, _ = Decimal128().Sqrt(two) }, 0},
 		{"context 38 digits", func() { _, _, _ = mustContext(t, 38, TiesToEven).Sqrt(two) }, 0},
-		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Sqrt(two) }, 1},
-		{"context 81 of a long operand", func() { _, _, _ = mustContext(t, 81, AwayFromZero).Sqrt(long) }, 1},
-		{"bare 81 digits", func() { _, _ = long.Sqrt() }, 1},
+		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Sqrt(two) }, slowAllocs},
+		{"context 81 of a long operand", func() { _, _, _ = mustContext(t, 81, AwayFromZero).Sqrt(long) }, slowAllocs},
+		{"bare 81 digits", func() { _, _ = long.Sqrt() }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)
@@ -1136,7 +1140,7 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x5152, 8))
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)
-	lengths := []int{1, 2, 3, 13, 14, 15, 16, 17, 18, 27, 28, 29, 30, 31, 32, 33, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 127, 128, 129, 130, 255, 256, 257, 700}
+	lengths := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 29, 30, 31, 32, 33, 63, 64, 65, 127, 128, 129, 350}
 	var leveled, plain int
 	for _, length := range lengths {
 		for sample := range 30 {
@@ -1150,11 +1154,11 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 				n.Set(floor) // the smallest operand of this length
 			case 2, 3, 4:
 				// r², r²−1 and r²+1 for a random root of this length's half.
-				root := randomDigits(rng, (9*length+1)/2)
+				root := randomDigits(rng, (18*length+1)/2)
 				n.Mul(root, root)
 				n.Add(n, big.NewInt(int64(sample%6-3)))
 			default:
-				n = randomDigits(rng, 9*length-rng.IntN(9))
+				n = randomDigits(rng, 18*length-rng.IntN(18))
 			}
 			if n.Cmp(pow) >= 0 {
 				n.Sub(pow, one)
@@ -1169,10 +1173,10 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 			digits := limbsDigits(limbs)
 			rootDigits := (digits + 1) / 2
 			l := newSqrtLayout(digits, rootDigits)
-			operand := make([]uint32, l.n)
+			operand := make([]uint64, l.n)
 			copy(operand, limbs)
 			var count sqrtCount
-			got := sqrtNewton(operand[:length], rootDigits, make([]uint32, l.u), make([]uint32, l.w), make([]uint32, l.w), &count)
+			got := sqrtNewton(operand[:length], rootDigits, make([]uint64, l.u), make([]uint64, l.w), make([]uint64, l.w), &count)
 			want := bigToLimbs(new(big.Int).Sqrt(n))
 			if !slices.Equal(got, want) {
 				t.Fatalf("√ of %d limbs (sample %d): got %v, math/big %v", length, sample, got, want)
@@ -1205,7 +1209,7 @@ func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)
 	three := 0
-	for _, length := range []int{15, 16, 17, 18, 31, 32, 33, 64, 65, 200} {
+	for _, length := range []int{7, 8, 9, 10, 15, 16, 17, 32, 33, 100} {
 		for sample := range 200 {
 			pow := new(big.Int).Exp(base, big.NewInt(int64(length)), nil)
 			floor := new(big.Int).Exp(base, big.NewInt(int64(length-1)), nil)
@@ -1213,12 +1217,12 @@ func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
 			switch sample % 4 {
 			case 0, 1:
 				// (r+1)²−1: the root's fraction is as close to one as it gets.
-				root := randomDigits(rng, (9*length+1)/2)
+				root := randomDigits(rng, (18*length+1)/2)
 				n.Mul(root, root).Sub(n, one)
 			case 2:
 				n.Sub(pow, one)
 			default:
-				n = randomDigits(rng, 9*length-rng.IntN(9))
+				n = randomDigits(rng, 18*length-rng.IntN(18))
 			}
 			if n.Cmp(pow) >= 0 {
 				n.Sub(pow, one)
@@ -1233,9 +1237,9 @@ func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
 			seed.Sqrt(seed).Add(seed, one).Mul(seed, shift)
 			digits := limbsDigits(limbs)
 			l := newSqrtLayout(digits, (digits+1)/2)
-			xb := make([]uint32, l.w)
+			xb := make([]uint64, l.w)
 			x := xb[:copy(xb, bigToLimbs(seed))]
-			got, _, _, steps := sqrtDescend(limbs, x, make([]uint32, l.u), xb, make([]uint32, l.w), nil)
+			got, _, _, steps := sqrtDescend(limbs, x, make([]uint64, l.u), xb, make([]uint64, l.w), nil)
 			if want := bigToLimbs(new(big.Int).Sqrt(n)); !slices.Equal(got, want) || steps > 3 {
 				t.Fatalf("%d limbs sample %d: %d steps, root %v, math/big %v", length, sample, steps, got, want)
 			}

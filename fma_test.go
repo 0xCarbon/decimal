@@ -1021,28 +1021,34 @@ func TestFMAAllocations(t *testing.T) {
 	x19, y19, z19 := MustParse("4123456789012345678"), MustParse("1234567890123456789"), MustParse("-9876543210987654321")
 	x40, y40 := MustParse(strings.Repeat("7", 40)), MustParse(strings.Repeat("3", 40)+"E-2")
 	x250, y250 := MustParse(strings.Repeat("8", 250)), MustParse(strings.Repeat("6", 250))
+	x500, y500 := MustParse(strings.Repeat("8", 500)), MustParse(strings.Repeat("6", 500))
 	x200, y200 := MustParse(strings.Repeat("8", 216)), MustParse(strings.Repeat("6", 216))
-	// A 67-limb product that is the whole sum is handed over without a
-	// copy: its buffer and holder, as Mul publishes it.
-	x7, y3 := MustParse(strings.Repeat("7", 300)), MustParse(strings.Repeat("3", 300))
+	// A 56-limb product (> fmaStackLimbs) that is the whole sum is handed over
+	// without a copy: its limbs (plus holder under purego), as Mul publishes it.
+	x7, y3 := MustParse(strings.Repeat("7", 500)), MustParse(strings.Repeat("3", 500))
 	ctx34, ctx81 := Decimal128(), mustContext(t, 81, TiesToEven)
+	slowAlloc := float64(1)
+	if slowHolderBytes != 0 {
+		slowAlloc = 2
+	}
 	for _, tc := range []struct {
 		name         string
 		fma, mulAdd  func()
 		allow, extra float64
 	}{
 		{"bare inline", func() { _, _ = x19.fmaExact(y19, z19) }, func() { p, _ := x19.Mul(y19); _, _ = p.Add(z19) }, 0, 0},
-		{"bare 80 digits", func() { _, _ = x40.fmaExact(y40, z19) }, func() { p, _ := x40.Mul(y40); _, _ = p.Add(z19) }, 1, 1},
-		{"bare 500 digits", func() { _, _ = x250.fmaExact(y250, z19) }, func() { p, _ := x250.Mul(y250); _, _ = p.Add(z19) }, 3, 1},
+		{"bare 80 digits", func() { _, _ = x40.fmaExact(y40, z19) }, func() { p, _ := x40.Mul(y40); _, _ = p.Add(z19) }, slowAlloc, slowAlloc},
+		{"bare 500 digits", func() { _, _ = x250.fmaExact(y250, z19) }, func() { p, _ := x250.Mul(y250); _, _ = p.Add(z19) }, slowAlloc, slowAlloc},
+		{"bare 1000 digits", func() { _, _ = x500.fmaExact(y500, z19) }, func() { p, _ := x500.Mul(y500); _, _ = p.Add(z19) }, 1 + slowAlloc, slowAlloc - 1},
 		{"context inline", func() { _, _, _ = ctx34.FMA(x19, y19, z19) }, func() {
 			p, _, _ := ctx34.Mul(x19, y19)
 			_, _, _ = ctx34.Add(p, z19)
 		}, 0, 0},
-		{"heap product returned as the sum", func() { _, _ = x7.fmaExact(y3, Zero()) }, func() { p, _ := x7.Mul(y3); _, _ = p.Add(Zero()) }, 2, 0},
+		{"heap product returned as the sum", func() { _, _ = x7.fmaExact(y3, Zero()) }, func() { p, _ := x7.Mul(y3); _, _ = p.Add(Zero()) }, slowAlloc, 0},
 		{"zero product returns a limb-held addend", func() { _, _ = Zero().fmaExact(New(5, 0), x40) }, func() { p, _ := Zero().Mul(New(5, 0)); _, _ = p.Add(x40) }, 0, 0},
 		{"zero product of a limb-held factor returns the addend", func() { _, _ = Zero().fmaExact(x40, x40) }, func() { p, _ := Zero().Mul(x40); _, _ = p.Add(x40) }, 0, 0},
-		{"context 81 digits", func() { _, _, _ = ctx81.FMA(x40, y40, MustParse("1E-50")) }, nil, 1, 0},
-		{"context long operands", func() { _, _, _ = ctx34.FMA(x250, y250, z19) }, nil, 1, 0},
+		{"context 81 digits", func() { _, _, _ = ctx81.FMA(x40, y40, MustParse("1E-50")) }, nil, slowAlloc, 0},
+		{"context long operands", func() { _, _, _ = ctx34.FMA(x500, y500, z19) }, nil, 1, 0},
 		{"context 48-limb product on the stack", func() { _, _, _ = ctx34.FMA(x200, y200, z19) }, nil, 0, 0},
 	} {
 		if n := testing.AllocsPerRun(50, tc.fma); n != tc.allow {

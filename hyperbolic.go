@@ -70,7 +70,7 @@ func (ev *evaluator) lnPoint(st *evalStage, dst []uint32, v evalNum, L int, up b
 	if !ev.ok() {
 		return evalNum{}
 	}
-	in := ev.newLnInput(coefficientView{slow: v.m, count: len(v.m)}, limbsDigits(v.m), 9*v.e)
+	in := ev.newLnInput32(v.m, evalLimbsDigits(v.m), 9*v.e)
 	if in.unit && in.k == 0 {
 		return evalNum{}
 	}

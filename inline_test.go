@@ -54,11 +54,14 @@ func inlineSample(r *rand.Rand, base int32) Decimal {
 // carrier that the general paths accept, to force them in differentials.
 func asSlowBand(d Decimal) Decimal {
 	v := coefficientViewOf(d)
-	limbs := make([]uint32, v.count)
+	if v.count == 0 {
+		return d
+	}
+	limbs := make([]uint64, v.count)
 	for i := range v.count {
 		limbs[i] = v.limb(i)
 	}
-	return slowDecimal(&slowCoefficient{limbs: limbs}, d.exponent(), d.negative())
+	return makeSlowDecimal(limbs, d.exponent(), d.negative())
 }
 
 func sameRepresentation(a, b Decimal) bool {
@@ -71,11 +74,12 @@ func sameRepresentation(a, b Decimal) bool {
 	if a.slow == nil {
 		return true
 	}
-	if len(a.slow.limbs) != len(b.slow.limbs) {
+	al, bl := a.slowLimbs(), b.slowLimbs()
+	if len(al) != len(bl) {
 		return false
 	}
-	for i := range a.slow.limbs {
-		if a.slow.limbs[i] != b.slow.limbs[i] {
+	for i := range al {
+		if al[i] != bl[i] {
 			return false
 		}
 	}
@@ -413,15 +417,10 @@ func TestInlineTextMatchesLimbText(t *testing.T) {
 	r := rand.New(rand.NewSource(20260927))
 	limbText := func(d Decimal, maxBytes uint64) (string, error) {
 		// Present the same value through the slow band to force the limb path.
-		v := coefficientViewOf(d)
-		limbs := make([]uint32, max(v.count, 1))
-		for i := range v.count {
-			limbs[i] = v.limb(i)
-		}
-		if v.count == 0 {
+		if d.isZero() {
 			return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(zeroDecimal(d.exponent()))
 		}
-		return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(slowDecimal(&slowCoefficient{limbs: limbs}, d.exponent(), d.negative()))
+		return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(asSlowBand(d))
 	}
 	for range 100_000 {
 		base := int32(0)
@@ -532,8 +531,9 @@ func TestParseCoefficientAgainstBigInt(t *testing.T) {
 		}
 		v := coefficientViewOf(d)
 		got := new(big.Int)
+		base := new(big.Int).SetUint64(decimalLimbBase)
 		for j := v.count - 1; j >= 0; j-- {
-			got.Mul(got, big.NewInt(1_000_000_000)).Add(got, big.NewInt(int64(v.limb(j))))
+			got.Mul(got, base).Add(got, new(big.Int).SetUint64(v.limb(j)))
 		}
 		if got.Cmp(coefficient) != 0 || int(d.exponent()) != exponent-fractional || (d.slow != nil) != (coefficient.Cmp(limit) >= 0) {
 			t.Fatalf("Parse(%qE%d) = coefficient %s exponent %d slow %v; want %s, %d", text, exponent, got, d.exponent(), d.slow != nil, coefficient, exponent-fractional)
@@ -745,18 +745,18 @@ func TestDigitGroupAndLongCoefficients(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(20261008))
 	for range 100_000 {
-		n := 1 + r.Intn(9)
+		n := 1 + r.Intn(18)
 		b := make([]byte, n)
-		want := uint32(0)
+		want := uint64(0)
 		for i := range b {
 			b[i] = byte('0' + r.Intn(10))
-			want = want*10 + uint32(b[i]-'0')
+			want = want*10 + uint64(b[i]-'0')
 		}
-		if got := digitGroup(string(b)); got != want {
-			t.Fatalf("digitGroup(%s) = %d", b, got)
+		if got := digitGroup18(string(b)); got != want {
+			t.Fatalf("digitGroup18(%s) = %d", b, got)
 		}
-		if got := digitGroup(b); got != want {
-			t.Fatalf("digitGroup([]byte %s) = %d", b, got)
+		if got := digitGroup18(b); got != want {
+			t.Fatalf("digitGroup18([]byte %s) = %d", b, got)
 		}
 	}
 	for range 3_000 {
@@ -782,8 +782,9 @@ func TestDigitGroupAndLongCoefficients(t *testing.T) {
 			}
 			v := coefficientViewOf(d)
 			got := new(big.Int)
+			base := new(big.Int).SetUint64(decimalLimbBase)
 			for j := v.count - 1; j >= 0; j-- {
-				got.Mul(got, big.NewInt(1_000_000_000)).Add(got, big.NewInt(int64(v.limb(j))))
+				got.Mul(got, base).Add(got, new(big.Int).SetUint64(v.limb(j)))
 			}
 			if got.Cmp(want) != 0 || int(d.exponent()) != -(n-point) {
 				t.Fatalf("%s Parse(%s) = %s E%d", carrier, text, got, d.exponent())
@@ -1357,13 +1358,13 @@ func TestFinishContextInlineMatchesLimbs(t *testing.T) {
 		if !ok {
 			continue
 		}
-		var buf [6]uint32
+		var buf [4]uint64
 		n := 0
 		for q := x.words; q != (uint128{}); n++ {
 			var rem, digit uint64
 			q.hi, rem = bits.Div64(0, q.hi, decimalLimbBase)
 			q.lo, digit = bits.Div64(rem, q.lo, decimalLimbBase)
-			buf[n] = uint32(digit)
+			buf[n] = digit
 		}
 		w, wc, werr := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "Context.Div")
 		if werr != nil && werr.Error() == "decimal: Context.Div: insufficient storage" {
@@ -2956,13 +2957,13 @@ func TestFinishContextInlineStripsTwoWords(t *testing.T) {
 		if !ok {
 			continue
 		}
-		var buf [6]uint32
+		var buf [4]uint64
 		n := 0
 		for q := x.words; q != (uint128{}); n++ {
 			var rem, digit uint64
 			q.hi, rem = bits.Div64(0, q.hi, decimalLimbBase)
 			q.lo, digit = bits.Div64(rem, q.lo, decimalLimbBase)
-			buf[n] = uint32(digit)
+			buf[n] = digit
 		}
 		w, wc, werr := finishContext(buf[:n], divExactClass, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "Context.Div")
 		if werr != nil && werr.Error() == "decimal: Context.Div: insufficient storage" {

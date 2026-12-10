@@ -47,11 +47,11 @@ func (d Decimal) roundToPrecision(ctx Context, op string) (Decimal, Conditions, 
 // refusal, guard exception, and Exact-mode refusal defers (ok=false) to
 // contextAddSub.
 func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
-	limbs := d.slow.limbs
-	if uint64(len(limbs)) > math.MaxUint64/18 {
+	ls := d.slowLimbs()
+	if uint64(len(ls)) > math.MaxUint64/36 {
 		return Decimal{}, 0, false
 	}
-	n := limbsDigits(limbs)
+	n := limbsDigits(ls)
 	p := uint64(ctx.precision)
 	if n <= p {
 		return Decimal{}, 0, false
@@ -74,27 +74,27 @@ func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
 			return Decimal{}, 0, false
 		}
 	}
-	whole := int(cut / 9)
-	part := int(cut % 9)
+	whole := int(cut / decimalLimbDigits)
+	part := int(cut % decimalLimbDigits)
 	sticky := false
 	var rem, half, keptLow uint64
 	if part == 0 {
 		for i := range whole - 1 {
-			if limbs[i] != 0 {
+			if ls[i] != 0 {
 				sticky = true
 				break
 			}
 		}
-		rem = uint64(limbs[whole-1])
+		rem = ls[whole-1]
 		half = decimalLimbBase >> 1
 	} else {
 		for i := range whole {
-			if limbs[i] != 0 {
+			if ls[i] != 0 {
 				sticky = true
 				break
 			}
 		}
-		keptLow, rem = divPow10Word(uint64(limbs[whole]), part)
+		keptLow, rem = divPow10Word(ls[whole], part)
 		half = pow10Words[part] >> 1
 	}
 	inexact := rem != 0 || sticky
@@ -107,20 +107,20 @@ func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
 	if part != 0 {
 		start = whole + 1
 	}
-	for i := len(limbs) - 1; i >= start; i-- {
+	for i := len(ls) - 1; i >= start; i-- {
 		if q.hi == 0 {
 			hi, lo := bits.Mul64(q.lo, decimalLimbBase)
-			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			lo, c := bits.Add64(lo, ls[i], 0)
 			q = uint128{lo, hi + c}
 		} else {
 			c0, lo := bits.Mul64(q.lo, decimalLimbBase)
 			hi := q.hi*decimalLimbBase + c0
-			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			lo, c := bits.Add64(lo, ls[i], 0)
 			q = uint128{lo, hi + c}
 		}
 	}
 	if part != 0 {
-		scale := pow10Words[9-part]
+		scale := pow10Words[decimalLimbDigits-part]
 		if q.hi == 0 {
 			hi, lo := bits.Mul64(q.lo, scale)
 			lo, c := bits.Add64(lo, keptLow, 0)
@@ -230,7 +230,7 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 		}
 	}
 	unit := m.withExponent(0).withNegative(false)
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	o, events, charge, err := d.divToExponentRound(&stack, unit, m.exponent(), mode, quotientBudget, op)
 	if err != nil {
 		return Decimal{}, 0, err
@@ -270,7 +270,7 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 	}
 	negative := d.negative()
 	if digits <= 38 {
-		var inline [6]uint32
+		var inline [4]uint64
 		out := inline[:count]
 		if !fillMultiply(out, &quotient, &mv) {
 			return contextFailure(op, ErrInsufficientStorage)
@@ -280,15 +280,15 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 	if err := publishAllocCheck(budget, digits, uint64(count), op); err != nil {
 		return Decimal{}, 0, err
 	}
-	if count <= slowSmallLimbs+1 {
-		var scratch [slowSmallLimbs + 1]uint32
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
 		if !fillMultiply(out, &quotient, &mv) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return publishScratch(out, m.exponent(), negative), events, nil
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	if !fillMultiply(out, &quotient, &mv) {
 		return contextFailure(op, ErrInsufficientStorage)
 	}

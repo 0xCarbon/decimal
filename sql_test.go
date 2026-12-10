@@ -1259,3 +1259,72 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 		t.Fatalf("vacuous Scan coverage: string=%d bytes=%d sqlDecimal=%d int64=%d fallback=%d null=%d", stringFast, bytesFast, sqlDecimalFast, int64Fast, fallbackHit, nullHit)
 	}
 }
+
+func TestScanWave3HotPaths(t *testing.T) {
+	// Zero-box *SQLDecimal pointer binding, uint64, int, small exact float64,
+	// and direct budgeted SQLDecimal shape check (no Decompose/Compose round-trip).
+	sd := SQLDecimal{Decimal: MustParse("1234567890.123456")}
+	var d Decimal
+	if err := d.Scan(&sd); err != nil || !d.Equal(MustParse("1234567890.123456")) {
+		t.Fatalf("Scan(*SQLDecimal) = (%v, %v)", d, err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = d.Scan(&sd) }); allocs != 0 {
+		t.Fatalf("Scan(*SQLDecimal) allocs = %v, want 0", allocs)
+	}
+	var nd NullDecimal
+	if err := nd.Scan(&sd); err != nil || !nd.Valid || !nd.Decimal.Equal(MustParse("1234567890.123456")) {
+		t.Fatalf("NullDecimal.Scan(*SQLDecimal) = (%+v, %v)", nd, err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = nd.Scan(&sd) }); allocs != 0 {
+		t.Fatalf("NullDecimal.Scan(*SQLDecimal) allocs = %v, want 0", allocs)
+	}
+	var nilSD *SQLDecimal
+	if err := d.Scan(nilSD); !errors.Is(err, ErrConversionSyntax) {
+		t.Fatalf("Scan(nil *SQLDecimal) err = %v, want ErrConversionSyntax", err)
+	}
+	if err := nd.Scan(nilSD); !errors.Is(err, ErrConversionSyntax) {
+		t.Fatalf("NullDecimal.Scan(nil *SQLDecimal) err = %v, want ErrConversionSyntax", err)
+	}
+	if err := nd.Scan(nil); err != nil || nd.Valid {
+		t.Fatalf("NullDecimal.Scan(nil) = (%+v, %v), want invalid nil", nd, err)
+	}
+
+	// Budgeted *SQLDecimal / SQLDecimal direct shape check allocates 0 on accept.
+	bctx := BudgetContext(Budget{MaxDigits: 20, MaxInputBytes: 32, MaxWork: 100})
+	if allocs := testing.AllocsPerRun(50, func() { _, _ = bctx.Scan(&sd) }); allocs != 0 {
+		t.Fatalf("BudgetContext.Scan(*SQLDecimal) allocs = %v, want 0", allocs)
+	}
+	if _, err := BudgetContext(Budget{MaxDigits: 5}).Scan(&sd); !errors.Is(err, ErrInsufficientStorage) {
+		t.Fatalf("BudgetContext.Scan(*SQLDecimal) over MaxDigits err = %v, want ErrInsufficientStorage", err)
+	}
+
+	// uint64, int, and small exact float64 fast paths match general scan with 0 allocs.
+	for _, src := range []any{
+		uint64(0), uint64(42), uint64(math.MaxUint64),
+		int(0), int(-42), int(123456789),
+		float64(0), math.Copysign(0, -1), float64(1), float64(-42),
+		float64(0.5), float64(-0.25), float64(123.75), float64(1.0 / 1024.0),
+		float64(1e20), float64(0.1), math.NaN(), math.Inf(1),
+	} {
+		var got, want Decimal
+		gErr := got.Scan(src)
+		wErr := want.scan(src, Budget{}, "Scan")
+		if (gErr == nil) != (wErr == nil) || (gErr == nil && (!got.Equal(want) || got.Exponent() != want.Exponent() || got.Sign() != want.Sign())) {
+			t.Fatalf("Decimal.Scan(%T %v) = (%v, %v), general = (%v, %v)", src, src, got, gErr, want, wErr)
+		}
+		var gn, wn NullDecimal
+		gnErr := gn.Scan(src)
+		wnErr := wn.scan(src, Budget{}, "Scan")
+		if (gnErr == nil) != (wnErr == nil) || gn.Valid != wn.Valid || (gnErr == nil && (!gn.Decimal.Equal(wn.Decimal) || gn.Decimal.Exponent() != wn.Decimal.Exponent())) {
+			t.Fatalf("NullDecimal.Scan(%T %v) = (%+v, %v), general = (%+v, %v)", src, src, gn, gnErr, wn, wnErr)
+		}
+	}
+	for _, src := range []any{uint64(math.MaxUint64), int(-999), float64(123.75), float64(-0.125)} {
+		if allocs := testing.AllocsPerRun(50, func() { _ = d.Scan(src) }); allocs != 0 {
+			t.Fatalf("Decimal.Scan(%T %v) allocs = %v, want 0", src, src, allocs)
+		}
+		if allocs := testing.AllocsPerRun(50, func() { _ = nd.Scan(src) }); allocs != 0 {
+			t.Fatalf("NullDecimal.Scan(%T %v) allocs = %v, want 0", src, src, allocs)
+		}
+	}
+}

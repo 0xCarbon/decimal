@@ -98,7 +98,7 @@ func TestCoefficientViewWordBoundariesAndTotalOrder(t *testing.T) {
 			continue
 		}
 		var rebuilt big.Int
-		base := big.NewInt(1_000_000_000)
+		base := new(big.Int).SetUint64(decimalLimbBase)
 		for j := v.count - 1; j >= 0; j-- {
 			rebuilt.Mul(&rebuilt, base)
 			rebuilt.Add(&rebuilt, new(big.Int).SetUint64(uint64(v.limb(j))))
@@ -203,11 +203,11 @@ func TestHasherLimbCountVarintBoundary(t *testing.T) {
 		{127, false, []byte{0x7f}},
 		{128, true, []byte{0x80, 0x01}},
 	} {
-		// 10^(9*(limbs-1))+1 has exactly the requested base-10^9 limb
+		// 10^(18*(limbs-1))+1 has exactly the requested base-10^18 limb
 		// count, with first and last limbs equal to one and no trailing zero.
-		coefficient := "1" + strings.Repeat("0", 9*(tc.limbs-1)-1) + "1"
+		coefficient := "1" + strings.Repeat("0", 18*(tc.limbs-1)-1) + "1"
 		d := decimalFromParts(t, coefficient, 0, tc.negative)
-		if d.slow == nil || len(d.slow.limbs) != tc.limbs {
+		if d.slow == nil || len(d.slowLimbs()) != tc.limbs {
 			t.Fatalf("coefficient with %d digits stored as %d limbs", len(coefficient), tc.limbs)
 		}
 		tag := byte(1)
@@ -219,13 +219,13 @@ func TestHasherLimbCountVarintBoundary(t *testing.T) {
 		preimage := []byte{tag, 0, 0, 0, 0}
 		preimage = append(preimage, tc.count...)
 		for i := range tc.limbs {
-			var block [4]byte
+			var block [8]byte
 			if i == 0 || i == tc.limbs-1 {
-				block[3] = 1
+				block[7] = 1
 			}
 			preimage = append(preimage, block[:]...)
 		}
-		if len(preimage) != 5+len(tc.count)+4*tc.limbs {
+		if len(preimage) != 5+len(tc.count)+8*tc.limbs {
 			t.Fatal("incorrect independent preimage length")
 		}
 		var got, want maphash.Hash
@@ -312,7 +312,7 @@ func TestSaturatedZeroLimbCount(t *testing.T) {
 			t.Errorf("huge span at exponent %d: got %d want %d", exp, got, distance)
 		}
 		for _, n := range []uint64{0, 1, 2, 100} {
-			want := min(n*9, distance)
+			want := min(n*decimalLimbDigits, distance)
 			if got := saturatedZeroLimbDigits(n, distance); got != want {
 				t.Errorf("span %d at exponent %d: got %d want %d", n, exp, got, want)
 			}
@@ -461,13 +461,13 @@ func oracleHashPreimage(t *testing.T, coefficient *big.Int, exponent int32, nega
 	if negative {
 		tag = 2
 	}
-	var limbs []uint32
+	var limbs []uint64
 	n := new(big.Int).Set(coefficient)
-	base := big.NewInt(1_000_000_000)
+	base := new(big.Int).SetUint64(decimalLimbBase)
 	for n.Sign() != 0 {
 		q, rem := new(big.Int), new(big.Int)
 		q.QuoRem(n, base, rem)
-		limbs = append(limbs, uint32(rem.Uint64()))
+		limbs = append(limbs, rem.Uint64())
 		n = q
 	}
 	b := make([]byte, 5)
@@ -477,17 +477,17 @@ func oracleHashPreimage(t *testing.T, coefficient *big.Int, exponent int32, nega
 	used := binary.PutUvarint(count[:], uint64(len(limbs)))
 	b = append(b, count[:used]...)
 	for _, limb := range slices.Backward(limbs) {
-		var block [4]byte
-		binary.BigEndian.PutUint32(block[:], limb)
+		var block [8]byte
+		binary.BigEndian.PutUint64(block[:], limb)
 		b = append(b, block[:]...)
 	}
 	return b
 }
 
-func expectedHashPreimage(tag byte, exp int32, limb uint32) []byte {
-	b := []byte{tag, 0, 0, 0, 0, 1, 0, 0, 0, 0}
+func expectedHashPreimage(tag byte, exp int32, limb uint64) []byte {
+	b := []byte{tag, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
 	binary.BigEndian.PutUint32(b[1:5], uint32(exp))
-	binary.BigEndian.PutUint32(b[6:10], limb)
+	binary.BigEndian.PutUint64(b[6:14], limb)
 	return b
 }
 
@@ -497,15 +497,15 @@ func forceSlowBandForTest(t *testing.T, d Decimal) Decimal {
 	if _, ok := n.SetString(d.coefficientDigits(), 10); !ok {
 		t.Fatal("bad coefficient")
 	}
-	base := big.NewInt(1_000_000_000)
-	var limbs []uint32
+	base := new(big.Int).SetUint64(decimalLimbBase)
+	var limbs []uint64
 	for n.Sign() != 0 {
 		q, r := new(big.Int), new(big.Int)
 		q.QuoRem(n, base, r)
-		limbs = append(limbs, uint32(r.Uint64()))
+		limbs = append(limbs, r.Uint64())
 		n = q
 	}
-	return slowDecimal(&slowCoefficient{limbs: limbs}, d.exponent(), d.negative())
+	return makeSlowDecimal(limbs, d.exponent(), d.negative())
 }
 
 func decimalFromParts(t *testing.T, coeff string, exp int, negative bool) Decimal {
@@ -553,7 +553,7 @@ func absInt(x int) int {
 // edges.
 func TestLimbDigitsMatchesDivisionLoop(t *testing.T) {
 	t.Parallel()
-	reference := func(limb uint32) uint32 {
+	reference := func(limb uint64) uint32 {
 		n := uint32(1)
 		for limb >= 10 {
 			limb /= 10
@@ -561,18 +561,18 @@ func TestLimbDigitsMatchesDivisionLoop(t *testing.T) {
 		}
 		return n
 	}
-	var inputs []uint32
-	for p := uint64(1); p <= math.MaxUint32; p *= 10 {
-		inputs = append(inputs, uint32(p-1), uint32(p), uint32(p+1))
+	var inputs []uint64
+	for p := uint64(1); p <= decimalLimbBase; p *= 10 {
+		inputs = append(inputs, p-1, p, p+1)
 	}
-	for b := range 32 {
-		v := uint32(1) << b
+	for b := range 60 {
+		v := uint64(1) << b
 		inputs = append(inputs, v-1, v, v+1)
 	}
-	inputs = append(inputs, 0, math.MaxUint32, uint32(decimalLimbBase-1), uint32(decimalLimbBase))
+	inputs = append(inputs, 0, math.MaxUint32, decimalLimbBase-1, decimalLimbBase)
 	r := rand.New(rand.NewSource(52))
 	for range 200000 {
-		inputs = append(inputs, r.Uint32()>>uint(r.Intn(32)))
+		inputs = append(inputs, uint64(r.Int63n(int64(decimalLimbBase)))>>uint(r.Intn(60)))
 	}
 	for _, v := range inputs {
 		if got, want := limbDigits(v), reference(v); got != want {
@@ -1134,14 +1134,14 @@ func TestInlineReduceMatchesGeneralPath(t *testing.T) {
 
 // wordLimbsReference is a per-limb 128-bit division loop, the differential
 // reference of wordLimbs.
-func wordLimbsReference(hi, lo uint64) ([5]uint32, int) {
-	var out [5]uint32
+func wordLimbsReference(hi, lo uint64) ([3]uint64, int) {
+	var out [3]uint64
 	n := 0
 	for ; hi|lo != 0; n++ {
 		var rem, digit uint64
 		hi, rem = bits.Div64(0, hi, decimalLimbBase)
 		lo, digit = bits.Div64(rem, lo, decimalLimbBase)
-		out[n] = uint32(digit)
+		out[n] = digit
 	}
 	return out, n
 }
@@ -1189,7 +1189,7 @@ func TestWordLimbsMatchesReferenceAndBigOracle(t *testing.T) {
 		cases = append(cases, [2]uint64{hi, lo})
 	}
 	var oneWord, twoWordSmall, twoWordLarge int
-	base := big.NewInt(1_000_000_000)
+	base := new(big.Int).SetUint64(decimalLimbBase)
 	for _, c := range cases {
 		hi, lo := c[0], c[1]
 		switch {
@@ -1200,7 +1200,7 @@ func TestWordLimbsMatchesReferenceAndBigOracle(t *testing.T) {
 		default:
 			twoWordLarge++
 		}
-		var got [5]uint32
+		var got [3]uint64
 		n := wordLimbs(&got, hi, lo)
 		want, wn := wordLimbsReference(hi, lo)
 		if n != wn || got != want {
@@ -1211,7 +1211,7 @@ func TestWordLimbsMatchesReferenceAndBigOracle(t *testing.T) {
 		for i := range n {
 			r := new(big.Int)
 			x.QuoRem(x, base, r)
-			if uint32(r.Uint64()) != got[i] {
+			if r.Uint64() != got[i] {
 				t.Fatalf("wordLimbs(%#x,%#x) limb %d = %d, oracle %d", hi, lo, i, got[i], r.Uint64())
 			}
 		}
@@ -1237,7 +1237,7 @@ func hashReference(h *maphash.Hash, value Decimal) {
 	}
 	v := coefficientViewOf(value)
 	k := removableZeros(&v, value.exponent())
-	q, r := int(k/9), uint32(k%9)
+	q, r := int(k/decimalLimbDigits), int(k%decimalLimbDigits)
 	count := reducedLimbCount(&v, q, r)
 	if value.negative() {
 		_ = h.WriteByte(2)
@@ -1251,10 +1251,11 @@ func hashReference(h *maphash.Hash, value Decimal) {
 	n := binary.PutUvarint(variable[:], uint64(count))
 	_, _ = h.Write(variable[:n])
 	cursor := newReducedCursor(&v, q, r)
+	var limbBuf [8]byte
 	for range count {
 		limb, _ := cursor.next()
-		binary.BigEndian.PutUint32(fixed[:], limb)
-		_, _ = h.Write(fixed[:])
+		binary.BigEndian.PutUint64(limbBuf[:], limb)
+		_, _ = h.Write(limbBuf[:])
 	}
 }
 
@@ -1310,7 +1311,7 @@ func TestHasherBatchedWritesMatchPerLimbReference(t *testing.T) {
 			twoWord++
 		case d.slow != nil:
 			slow++
-			if 15+4*len(d.slow.limbs) > hashChunk {
+			if 15+8*len(d.slowLimbs()) > hashChunk {
 				multiChunk++
 			}
 		}

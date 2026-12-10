@@ -101,7 +101,7 @@ func (s *divSource) plan(t int64) divPlan {
 }
 
 func (s *divSource) divScratch(p divPlan) (num, den, quot uint64) {
-	tn, n := 1+(p.dn-1)/9, 1+(s.dy-1)/9
+	tn, n := digitLimbs(p.dn), digitLimbs(s.dy)
 	num, den = max(tn, n)+1, n
 	if tn >= n {
 		quot = tn - n + 2
@@ -178,7 +178,7 @@ func divEstimateWithProbe(dx, dy uint64, ideal, target int64, admitDigits, nmax 
 			probeTotal := s.scratchTotal(trial)
 			probeAdmitted = divAdmitted(probeTotal, s.probeResultDigits(trial, ctx))
 			if probeAdmitted && probeTotal > divStackLimbs {
-				probeHeap = allocBound(&t2, t2.mul(4, probeTotal))
+				probeHeap = allocBound(&t2, t2.mul(8, probeTotal))
 			}
 		}
 	}
@@ -191,9 +191,9 @@ func divEstimateWithProbe(dx, dy uint64, ideal, target int64, admitDigits, nmax 
 	}
 	var heap uint64
 	if total > divStackLimbs {
-		heap = allocBound(&t2, t2.mul(4, total))
+		heap = allocBound(&t2, t2.mul(8, total))
 	}
-	count := 1 + (nmax-1)/9
+	count := digitLimbs(nmax)
 	heap = t2.add(probeHeap, heap, publishBytes(&t2, nmax, count))
 	return finishCost(&t2, Cost{WorkUnits: work, Digits: nmax, HeapBytes: heap})
 }
@@ -334,17 +334,18 @@ func divideLimbsCharge(u, v uint64) (uint64, bool) {
 }
 
 func (s intDivShape) modularCharge() (c, arena uint64, ok bool) {
-	np := digitLimbs(s.dy + 1)
+	np := tariffTiles(s.dy + 1)
 	dh, ok1 := divideLimbsCharge(np+1, np)
 	ds, ok2 := divideLimbsCharge(2*np, np)
 	muH, ok3 := checkedSum(2*np, 1, dh)
 	sq, ok4 := checkedMul(np, np)
 	muS, ok5 := checkedSum(sq, 3*np, ds)
-	horner, ok6 := checkedMul(digitLimbs(s.dx), muH)
+	horner, ok6 := checkedMul(tariffTiles(s.dx), muH)
 	perBit, ok7 := checkedAdd(muS, muH)
 	bitsTerm, ok8 := checkedMul(uint64(bits.Len64(uint64(s.k()))), perBit)
 	c, ok9 := checkedSum(horner, bitsTerm, muS, 8*np, 4)
-	return c, 7*np + 4, ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9
+	physNP := digitLimbs(s.dy + 1)
+	return c, 7*physNP + 4, ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9
 }
 
 func planIntDiv(op intDivOp, s intDivShape, qZero bool, q uint64) intDivPlan {
@@ -376,18 +377,19 @@ func planIntDiv(op intDivOp, s intDivShape, qZero bool, q uint64) intDivPlan {
 	if op == intDivQuo {
 		return intDivPlan{c: kp.charge, nEnv: q, arena: s0, ok: ok}
 	}
-	n := digitLimbs(s.dy)
+	n := tariffTiles(s.dy)
+	physN := digitLimbs(s.dy)
 	if k < 0 {
 		j := uint64(-k)
 		c, okC := checkedSum(kp.charge, 3*j, 6*(n+1))
-		return intDivPlan{c: c, nEnv: min(s.dx, s.dy+j), arena: s0 + n + 1, ok: ok && okC}
+		return intDivPlan{c: c, nEnv: min(s.dx, s.dy+j), arena: s0 + physN + 1, ok: ok && okC}
 	}
 	cs, okS := checkedAdd(kp.charge, 6*(n+1))
 	okS = okS && ok
 	cm, am, okM := s.modularCharge()
 	switch {
 	case okS && (!okM || cs <= cm):
-		return intDivPlan{c: cs, nEnv: s.dy, arena: s0 + n + 1, ok: true}
+		return intDivPlan{c: cs, nEnv: s.dy, arena: s0 + physN + 1, ok: true}
 	case okM:
 		return intDivPlan{c: cm, nEnv: s.dy, arena: am, ok: true}
 	}
@@ -413,7 +415,7 @@ func intDivPathCost(plan intDivPlan, b uint64) (Cost, error) {
 	var t costTally
 	var heap uint64
 	if plan.arena > divStackLimbs {
-		heap = allocBound(&t, t.mul(4, plan.arena))
+		heap = allocBound(&t, t.mul(8, plan.arena))
 	}
 	heap = t.add(heap, publishBytes(&t, plan.nEnv, digitLimbs(plan.nEnv)))
 	if t.overflow {
@@ -527,7 +529,7 @@ type sqrtLayout struct {
 }
 
 func newSqrtLayout(s, r uint64) sqrtLayout {
-	tn, tr := 1+(s-1)/9, 1+(r-1)/9
+	tn, tr := digitLimbs(s), digitLimbs(r)
 	return sqrtLayout{
 		n: tn + 1,
 		u: max(tn+1, tr+2, 2*tr),
@@ -579,12 +581,12 @@ func sqrtEstimate(work, s, r, n, admit uint64) (Cost, error) {
 	}
 	var heap uint64
 	if total > sqrtStackLimbs {
-		heap = allocBound(&t, t.mul(4, total))
+		heap = allocBound(&t, t.mul(8, total))
 	}
 	if !limbCountOK(n) {
 		return estimateError(ErrInsufficientStorage)
 	}
-	heap = t.add(heap, publishBytes(&t, n, 1+(n-1)/9))
+	heap = t.add(heap, publishBytes(&t, n, digitLimbs(n)))
 	return finishCost(&t, Cost{WorkUnits: work, Digits: n, HeapBytes: heap})
 }
 
@@ -631,7 +633,7 @@ func EstimateSqrt(x Shape, ctx arith.ContextSpec) (Cost, error) {
 	plan := newSqrtPlan(x.Digits, int64(x.Exponent)-2*tPrime)
 	if plan.s == 0 {
 		var t costTally
-		return finishCost(&t, Cost{WorkUnits: work, Digits: p, HeapBytes: publishBytes(&t, p, 1+(p-1)/9)})
+		return finishCost(&t, Cost{WorkUnits: work, Digits: p, HeapBytes: publishBytes(&t, p, digitLimbs(p))})
 	}
 	return sqrtEstimate(work, plan.s, plan.r, p, p+1)
 }
@@ -748,7 +750,7 @@ type powPlan struct {
 }
 
 func powStepCharge(a, b uint64) (uint64, bool) {
-	ta, tb := digitLimbs(a), digitLimbs(b)
+	ta, tb := tariffTiles(a), tariffTiles(b)
 	tiles, ok1 := checkedMul(ta, tb)
 	total, ok2 := checkedSum(tiles, a, b)
 	return total, ok1 && ok2
@@ -816,7 +818,7 @@ func powPredicateMax(d uint64, five bool) uint64 {
 
 func powPredicateCharge(d uint64, five bool) (uint64, bool) {
 	_, _, step := powPredicateSteps(five)
-	return checkedMul(digitLimbs(d), 1+powPredicateMax(d, five)/step)
+	return checkedMul(tariffTiles(d), 1+powPredicateMax(d, five)/step)
 }
 
 func powGuard(m uint64) uint64 {
@@ -828,8 +830,8 @@ func powGuard(m uint64) uint64 {
 }
 
 func powDivCharge(dy, p uint64) (uint64, bool) {
-	n := digitLimbs(dy)
-	tn := digitLimbs(dy + p + 1)
+	n := tariffTiles(dy)
+	tn := tariffTiles(dy + p + 1)
 	base, ok1 := checkedSum(dy+p+1, dy, 1)
 	loop, ok2 := checkedMul((p+9)/9+1, n+1)
 	loop, ok3 := checkedMul(loop, 2)
@@ -844,7 +846,7 @@ func powDivLimbs(dy, p uint64) (num, den, quot uint64) {
 }
 
 func powLevelCharge(w, m, p uint64, reciprocal bool) (uint64, bool) {
-	tw := digitLimbs(w)
+	tw := tariffTiles(w)
 	product, ok1 := checkedMul(tw, tw)
 	product, ok2 := checkedSum(product, w, w)
 	steps, ok3 := checkedMul(4, uint64(bits.Len64(m-1)))
@@ -892,14 +894,14 @@ func divScratchCost(t *costTally, limbs uint64) uint64 {
 	if limbs <= divStackLimbs {
 		return 0
 	}
-	return allocBound(t, t.mul(4, limbs))
+	return allocBound(t, t.mul(8, limbs))
 }
 
 func powScratchBytes(t *costTally, limbs uint64) uint64 {
 	if limbs <= powStackLimbs {
 		return 0
 	}
-	return allocBound(t, t.mul(4, limbs))
+	return allocBound(t, t.mul(8, limbs))
 }
 
 func estimatePowExact(x Shape, n int32) (Cost, error) {
@@ -926,7 +928,7 @@ func estimatePowExact(x Shape, n int32) (Cost, error) {
 		}
 		heap := powScratchBytes(&t, total)
 		heap = t.add(heap, publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
-		return finishCost(&t, Cost{WorkUnits: t.add(plan.charge, digitLimbs(d)), Digits: plan.hi, HeapBytes: heap})
+		return finishCost(&t, Cost{WorkUnits: t.add(plan.charge, tariffTiles(d)), Digits: plan.hi, HeapBytes: heap})
 	}
 	var worst Cost
 	for _, five := range []bool{false, true} {
@@ -943,7 +945,7 @@ func estimatePowExact(x Shape, n int32) (Cost, error) {
 			return estimateError(ErrInsufficientStorage)
 		}
 		heap := t.add(powScratchBytes(&t, copyLimbs), powScratchBytes(&t, total), publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
-		worst = worst.Max(Cost{WorkUnits: t.add(digitLimbs(d), test, plan.charge), Digits: plan.hi, HeapBytes: heap})
+		worst = worst.Max(Cost{WorkUnits: t.add(tariffTiles(d), test, plan.charge), Digits: plan.hi, HeapBytes: heap})
 	}
 	return finishCost(&t, worst)
 }
@@ -975,7 +977,7 @@ func EstimatePow(x Shape, n int32, ctx arith.ContextSpec) (Cost, error) {
 	reciprocal := n < 0
 	var t costTally
 	top := t.mul(m, d)
-	work, heap := digitLimbs(d), uint64(0)
+	work, heap := tariffTiles(d), uint64(0)
 	for w := p + 1 + powGuard(m); w < top && !t.overflow; w = t.mul(w, 2) {
 		level, ok := powLevelCharge(w, m, p, reciprocal)
 		limbs := powLevelLimbs(w, p, reciprocal)

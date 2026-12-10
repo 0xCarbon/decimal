@@ -413,9 +413,9 @@ func TestDisplayEngineeringNumericAndImmutable(t *testing.T) {
 			}
 		}
 	}
-	limbs := []uint32{123456789, 123456789, 123456789, 123456789, 123456789}
-	d := slowDecimal(&slowCoefficient{limbs: limbs}, -2, true)
-	before := append([]uint32(nil), limbs...)
+	limbs := []uint64{123456789_123456789, 123456789_123456789, 123456789}
+	d := makeSlowDecimal(limbs, -2, true)
+	before := append([]uint64(nil), limbs...)
 	for _, call := range []func() (string, error){d.Engineering, func() (string, error) { return d.Fixed(2, TiesToEven) }, func() (string, error) { return d.Scientific(20, TiesToEven) }} {
 		if _, err := call(); err != nil {
 			t.Fatal(err)
@@ -763,7 +763,7 @@ func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 	if slow.slow == nil {
 		t.Fatal("slow-band witness is inline")
 	}
-	limbs, text := append([]uint32(nil), slow.slow.limbs...), slow.String()
+	limbs, text := append([]uint64(nil), slow.slowLimbs()...), slow.String()
 	for _, call := range []func() (string, error){
 		func() (string, error) { return slow.Fixed(2, TiesToEven) },
 		func() (string, error) { return slow.Scientific(3, TiesToEven) },
@@ -777,7 +777,7 @@ func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 	if got, _ := slow.Fixed(2, TiesToEven); got != "1.23" {
 		t.Fatalf("slow Fixed(2) = %q, want 1.23", got)
 	}
-	if !reflect.DeepEqual(slow.slow.limbs, limbs) || slow.String() != text {
+	if !reflect.DeepEqual(slow.slowLimbs(), limbs) || slow.String() != text {
 		t.Fatal("display mutated the slow-band value")
 	}
 }

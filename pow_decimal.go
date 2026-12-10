@@ -64,7 +64,7 @@ func (ev *evaluator) powDecimal(x, y Decimal, ctx Context, op string) (Decimal, 
 	neg := x.negative() && e.odd
 	p := uint64(ctx.precision)
 	v := coefficientViewOf(x)
-	ar := ev.arena(2*uint64(v.count) + 2)
+	ar := ev.arena(4*uint64(v.count) + 2)
 	defer ev.release(&ar)
 	base := ev.factorBase(&ar, x)
 	r := ev.powRational(&base, y, e)
@@ -293,17 +293,16 @@ func (ev *evaluator) classifyExponent(y Decimal) powExponent {
 
 // coefficientValuation is min(v_p(C/10^tz), limit) from an admitted copy.
 func (ev *evaluator) coefficientValuation(v *coefficientView, tz uint64, p, limit uint64) uint64 {
-	ar := ev.arena(2*uint64(v.count) + 2)
+	n9 := 2 * v.count
+	ar := ev.arena(2*uint64(n9) + 2)
 	defer ev.release(&ar)
-	buf, tmp := ev.take(&ar, v.count+1), ev.take(&ar, v.count+1)
-	if !ev.ok() || !ev.charge(2*uint64(v.count)) {
+	buf, tmp := ev.take(&ar, n9+1), ev.take(&ar, n9+1)
+	if !ev.ok() || !ev.charge(2*uint64(n9)) {
 		return 0
 	}
-	for i := range v.count {
-		buf[i] = v.limb(i)
-	}
-	shiftRightDigits(buf[:v.count], tz)
-	_, n := ev.valuation(trimLimbs(buf[:v.count]), tmp, p, limit)
+	used := evalUnpackView(buf, v)
+	evalShiftRightDigits(buf[:used], tz)
+	_, n := ev.valuation(evalTrimLimbs(buf[:used]), tmp, p, limit)
 	return n
 }
 
@@ -328,7 +327,7 @@ func (ev *evaluator) valuation(n, tmp []uint32, p, limit uint64) ([]uint32, uint
 		}
 		var r uint64
 		for i := len(n) - 1; i >= 0; i-- {
-			cur := r*decimalLimbBase + uint64(n[i])
+			cur := r*evalLimbBase + uint64(n[i])
 			tmp[i], r = uint32(cur/d), cur%d
 		}
 		if r != 0 {
@@ -338,7 +337,7 @@ func (ev *evaluator) valuation(n, tmp []uint32, p, limit uint64) ([]uint32, uint
 			d, step = p, 1
 			continue
 		}
-		n, tmp = trimLimbs(tmp[:len(n)]), n[:cap(n)]
+		n, tmp = evalTrimLimbs(tmp[:len(n)]), n[:cap(n)]
 		count += step
 	}
 	return n, count
@@ -352,16 +351,15 @@ type powBase struct {
 
 func (ev *evaluator) factorBase(ar *evalArena, x Decimal) powBase {
 	v := coefficientViewOf(x)
-	buf, tmp := ev.take(ar, v.count+1), ev.take(ar, v.count+1)
-	if !ev.ok() || !ev.charge(3*uint64(v.count)) {
+	n9 := 2 * v.count
+	buf, tmp := ev.take(ar, n9+1), ev.take(ar, n9+1)
+	if !ev.ok() || !ev.charge(3*uint64(n9)) {
 		return powBase{}
 	}
 	tz := countTrailingZeros(&v)
-	for i := range v.count {
-		buf[i] = v.limb(i)
-	}
-	shiftRightDigits(buf[:v.count], tz)
-	c := trimLimbs(buf[:v.count])
+	used := evalUnpackView(buf, &v)
+	evalShiftRightDigits(buf[:used], tz)
+	c := evalTrimLimbs(buf[:used])
 	var s2, s5 uint64
 	switch last := c[0] % 10; {
 	case last%2 == 0:
@@ -456,7 +454,7 @@ func (ev *evaluator) exponentNumerator(y Decimal, n uint64) (int64, bool) {
 	if int64(digits)+int64(y.exponent()) > 19 {
 		return 0, false // |y| ≥ 10^19 > 2^63
 	}
-	L := v.count + 2
+	L := 2*v.count + 2
 	ar := ev.arena(uint64(3 * (L + 4)))
 	defer ev.release(&ar)
 	yb, pb := ev.take(&ar, L+4), ev.take(&ar, 2*(L+4))
@@ -543,7 +541,7 @@ func (ev *evaluator) powExact(root []uint32, r powValue, neg bool, ideal int64, 
 	if ctx.precision != 0 {
 		// Restore only the zeros that fit the precision; a noninteger
 		// cohort above MaxInt32 either fits entirely or rounds.
-		p, d := uint64(ctx.precision), limbsDigits(s)
+		p, d := uint64(ctx.precision), evalLimbsDigits(s)
 		room := p - min(p, d)
 		if cohort {
 			pad = min(pad, room)
@@ -588,16 +586,16 @@ func (ev *evaluator) shiftLeftDigits(s []uint32, k uint64) []uint32 {
 	}
 	full := s[:n+1]
 	clear(full[len(s):])
-	f := uint64(decimalPowers[part])
+	f := uint64(evalPowers[part])
 	// From the top down every source limb is read before its slot is
 	// rewritten; a shifted limb's high and low parts occupy disjoint digits.
 	for i, v := range slices.Backward(s) {
 		v := uint64(v) * f
-		full[i+whole+1] += uint32(v / decimalLimbBase)
-		full[i+whole] = uint32(v % decimalLimbBase)
+		full[i+whole+1] += uint32(v / evalLimbBase)
+		full[i+whole] = uint32(v % evalLimbBase)
 	}
 	clear(full[:whole])
-	return trimLimbs(full[:n])
+	return evalTrimLimbs(full[:n])
 }
 
 // intProduct returns S = root^m·2^e2·5^e5 in an admitted arena whose final
@@ -605,7 +603,7 @@ func (ev *evaluator) shiftLeftDigits(s []uint32, k uint64) []uint32 {
 func (ev *evaluator) intProduct(root []uint32, m, e2, e5, pad uint64) (evalArena, []uint32) {
 	// Digits: m·digits(root) + e2·log10 2 + e5·log10 5 + 2, checked.
 	var tally tariff.Tally
-	rootDigits := limbsDigits(root)
+	rootDigits := evalLimbsDigits(root)
 	d := tally.Add(tally.Mul(m, rootDigits), e2/3+1, tally.Mul(e5, 7)/10+1, 2)
 	padded := tally.Add2(d, pad)
 	if tally.Overflow || padded > 1<<50 {
@@ -689,7 +687,7 @@ func (ev *evaluator) intRoot(c []uint32, k uint64) ([]uint32, bool) {
 		return nil, false
 	}
 	var kb [3]uint32
-	digits := limbsDigits(c)
+	digits := evalLimbsDigits(c)
 	start := int64((digits + k - 1) / k)
 	x := ev.scale(xb, evalOne(rb), start)
 	for ev.ok() {
@@ -729,7 +727,7 @@ func (ev *evaluator) intRoot(c []uint32, k uint64) ([]uint32, bool) {
 		out[int(x.e)+i] = x.m[i]
 	}
 	ev.release(&ar)
-	return trimLimbs(out[:x.top()]), true
+	return evalTrimLimbs(out[:x.top()]), true
 }
 
 // evalFloor truncates a nonnegative endpoint to an integer.

@@ -906,8 +906,9 @@ func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
 		}
 	}
 	walk(reflect.TypeFor[decimal.Decimal](), "Decimal")
-	if !seen[reflect.TypeFor[[]uint32]()] || !seen[reflect.TypeFor[uint64]()] {
-		t.Fatalf("the walk did not reach the inline words and the limb slice: %v", seen)
+	hasSlow := seen[reflect.TypeFor[*uint64]()] || seen[reflect.TypeFor[[]uint64]()]
+	if !hasSlow || !seen[reflect.TypeFor[uint64]()] {
+		t.Fatalf("the walk did not reach the inline words and the slow limb backing: %v", seen)
 	}
 
 	files, err := filepath.Glob("*.go")

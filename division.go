@@ -6,6 +6,8 @@ import (
 	"math"
 	"math/bits"
 
+	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
@@ -213,9 +215,10 @@ func checkedSum(values ...uint64) (uint64, bool) {
 }
 
 // divScratch sizes the numerator (with Knuth's extra limb), divisor and
-// quotient (with a carry limb for rounding) buffers of a divDivide plan.
+// quotient (with a carry limb for rounding) buffers of a divDivide plan
+// in physical base-10^18 limbs.
 func (s *divSource) divScratch(p divPlan) (num, den, quot uint64) {
-	tn, n := 1+(p.dn-1)/9, 1+(s.dy-1)/9
+	tn, n := digitLimbs(p.dn), digitLimbs(s.dy)
 	// The numerator buffer also holds the doubled remainder (n+1 limbs).
 	num, den = max(tn, n)+1, n
 	if tn >= n {
@@ -229,9 +232,8 @@ func (s *divSource) divScratch(p divPlan) (num, den, quot uint64) {
 const divStackLimbs = 48
 
 // divDigits computes R = trunc(|x/y| / 10^t) into quot and returns the used
-// quotient limbs and the half class of the discarded part. scratch must hold
-// the plan's numerator and divisor limbs.
-func (s *divSource) divDigits(p divPlan, num, den, quot []uint32, c *divCount) ([]uint32, divHalf) {
+// quotient limbs and the half class of the discarded part.
+func (s *divSource) divDigits(p divPlan, num, den, quot []uint64, c *divCount) ([]uint64, divHalf) {
 	switch p.path {
 	case divTiny:
 		c.add(1)
@@ -243,11 +245,18 @@ func (s *divSource) divDigits(p divPlan, num, den, quot []uint32, c *divCount) (
 	}
 	un := s.buildNumerator(p, num, c)
 	vn := s.y.count
-	for i := range vn {
-		den[i] = s.y.limb(i)
-	}
 	c.add(s.dy)
-	q, remZero := divideLimbs(num[:max(un, vn)+1], un, den[:vn], quot, c)
+	var q []uint64
+	var remZero bool
+	if p.dn < s.dy {
+		q = quot[:0]
+		remZero = un == 0 || (un == 1 && num[0] == 0)
+	} else {
+		for i := range vn {
+			den[i] = s.y.limb(i)
+		}
+		q, remZero = divideLimbs(num[:max(un, vn)+1], un, den[:vn], quot, c)
+	}
 	if p.k >= 0 {
 		// Compare twice the remainder (now in num[:vn]) with Cy.
 		return q, doubleCompare(num[:vn+1], vn, &s.y, remZero)
@@ -308,40 +317,48 @@ func (s *divSource) lowClass(k int64, dIsOne, hremNonzero bool) divHalf {
 
 // buildNumerator writes Cx·10^k (k >= 0) or trunc(Cx/10^-k) into num and
 // returns its limb count; num[count] is zero for Algorithm D.
-func (s *divSource) buildNumerator(p divPlan, num []uint32, c *divCount) int {
+func (s *divSource) buildNumerator(p divPlan, num []uint64, c *divCount) int {
 	clear(num)
 	if p.k >= 0 {
 		k := uint64(p.k)
-		whole, part := k/9, k%9
-		factor := uint64(decimalPowers[part])
+		whole, part := k/decimalLimbDigits, int(k%decimalLimbDigits)
+		if part == 0 {
+			for i := range s.x.count {
+				num[uint64(i)+whole] = s.x.limb(i)
+			}
+			c.add(p.reads)
+			return int(uint64(s.x.count) + whole)
+		}
+		factor := pow10Words[part]
 		var carry uint64
 		for i := range s.x.count {
-			v := uint64(s.x.limb(i))*factor + carry
-			num[uint64(i)+whole] = uint32(v % decimalLimbBase)
-			carry = v / decimalLimbBase
+			pHi, pLo := bits.Mul64(s.x.limb(i), factor)
+			var c0 uint64
+			pLo, c0 = bits.Add64(pLo, carry, 0)
+			pHi += c0
+			carry, num[uint64(i)+whole] = limbs.DivBase128(pHi, pLo)
 		}
 		top := uint64(s.x.count) + whole
 		if carry != 0 {
-			num[top] = uint32(carry)
+			num[top] = carry
 			top++
 		}
 		c.add(p.reads)
 		return int(top)
 	}
 	j := uint64(-p.k)
-	whole, part := int(j/9), j%9
+	whole, part := int(j/decimalLimbDigits), int(j%decimalLimbDigits)
 	xs := s.x.limbs()
 	n := 0
 	if whole < len(xs) {
 		if part == 0 {
 			n = copy(num, xs[whole:])
 		} else {
-			scale := uint64(decimalPowers[9-part])
-			prevHi := uint32((uint64(xs[whole]) * scale) / decimalLimbBase)
+			scale := pow10Words[decimalLimbDigits-part]
+			prevHi, _ := divPow10Word(xs[whole], part)
 			for i := whole + 1; i < len(xs); i++ {
-				prod := uint64(xs[i]) * scale
-				hi := uint32(prod / decimalLimbBase)
-				lo := uint32(prod - uint64(hi)*decimalLimbBase)
+				pHi, pLo := bits.Mul64(xs[i], scale)
+				hi, lo := limbs.DivBase128(pHi, pLo)
 				num[n] = prevHi + lo
 				n++
 				prevHi = hi
@@ -357,150 +374,41 @@ func (s *divSource) buildNumerator(p divPlan, num []uint32, c *divCount) int {
 	return n
 }
 
-// divideLimbs runs Knuth Algorithm D in base 10^9. u holds un numerator
-// limbs plus one zero limb; v is the divisor with a nonzero top limb. The
-// quotient is written into q and returned trimmed; the remainder is left in
-// u[:len(v)] and remZero reports whether it is zero.
-func divideLimbs(u []uint32, un int, v []uint32, q []uint32, c *divCount) ([]uint32, bool) {
-	vn := len(v)
-	clear(q)
-	if un < vn {
-		// Quotient zero; the remainder is the numerator itself.
-		zero := true
-		for i := range un {
-			zero = zero && u[i] == 0
-		}
-		for i := un; i < vn+1 && i < len(u); i++ {
-			u[i] = 0
-		}
-		return q[:0], zero
-	}
-	if vn == 1 {
-		d := uint64(v[0])
-		var r uint64
-		for i := un - 1; i >= 0; i-- {
-			cur := r*decimalLimbBase + uint64(u[i])
-			q[i] = uint32(cur / d)
-			r = cur % d
-			c.add(1)
-		}
-		clear(u)
-		u[0] = uint32(r)
-		return trimLimbs(q[:un]), r == 0
-	}
-	// Normalize so the divisor's top limb is at least base/2.
-	norm := decimalLimbBase / (uint64(v[vn-1]) + 1)
-	if norm > 1 {
-		var carry uint64
-		for i := range un {
-			t := uint64(u[i])*norm + carry
-			u[i] = uint32(t % decimalLimbBase)
-			carry = t / decimalLimbBase
-		}
-		u[un] = uint32(carry)
-		carry = 0
-		for i := range vn {
-			t := uint64(v[i])*norm + carry
-			v[i] = uint32(t % decimalLimbBase)
-			carry = t / decimalLimbBase
-		}
-	} else {
-		u[un] = 0
-	}
-	c.add(uint64(un + 1 + vn))
-	top, second := uint64(v[vn-1]), uint64(v[vn-2])
-	for j := un - vn; j >= 0; j-- {
-		num := uint64(u[j+vn])*decimalLimbBase + uint64(u[j+vn-1])
-		qhat, rhat := num/top, num%top
-		for qhat >= decimalLimbBase || qhat*second > rhat*decimalLimbBase+uint64(u[j+vn-2]) {
-			qhat--
-			rhat += top
-			if rhat >= decimalLimbBase {
-				break
+// divideLimbs runs Knuth Algorithm D in base 10^18 via core/limbs.DivMod.
+func divideLimbs(u []uint64, un int, v []uint64, q []uint64, c *divCount) ([]uint64, bool) {
+	if c != nil {
+		vn := len(v)
+		if un >= vn {
+			if vn == 1 {
+				c.add(uint64(un))
+			} else {
+				c.add(uint64(un+1+vn) + uint64(un-vn+1)*uint64(vn+1) + uint64(2*vn))
 			}
 		}
-		var carry uint64
-		var borrow int64
-		for i := range vn {
-			prod := qhat*uint64(v[i]) + carry
-			carry = prod / decimalLimbBase
-			t := int64(u[i+j]) - int64(prod%decimalLimbBase) - borrow
-			borrow = 0
-			if t < 0 {
-				t += int64(decimalLimbBase)
-				borrow = 1
-			}
-			u[i+j] = uint32(t)
-		}
-		t := int64(u[j+vn]) - int64(carry) - borrow
-		c.add(uint64(vn + 1))
-		if t < 0 {
-			qhat--
-			var sum uint64
-			for i := range vn {
-				s := uint64(u[i+j]) + uint64(v[i]) + sum
-				u[i+j] = uint32(s % decimalLimbBase)
-				sum = s / decimalLimbBase
-			}
-			t += int64(sum)
-			c.add(uint64(vn + 1))
-		}
-		u[j+vn] = uint32(t)
-		q[j] = uint32(qhat)
 	}
-	// Unnormalize the remainder in u[:vn].
-	zero := true
-	if norm > 1 {
-		var r uint64
-		for i := vn - 1; i >= 0; i-- {
-			cur := r*decimalLimbBase + uint64(u[i])
-			u[i] = uint32(cur / norm)
-			r = cur % norm
-		}
-		// Restore the caller's divisor limbs for the class comparison.
-		r = 0
-		for i := vn - 1; i >= 0; i-- {
-			cur := r*decimalLimbBase + uint64(v[i])
-			v[i] = uint32(cur / norm)
-			r = cur % norm
-		}
-		c.add(uint64(2 * vn))
-	}
-	for i := range vn {
-		zero = zero && u[i] == 0
-	}
-	for i := vn; i < len(u); i++ {
-		u[i] = 0
-	}
-	return trimLimbs(q[:un-vn+1]), zero
+	return limbs.DivMod(u, un, v, q)
 }
 
-func trimLimbs(limbs []uint32) []uint32 {
-	for len(limbs) > 0 && limbs[len(limbs)-1] == 0 {
-		limbs = limbs[:len(limbs)-1]
-	}
-	return limbs
+func trimLimbs(s []uint64) []uint64 {
+	return limbs.Trim(s)
 }
 
-// doubleCompare doubles the remainder r[:vn] in place (r has one spare limb)
-// and classifies it against y: below, exactly half or above; a zero
-// remainder is exact.
-func doubleCompare(r []uint32, vn int, y *coefficientView, remZero bool) divHalf {
+func doubleCompare(r []uint64, vn int, y *coefficientView, remZero bool) divHalf {
 	if remZero {
 		return divExactClass
 	}
 	var carry uint64
 	for i := range vn {
-		t := uint64(r[i])*2 + carry
+		t := r[i]*2 + carry
 		if t >= decimalLimbBase {
 			t -= decimalLimbBase
 			carry = 1
 		} else {
 			carry = 0
 		}
-		r[i] = uint32(t)
+		r[i] = t
 	}
-	r[vn] = uint32(carry)
+	r[vn] = carry
 	switch compareLimbs(r[:vn+1], y) {
 	case -1:
 		return divBelow
@@ -511,11 +419,9 @@ func doubleCompare(r []uint32, vn int, y *coefficientView, remZero bool) divHalf
 	}
 }
 
-// incrementCompareEqual adds one to the doubled remainder and reports
-// whether it then equals y (the D = 1 case).
-func incrementCompareEqual(r []uint32, vn int, y *coefficientView) bool {
+func incrementCompareEqual(r []uint64, vn int, y *coefficientView) bool {
 	for i := 0; i <= vn; i++ {
-		if r[i]++; uint64(r[i]) < decimalLimbBase {
+		if r[i]++; r[i] < decimalLimbBase {
 			break
 		}
 		r[i] = 0
@@ -523,8 +429,7 @@ func incrementCompareEqual(r []uint32, vn int, y *coefficientView) bool {
 	return compareLimbs(r[:vn+1], y) == 0
 }
 
-// compareLimbs compares little-endian limbs a with the coefficient y.
-func compareLimbs(a []uint32, y *coefficientView) int {
+func compareLimbs(a []uint64, y *coefficientView) int {
 	a = trimLimbs(a)
 	if len(a) != y.count {
 		if len(a) < y.count {
@@ -545,16 +450,14 @@ func compareLimbs(a []uint32, y *coefficientView) int {
 	return 0
 }
 
-func limbsDigits(limbs []uint32) uint64 {
-	if len(limbs) == 0 {
+func limbsDigits(s []uint64) uint64 {
+	if len(s) == 0 {
 		return 0
 	}
-	return uint64(len(limbs)-1)*9 + uint64(limbDigits(limbs[len(limbs)-1]))
+	return uint64(len(s)-1)*decimalLimbDigits + uint64(limbDigits(s[len(s)-1]))
 }
 
-// dropDigits divides R by 10^n in place, folding the removed digits into
-// the half class of the previously discarded part.
-func dropDigits(r []uint32, class divHalf, n uint64) ([]uint32, divHalf) {
+func dropDigits(r []uint64, class divHalf, n uint64) ([]uint64, divHalf) {
 	if n == 0 {
 		return r, class
 	}
@@ -584,84 +487,28 @@ func dropDigits(r []uint32, class divHalf, n uint64) ([]uint32, divHalf) {
 	}
 }
 
-// shiftRightDigits divides little-endian limbs by 10^n in place using
-// constant /1e9 division instead of variable DIVQ.
-func shiftRightDigits(r []uint32, n uint64) {
-	if n == 0 || len(r) == 0 {
-		return
-	}
-	whole, part := int(n/9), n%9
-	if whole >= len(r) {
-		clear(r)
-		return
-	}
-	kept := len(r) - whole
-	if part == 0 {
-		copy(r[:kept], r[whole:])
-		clear(r[kept:])
-		return
-	}
-	scale := uint64(decimalPowers[9-part])
-	prevHi := uint32((uint64(r[whole]) * scale) / decimalLimbBase)
-	for i := range kept - 1 {
-		p := uint64(r[whole+i+1]) * scale
-		hi := uint32(p / decimalLimbBase)
-		lo := uint32(p - uint64(hi)*decimalLimbBase)
-		r[i] = prevHi + lo
-		prevHi = hi
-	}
-	r[kept-1] = prevHi
-	clear(r[kept:])
+func shiftRightDigits(r []uint64, n uint64) {
+	limbs.ShiftRightDigits(r, n)
 }
 
-// trailingZeroDigits counts trailing decimal zeros of nonzero limbs.
-func trailingZeroDigits(r []uint32) uint64 {
+func trailingZeroDigits(r []uint64) uint64 {
 	var z uint64
 	for _, limb := range r {
 		if limb == 0 {
-			z += 9
+			z += decimalLimbDigits
 			continue
 		}
-		if limb&1 == 0 {
-			if limb%10000 == 0 {
-				limb, z = limb/10000, z+4
-				if limb%10000 == 0 {
-					return z + 4
-				}
-			}
-			if limb%100 == 0 {
-				limb, z = limb/100, z+2
-			}
-			if limb%10 == 0 {
-				z++
-			}
-		}
+		z += uint64(arith.TrailingZeros10Word(limb))
 		break
 	}
 	return z
 }
 
-// incrementLimbs adds one; r must have a spare zero limb beyond its length.
-func incrementLimbs(r []uint32) []uint32 {
-	full := r[:cap(r)]
-	carry := uint64(1)
-	for i := 0; carry != 0; i++ {
-		t := uint64(full[i]) + carry
-		full[i] = uint32(t % decimalLimbBase)
-		carry = t / decimalLimbBase
-		if i >= len(r) {
-			r = full[:i+1]
-		}
-	}
-	return r
+func incrementLimbs(r []uint64) []uint64 {
+	return limbs.Increment(r)
 }
 
-// divScratchBuffers slices the scratch for a plan from the caller's stack
-// array when it fits, after physical admission of the heap plan.
-// resultDigits bounds the planned final coefficient length. Returning the
-// slices, instead of storing them beside the array, keeps the caller's
-// array on its stack.
-func divScratchBuffers(stack *[divStackLimbs]uint32, s *divSource, p divPlan, resultDigits uint64) (num, den, quot []uint32, ok bool) {
+func divScratchBuffers(stack *[divStackLimbs]uint64, s *divSource, p divPlan, resultDigits uint64) (num, den, quot []uint64, ok bool) {
 	n, d, q := uint64(0), uint64(0), uint64(2)
 	if p.path == divDivide {
 		n, d, q = s.divScratch(p)
@@ -670,38 +517,31 @@ func divScratchBuffers(stack *[divStackLimbs]uint32, s *divSource, p divPlan, re
 	if !ok || !divAdmitted(total, resultDigits) {
 		return nil, nil, nil, false
 	}
-	var buf []uint32
+	var buf []uint64
 	if total <= divStackLimbs {
 		buf = stack[:total]
 	} else {
-		buf = make([]uint32, total)
+		buf = make([]uint64, total)
 	}
 	return buf[:n], buf[n : n+d], buf[n+d : total], true
 }
 
-// divAdmitted checks the combined live bytes of heap scratch and the result
-// coefficient against the target's addressability.
 func divAdmitted(scratchLimbs, resultDigits uint64) bool {
 	return divAdmittedLive(scratchLimbs, resultDigits, 0)
 }
 
-// divScratchHeap checks one arena independently before the combined live
-// admission. A caller with a larger stack (Pow) supplies its actual limit.
-func divScratchHeap(limbs, stackLimit uint64) (uint64, bool) {
-	if limbs <= stackLimit {
+func divScratchHeap(count, stackLimit uint64) (uint64, bool) {
+	if count <= stackLimit {
 		return 0, true
 	}
 	rt := tariff.RuntimeTarget()
-	if rt.MaxObjectBytes == 0 || limbs > uint64(math.MaxInt)/4 {
+	if rt.MaxObjectBytes == 0 || count > uint64(math.MaxInt)/8 {
 		return 0, false
 	}
-	bytes, ok := tariff.RoundPage(limbs * 4)
+	bytes, ok := tariff.RoundPage(count * 8)
 	return bytes, ok && bytes <= rt.MaxObjectBytes
 }
 
-// divAdmittedLive also includes a caller's independently checked live heap
-// arenas. Splitting Pow's power and division arenas must not bypass the
-// aggregate addressability limit.
 func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
 	rt := tariff.RuntimeTarget()
 	if rt.MaxObjectBytes == 0 {
@@ -713,11 +553,11 @@ func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
 	}
 	var resultBytes uint64
 	if resultDigits > 38 {
-		limbs := 1 + (resultDigits-1)/9
-		if limbs > uint64(math.MaxInt)/4 {
+		count := digitLimbs(resultDigits)
+		if count > maxPhysicalLimbs {
 			return false
 		}
-		resultBytes, ok = tariff.RoundPage(limbs*4 + 64)
+		resultBytes, ok = tariff.RoundPage(count * 8)
 		if !ok || resultBytes > rt.MaxObjectBytes {
 			return false
 		}
@@ -726,9 +566,8 @@ func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
 	return ok && total <= rt.MaxAddressBytes
 }
 
-// divOutcome carries a finished coefficient to publication.
 type divOutcome struct {
-	r        []uint32
+	r        []uint64
 	exponent int64
 	events   Conditions
 }
@@ -815,9 +654,9 @@ func (d Decimal) divUnlimitedLimbs(other Decimal, budget limits, op string) (Dec
 	if err := budget.checkWork(op, p.charge, true); err != nil {
 		return Decimal{}, 0, err
 	}
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	if total := s.scratchTotal(p); total > divStackLimbs {
-		if err := budget.checkAlloc(op, total*4); err != nil {
+		if err := budget.checkAlloc(op, total*8); err != nil {
 			return Decimal{}, 0, err
 		}
 	}
@@ -837,7 +676,7 @@ func (d Decimal) divUnlimitedLimbs(other Decimal, budget limits, op string) (Dec
 // up to maxStrip trailing zeros toward the ideal exponent. It is shared by
 // every exact source; each source refuses a non-terminating value with
 // its own remedy message before calling it.
-func finishExact(r []uint32, t int64, maxStrip uint64, negative bool, charge uint64, budget limits, op string) (Decimal, error) {
+func finishExact(r []uint64, t int64, maxStrip uint64, negative bool, charge uint64, budget limits, op string) (Decimal, error) {
 	z := min(trailingZeroDigits(r), maxStrip)
 	shiftRightDigits(r, z)
 	return divPublish(divOutcome{r: r, exponent: t + int64(z)}, negative, charge, budget, op)
@@ -860,7 +699,7 @@ func (d Decimal) divToExponent(other Decimal, target int32, mode RoundingMode, b
 
 // divToExponentLimbs is the general DivToExponent path.
 func (d Decimal) divToExponentLimbs(other Decimal, target int32, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	o, events, charge, err := d.divToExponentRound(&stack, other, target, mode, budget, op)
 	if err != nil {
 		return Decimal{}, 0, err
@@ -878,7 +717,7 @@ func (d Decimal) divToExponentLimbs(other Decimal, target int32, mode RoundingMo
 // dividend gives an empty coefficient (RoundToMultiple reuses it).
 // The coefficient may alias the caller's stack, which keeps small
 // quotients off the heap.
-func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint32, other Decimal, target int32, mode RoundingMode, budget limits, op string) (divOutcome, Conditions, uint64, error) {
+func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint64, other Decimal, target int32, mode RoundingMode, budget limits, op string) (divOutcome, Conditions, uint64, error) {
 	if mode > Exact {
 		_, _, err := quantizeInvalidMode(op)
 		return divOutcome{}, 0, 0, err
@@ -908,7 +747,7 @@ func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint32, other Decimal,
 		}
 	}
 	if total := s.scratchTotal(p); total > divStackLimbs {
-		if err := budget.checkAlloc(op, total*4); err != nil {
+		if err := budget.checkAlloc(op, total*8); err != nil {
 			return divOutcome{}, 0, 0, err
 		}
 	}
@@ -924,7 +763,7 @@ func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint32, other Decimal,
 // finishToExponent rounds a truncated coefficient R with its half class
 // once at exactly exponent t under mode. r must have a
 // spare zero limb beyond its length for the rounding carry.
-func finishToExponent(r []uint32, class divHalf, t, ideal int64, negative bool, mode RoundingMode, charge uint64, budget limits, op string) (Decimal, Conditions, error) {
+func finishToExponent(r []uint64, class divHalf, t, ideal int64, negative bool, mode RoundingMode, charge uint64, budget limits, op string) (Decimal, Conditions, error) {
 	o, events, err := roundToExponent(r, class, t, ideal, negative, mode, op)
 	if err != nil {
 		return Decimal{}, 0, err
@@ -937,7 +776,7 @@ func finishToExponent(r []uint32, class divHalf, t, ideal int64, negative bool, 
 }
 
 // roundToExponent is finishToExponent before publication.
-func roundToExponent(r []uint32, class divHalf, t, ideal int64, negative bool, mode RoundingMode, op string) (divOutcome, Conditions, error) {
+func roundToExponent(r []uint64, class divHalf, t, ideal int64, negative bool, mode RoundingMode, op string) (divOutcome, Conditions, error) {
 	inexact := class != divExactClass
 	if mode == Exact && inexact {
 		_, _, err := contextExactRefusal(op)
@@ -952,7 +791,7 @@ func roundToExponent(r []uint32, class divHalf, t, ideal int64, negative bool, m
 	guard, sticky := class.guardSticky()
 	var low uint32
 	if len(r) > 0 {
-		low = r[0] % 10
+		low = uint32(r[0] & 1)
 	}
 	up := contextRoundUp(mode, negative, guard, sticky, low)
 	if inexact {
@@ -1065,7 +904,7 @@ func (s *divSource) tryExactContext(p divPlan, target, etiny int64, ctx *Context
 	if !divAdmittedLive(s.scratchTotal(p), bound, liveBytes) {
 		return Decimal{}, 0, nil, false
 	}
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	num, den, quot, ok := divScratchBuffers(&stack, s, p, bound)
 	if !ok {
 		return Decimal{}, 0, nil, false
@@ -1093,7 +932,7 @@ func (s *divSource) contextQuotient(p divPlan, target, etiny int64, ctx *Context
 		return Decimal{}, 0, err
 	}
 	if trial, t, ok := s.exactProbe(p, target); probe && ok {
-		if total := s.scratchTotal(trial); total <= divStackLimbs || budget.checkAlloc(op, total*4) == nil {
+		if total := s.scratchTotal(trial); total <= divStackLimbs || budget.checkAlloc(op, total*8) == nil {
 			if v, c, err, done := s.tryExactContext(trial, t, etiny, ctx, charge, budget, op, cnt, liveBytes); done {
 				return v, c, err
 			}
@@ -1101,14 +940,14 @@ func (s *divSource) contextQuotient(p divPlan, target, etiny int64, ctx *Context
 	}
 	bound := uint64(ctx.precision) + 1
 	if total := s.scratchTotal(p); total > divStackLimbs {
-		if err := budget.checkAlloc(op, total*4); err != nil {
+		if err := budget.checkAlloc(op, total*8); err != nil {
 			return Decimal{}, 0, err
 		}
 	}
 	if !divAdmittedLive(s.scratchTotal(p), bound, liveBytes) {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	num, den, quot, ok := divScratchBuffers(&stack, s, p, bound)
 	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
@@ -1122,7 +961,7 @@ func (s *divSource) contextQuotient(p divPlan, target, etiny int64, ctx *Context
 // exact R′ of fewer than p digits from an exact-first source, published at
 // t′) once to the context precision with guards, conditions and traps.
 // r must have a spare zero limb for the rounding carry.
-func finishContext(r []uint32, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context, charge uint64, budget limits, op string) (Decimal, Conditions, error) {
+func finishContext(r []uint64, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context, charge uint64, budget limits, op string) (Decimal, Conditions, error) {
 	out, verdict := roundContext(r, class, tPrime, etiny, ideal, negative, ctx)
 	switch verdict {
 	case contextOverflows:
@@ -1153,7 +992,7 @@ const (
 // of a truncated prefix and class: it rounds once in the context's mode,
 // applies guards and returns the coefficient, exponent and conditions to
 // publish, or the overflow or Exact refusal that replaces publication.
-func roundContext(r []uint32, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context) (divOutcome, contextVerdict) {
+func roundContext(r []uint64, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context) (divOutcome, contextVerdict) {
 	precision := int64(ctx.precision)
 	// An empty R' means the value lies below 10^t' = 10^Etiny: tiny.
 	adjusted := tPrime + int64(limbsDigits(r)) - 1
@@ -1201,7 +1040,7 @@ func roundContext(r []uint32, class divHalf, tPrime, etiny, ideal int64, negativ
 	guard, sticky := class.guardSticky()
 	var low uint32
 	if len(r) > 0 {
-		low = r[0] % 10
+		low = uint32(r[0] & 1)
 	}
 	up := contextRoundUp(ctx.rounding, negative, guard, sticky, low)
 	if inexact {
@@ -1730,15 +1569,8 @@ func inlineDivContext(d, other Decimal, ctx *Context, maxDigits uint64, op strin
 	if result, conditions, err, ok := finishContextInline(q, class, tPrime, etiny, ideal, negative, ctx, maxDigits, op); ok {
 		return result, conditions, err, true
 	}
-	var buf [6]uint32
-	n := 0
-	for q != (uint128{}) {
-		var rem, digit uint64
-		q.hi, rem = bits.Div64(0, q.hi, decimalLimbBase)
-		q.lo, digit = bits.Div64(rem, q.lo, decimalLimbBase)
-		buf[n] = uint32(digit)
-		n++
-	}
+	var buf [4]uint64
+	n := wordLimbs((*[3]uint64)(buf[:3]), q.hi, q.lo)
 	result, conditions, err := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, ctx, 0, limits{MaxDigits: maxDigits}, op)
 	return result, conditions, err, true
 }

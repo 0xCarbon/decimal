@@ -26,7 +26,11 @@ var PortfolioFamilyVariants = map[string][]string{
 	"F5MapKey":     {"string1024", "hasher1024"},
 	"F6TightArith": {"add19", "mul19", "mulsmall", "div2dp", "divby4", "cmp19"},
 	"F7JSON":       {"plain", "quoted"},
-	"F8Database":   {"valuer-scan", "sqldecimal-compose", "null-roundtrip"},
+	"F8Database": {
+		"valuer-scan", "sqldecimal-compose", "null-roundtrip",
+		"fixed64-valuer-scan", "fixed64-null-roundtrip",
+		"fixed128-valuer-scan", "fixed128-null-roundtrip",
+	},
 	"F9Transcendentals": func() []string {
 		var out []string
 		for _, op := range F9Ops {
@@ -60,8 +64,14 @@ var PortfolioFamilyVariants = map[string][]string{
 	},
 	"F12GCBatch": {
 		"gc-slice-1m",
+		"gc-slice-fixed128-1m",
+		"gc-slice-fixed64-1m",
 		"sum-samescale-1k",
+		"sum-samescale-fixed64-1k",
+		"sum-samescale-fixed128-1k",
 		"sum-mixedscale-1k",
+		"sum-mixedscale-fixed64-1k",
+		"sum-mixedscale-fixed128-1k",
 	},
 }
 

@@ -19,9 +19,12 @@ import (
 // against an expanded dyadic point only when a rounding boundary falls
 // inside the enclosure. No math/big is involved.
 
-// binary64Limbs holds an exact dyadic expansion of at most 768 digits (86
-// base-10^9 limbs) plus a spare limb for the finisher's rounding carry.
-const binary64Limbs = 87
+// binary64Limbs holds an exact dyadic expansion of at most 768 digits (43
+// base-10^18 limbs) plus a spare limb for the finisher's rounding carry.
+const binary64Limbs = 44
+
+// binary64TariffLimbs is the 9-digit logical tile count for float64 work tariffs.
+const binary64TariffLimbs = 87
 
 // binary64Top is the index just above MaxFloat64 in the monotone bit order
 // of nonnegative doubles; its value is taken as 2^1024 (the +Inf pattern).
@@ -62,13 +65,13 @@ func binary64Passes(e int64) uint64 {
 // float64FiveSmall holds 5^0 through 5^12.
 var float64FiveSmall = [13]uint64{1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625}
 
-// expandDyadicPoint writes the same limbs as expandDyadic with one
+// expandDyadicPoint writes the exact base-10^18 limbs of m·2^e using one
 // multiplication of a tabulated 5^(13j) or 2^(29j) by the at most 86-bit
-// m·5^r or m·2^r, and reports the limb products it spent: at
-// most three per limb of the power, whatever the exponent, instead of a
-// pass per 13 or 29 powers. It serves −1075 ≤ e ≤ 1024, every point an
-// egress comparison meets.
-func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64, products uint64) {
+// m·5^r or m·2^r, and reports the base-10^9 limb products it spent: at
+// most three per limb of the power, whatever the exponent. It serves
+// −1075 ≤ e ≤ 1024, every point an egress comparison meets.
+func expandDyadicPoint(buf *[binary64Limbs]uint64, m uint64, e int64) (limbs []uint64, x int64, products uint64) {
+	const dyadicBase = 1_000_000_000
 	var power int64
 	var hi, lo uint64
 	if e < 0 {
@@ -81,14 +84,21 @@ func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []u
 		hi, lo = m>>(64-r), m<<r
 	}
 	start, end := tables.Float64DyadicRange(int(power))
-	var factor [3]uint64 // the small factor below 2^86 < 10^27
-	var limbs5 [5]uint32
-	nf := wordLimbs(&limbs5, hi, lo)
-	for i := range nf {
-		factor[i] = uint64(limbs5[i])
+	var factor [3]uint64 // the small factor below 2^86 < 10^27 in base 10^9
+	var w3 [3]uint64
+	nw := wordLimbs(&w3, hi, lo)
+	factor[0] = w3[0] % dyadicBase
+	factor[1] = w3[0] / dyadicBase
+	nf := 1
+	if nw > 1 {
+		factor[2] = w3[1]
+		nf = 3
+	} else if factor[1] != 0 {
+		nf = 2
 	}
 	// Each column sums at most three products below 10^18 plus a carry
 	// below 2^34, so it stays below 2^64.
+	var tmp [binary64TariffLimbs]uint32
 	width := end - start
 	n := width + nf
 	products = uint64(width * nf)
@@ -97,60 +107,68 @@ func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []u
 		v := uint64(tables.Float64DyadicLimb(start))
 		for k := range nf {
 			col := carry + v*factor[k]
-			carry = col / decimalLimbBase
-			buf[k] = uint32(col - carry*decimalLimbBase)
+			carry = col / dyadicBase
+			tmp[k] = uint32(col - carry*dyadicBase)
 		}
-		buf[nf] = uint32(carry)
+		tmp[nf] = uint32(carry)
 	} else {
 		switch nf {
 		case 1:
 			f0 := factor[0]
 			for i := range width {
 				col := carry + uint64(tables.Float64DyadicLimb(start+i))*f0
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
+				carry = col / dyadicBase
+				tmp[i] = uint32(col - carry*dyadicBase)
 			}
-			buf[width] = uint32(carry)
+			tmp[width] = uint32(carry)
 		case 2:
 			f0, f1 := factor[0], factor[1]
 			col := uint64(tables.Float64DyadicLimb(start)) * f0
-			carry = col / decimalLimbBase
-			buf[0] = uint32(col - carry*decimalLimbBase)
+			carry = col / dyadicBase
+			tmp[0] = uint32(col - carry*dyadicBase)
 			for i := 1; i < width; i++ {
 				col = carry + uint64(tables.Float64DyadicLimb(start+i))*f0 + uint64(tables.Float64DyadicLimb(start+i-1))*f1
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
+				carry = col / dyadicBase
+				tmp[i] = uint32(col - carry*dyadicBase)
 			}
 			col = carry + uint64(tables.Float64DyadicLimb(end-1))*f1
-			carry = col / decimalLimbBase
-			buf[width] = uint32(col - carry*decimalLimbBase)
-			buf[width+1] = uint32(carry)
+			carry = col / dyadicBase
+			tmp[width] = uint32(col - carry*dyadicBase)
+			tmp[width+1] = uint32(carry)
 		default: // nf == 3
 			f0, f1, f2 := factor[0], factor[1], factor[2]
 			col := uint64(tables.Float64DyadicLimb(start)) * f0
-			carry = col / decimalLimbBase
-			buf[0] = uint32(col - carry*decimalLimbBase)
+			carry = col / dyadicBase
+			tmp[0] = uint32(col - carry*dyadicBase)
 			col = carry + uint64(tables.Float64DyadicLimb(start+1))*f0 + uint64(tables.Float64DyadicLimb(start))*f1
-			carry = col / decimalLimbBase
-			buf[1] = uint32(col - carry*decimalLimbBase)
+			carry = col / dyadicBase
+			tmp[1] = uint32(col - carry*dyadicBase)
 			for i := 2; i < width; i++ {
 				col = carry + uint64(tables.Float64DyadicLimb(start+i))*f0 + uint64(tables.Float64DyadicLimb(start+i-1))*f1 + uint64(tables.Float64DyadicLimb(start+i-2))*f2
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
+				carry = col / dyadicBase
+				tmp[i] = uint32(col - carry*dyadicBase)
 			}
 			col = carry + uint64(tables.Float64DyadicLimb(end-1))*f1 + uint64(tables.Float64DyadicLimb(end-2))*f2
-			carry = col / decimalLimbBase
-			buf[width] = uint32(col - carry*decimalLimbBase)
+			carry = col / dyadicBase
+			tmp[width] = uint32(col - carry*dyadicBase)
 			col = carry + uint64(tables.Float64DyadicLimb(end-1))*f2
-			carry = col / decimalLimbBase
-			buf[width+1] = uint32(col - carry*decimalLimbBase)
-			buf[width+2] = uint32(carry)
+			carry = col / dyadicBase
+			tmp[width+1] = uint32(col - carry*dyadicBase)
+			tmp[width+2] = uint32(carry)
 		}
 	}
-	for n > 0 && buf[n-1] == 0 {
+	for n > 0 && tmp[n-1] == 0 {
 		n--
 	}
-	return buf[:n], x, products
+	packed := (n + 1) / 2
+	for i := range packed {
+		v := uint64(tmp[2*i])
+		if 2*i+1 < n {
+			v += uint64(tmp[2*i+1]) * dyadicBase
+		}
+		buf[i] = v
+	}
+	return buf[:packed], x, products
 }
 
 func float64Nonfinite(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0) }
@@ -233,7 +251,7 @@ func FromFloat64Exact(f float64) (Decimal, error) {
 	if m == 0 {
 		return Decimal{}, nil
 	}
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	x, exponent, _ := expandDyadicPoint(&buf, m, e)
 	return divPublish(divOutcome{r: x, exponent: exponent}, negative, 0, limits{}, op)
 }
@@ -356,14 +374,14 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 	if t < x {
 		pad = uint64(x - t)
 	}
-	charge, ok := arithmeticAdd(binary64Passes(e)*binary64Limbs, (pad+8)/9)
+	charge, ok := arithmeticAdd(binary64Passes(e)*binary64TariffLimbs, (pad+8)/9)
 	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
 	if err := budget.checkWork(op, charge, true); err != nil {
 		return Decimal{}, 0, err
 	}
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	if pad == 0 {
 		r, class := dropDigits(limbs, divExactClass, uint64(t-x))
@@ -381,8 +399,8 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 	if budget.MaxWork != 0 && !contextFinalWork(charge, digits, budget.MaxWork) {
 		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
-	count := 1 + (digits-1)/9
-	var r []uint32
+	count := digitLimbs(digits)
+	var r []uint64
 	if count < binary64Limbs {
 		r = buf[:count] // in place; a padded value is exact and never carries
 	} else {
@@ -391,19 +409,19 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		if !ok || !ratAdmitted(0, twice) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
-		if err := budget.checkAlloc(op, (count+1)*4); err != nil {
+		if err := budget.checkAlloc(op, (count+1)*8); err != nil {
 			return Decimal{}, 0, err
 		}
-		r = make([]uint32, count, count+1)
+		r = make([]uint64, count, count+1)
 	}
 	return finishToExponent(padLimbs(r, limbs, pad), divExactClass, t, 0, negative, mode, charge, budget, op)
 }
 
 // padLimbs writes X·10^pad into r, which holds exactly the padded limbs and
 // may alias X's buffer (X then occupies r's low limbs): it multiplies by
-// 10^(pad mod 9) in place, then moves the limbs up by pad/9 and clears the
+// 10^(pad mod 18) in place, then moves the limbs up by pad/18 and clears the
 // vacated low limbs. It returns r trimmed with its spare capacity.
-func padLimbs(r, x []uint32, pad uint64) []uint32 {
+func padLimbs(r, x []uint64, pad uint64) []uint64 {
 	return shiftLimbsLeft(r, copy(r, x), pad)
 }
 
@@ -446,8 +464,8 @@ func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand
 			return result, conditions, err
 		}
 	}
-	charge := binary64Passes(e) * binary64Limbs
-	var buf [binary64Limbs]uint32
+	charge := binary64Passes(e) * binary64TariffLimbs
+	var buf [binary64Limbs]uint64
 	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	if ctx.precision == 0 {
 		result, err := finishExact(limbs, x, uint64(-x), negative, charge, budget, op)
@@ -491,7 +509,7 @@ type dyadicComparer struct {
 	work     dyadicWork
 }
 
-const dyadicPrefixLimbs = 90
+const dyadicPrefixLimbs = 45
 
 func newDyadicComparer(d Decimal) dyadicComparer {
 	c := dyadicComparer{view: coefficientViewOf(d), exponent: d.exponent()}
@@ -559,7 +577,7 @@ func (c *dyadicComparer) compare(m uint64, e int64) int {
 	if c.adjusted > low+1 {
 		return 1
 	}
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	limbs, x, products := expandDyadicPoint(&buf, m, e)
 	c.work.compares++
 	c.work.products += products
@@ -868,7 +886,7 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 		z := uint(bits.LeadingZeros64(hi))
 		return hi<<z | lo>>(64-z), lo<<z != 0, int64(64 - z), int64(d.exponent()), 0
 	}
-	limbs := d.slow.limbs
+	limbs := d.slowLimbs()
 	n := len(limbs)
 	a := clampAdjusted(adjusted(&coefficientView{slow: limbs, count: n}, int64(d.exponent())))
 	switch {
@@ -877,22 +895,24 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 	case a <= -326:
 		return 0, false, 0, 0, -1
 	}
-	// Gather whole limbs from the top while they fit in 19 digits, then
-	// the leading digits of the next one; the rest only feeds sticky.
+	// Gather leading 19 digits from the top one or two base-10^18 limbs;
+	// the rest only feeds sticky.
 	i := n - 1
-	w = uint64(limbs[i])
+	w = limbs[i]
 	digits := int64(limbDigits(limbs[i]))
-	for i--; i >= 0 && digits+9 <= 19; i-- {
-		w = w*decimalLimbBase + uint64(limbs[i])
-		digits += 9
-	}
-	if i >= 0 && digits < 19 {
-		keep := 19 - digits
-		q, rem := divPow10Word(uint64(limbs[i]), int(9-keep))
-		w = w*pow10Words[keep] + q
-		sticky = rem != 0
-		digits = 19
-		i--
+	if i--; i >= 0 {
+		if digits+decimalLimbDigits <= 19 {
+			w = w*decimalLimbBase + limbs[i]
+			digits += decimalLimbDigits
+			i--
+		} else {
+			keep := 19 - digits
+			q, rem := divPow10Word(limbs[i], int(decimalLimbDigits-keep))
+			w = w*pow10Words[keep] + q
+			sticky = rem != 0
+			digits = 19
+			i--
+		}
 	}
 	for ; i >= 0 && !sticky; i-- {
 		sticky = limbs[i] != 0

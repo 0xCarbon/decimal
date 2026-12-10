@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // Quantize rounds to an explicit stored exponent under the selected mode.
@@ -123,7 +125,7 @@ func quantizeTariff(digits quantizeCount, difference int64, carry bool) (base, w
 type quantizeCount struct{ hi, lo uint64 }
 
 func quantizeCountOf(v *coefficientView) quantizeCount {
-	hi, lo := bits.Mul64(uint64(v.count-1), 9)
+	hi, lo := bits.Mul64(uint64(v.count-1), decimalLimbDigits)
 	lo, carry := bits.Add64(lo, uint64(limbDigits(v.limb(v.count-1))), 0)
 	return quantizeCount{hi + carry, lo}
 }
@@ -158,55 +160,62 @@ func quantizeAdmitted(limit uint64, n quantizeCount) bool {
 }
 
 func quantizePhysicalCount(n quantizeCount, op string) (int, error) {
-	if n.hi >= 9 {
+	if n.hi >= decimalLimbDigits {
 		return 0, newError(op, ErrInsufficientStorage)
 	}
-	limbs, rem := bits.Div64(n.hi, n.lo, 9)
+	count, rem := bits.Div64(n.hi, n.lo, decimalLimbDigits)
 	if rem != 0 {
-		limbs++
+		count++
 	}
-	return arithmeticPhysicalLimbCount(limbs, op)
+	return arithmeticPhysicalLimbCount(count, op)
 }
 
 func quantizeDigit(v *coefficientView, position uint64) uint32 {
-	group := position / 9
+	group := position / decimalLimbDigits
 	if group >= uint64(v.count) {
 		return 0
 	}
-	return v.limb(int(group)) / decimalPowers[position%9] % 10
+	place := int(position % decimalLimbDigits)
+	limb := v.limb(int(group))
+	if place != 0 {
+		limb, _ = divPow10Word(limb, place)
+	}
+	return uint32(limb % 10)
 }
 
 func quantizeDiscard(v *coefficientView, k uint64) (guard uint32, sticky bool, retainedLow uint32) {
 	guard = quantizeDigit(v, k-1)
-	group, place := (k-1)/9, (k-1)%9
+	group, place := (k-1)/decimalLimbDigits, int((k-1)%decimalLimbDigits)
 	for i := range group {
 		if v.limb(int(i)) != 0 {
 			sticky = true
 			break
 		}
 	}
-	if v.limb(int(group))%decimalPowers[place] != 0 {
-		sticky = true
+	if place != 0 {
+		if _, rem := divPow10Word(v.limb(int(group)), place); rem != 0 {
+			sticky = true
+		}
 	}
 	retainedLow = quantizeDigit(v, k)
 	return
 }
 
 func quantizeAllNines(v *coefficientView, k uint64) bool {
-	first, place := k/9, k%9
+	first, place := k/decimalLimbDigits, int(k%decimalLimbDigits)
 	for index := first; index < uint64(v.count); index++ {
 		limb := v.limb(int(index))
-		width := uint32(9)
+		width := uint32(decimalLimbDigits)
 		if index == uint64(v.count-1) {
 			width = limbDigits(limb)
 		}
-		if index == first {
-			limb /= decimalPowers[place]
+		if index == first && place != 0 {
+			limb, _ = divPow10Word(limb, place)
 			width -= uint32(place)
 		}
-		maximum := uint32(decimalLimbBase - 1)
-		if width < 9 {
-			maximum = decimalPowers[width] - 1
+		maximum := decimalLimbBase - 1
+		if width < decimalLimbDigits {
+			maximum = pow10Words[width] - 1
 		}
 		if limb != maximum {
 			return false
@@ -366,7 +375,7 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 	if !grow && !shrink {
 		return contextOutcome(d, events, ctx.traps, op)
 	}
-	fill := func(out []uint32) {
+	fill := func(out []uint64) {
 		switch {
 		case grow:
 			stream := newShiftStream(&v, uint64(difference))
@@ -374,8 +383,8 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 				out[i] = stream.next(uint64(i))
 			}
 		case carryTop:
-			place, remainder := bits.Div64(retained.hi, retained.lo, 9)
-			out[int(place)] = decimalPowers[remainder]
+			place, remainder := bits.Div64(retained.hi, retained.lo, decimalLimbDigits)
+			out[int(place)] = pow10Words[remainder]
 		case retained.hi == 0 && retained.lo == 0:
 			if roundUp {
 				out[0] = 1
@@ -384,7 +393,7 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 			shiftLimbsRight(out, v.limbs(), cut)
 			if roundUp {
 				for i := range out {
-					if out[i]++; uint64(out[i]) < decimalLimbBase {
+					if out[i]++; out[i] < decimalLimbBase {
 						break
 					}
 					out[i] = 0
@@ -393,7 +402,7 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 		}
 	}
 	if length.cmpUint(38) <= 0 {
-		var inline [5]uint32
+		var inline [3]uint64
 		out := inline[:count]
 		fill(out)
 		return contextOutcome(publishInlineArithmetic(out, target, d.negative()), events, ctx.traps, op)
@@ -401,21 +410,21 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 	if err := publishAllocCheck(budget, length.lo, uint64(count), op); err != nil {
 		return Decimal{}, 0, err
 	}
-	if count <= slowSmallLimbs {
-		var scratch [slowSmallLimbs]uint32
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
 		fill(out)
 		return contextOutcome(publishScratch(out, target, d.negative()), events, ctx.traps, op)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	fill(out)
 	return contextOutcome(publishOwned(out, target, d.negative()), events, ctx.traps, op)
 }
 
 // shiftLimbsRight writes ⌊src/10^cut⌋ into dst (caller-zeroed beyond the
 // returned length) and returns the number of limbs written.
-func shiftLimbsRight(dst, src []uint32, cut uint64) int {
-	whole, part := int(cut/9), cut%9
+func shiftLimbsRight(dst, src []uint64, cut uint64) int {
+	whole, part := int(cut/decimalLimbDigits), int(cut%decimalLimbDigits)
 	if whole >= len(src) {
 		return 0
 	}
@@ -424,14 +433,13 @@ func shiftLimbsRight(dst, src []uint32, cut uint64) int {
 		copy(dst[:kept], src[whole:whole+kept])
 		return kept
 	}
-	scale := uint64(decimalPowers[9-part])
-	prevHi := uint32((uint64(src[whole]) * scale) / decimalLimbBase)
+	scale := pow10Words[decimalLimbDigits-part]
+	prevHi, _ := divPow10Word(src[whole], part)
 	for i := range kept {
-		var nextLo, nextHi uint32
+		var nextLo, nextHi uint64
 		if whole+i+1 < len(src) {
-			p := uint64(src[whole+i+1]) * scale
-			nextHi = uint32(p / decimalLimbBase)
-			nextLo = uint32(p - uint64(nextHi)*decimalLimbBase)
+			pHi, pLo := bits.Mul64(src[whole+i+1], scale)
+			nextHi, nextLo = limbs.DivBase128(pHi, pLo)
 		}
 		dst[i] = prevHi + nextLo
 		prevHi = nextHi

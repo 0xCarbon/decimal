@@ -5,7 +5,6 @@ package decimal
 import (
 	"github.com/0xCarbon/decimal/core/cost"
 	"github.com/0xCarbon/decimal/internal/tariff"
-	"github.com/0xCarbon/decimal/internal/unsafeutil"
 )
 
 // Pure data type aliases re-exported from core/cost. Cost estimators
@@ -64,19 +63,17 @@ func ShapeOf(d Decimal) Shape {
 	return Shape{Digits: d.CoefficientDigits(), Exponent: d.exponent(), Negative: d.negative()}
 }
 
-// holderBytes is the size of a slowCoefficient header + inline 9-limb array.
-var holderBytes = uint64(unsafeutil.Sizeof[slowCoefficient]())
-
 // publishBytes bounds the allocation of publishing a result of at most
-// count limbs: nothing inline (digits ≤ 38), one fused holder up to
-// slowSmallLimbs limbs, and otherwise a holder plus one limb slice.
+// count base-10^18 limbs: nothing inline (digits ≤ 38), otherwise a single
+// noscan []uint64 backing slice (plus a 3-word slice-header holder under
+// purego).
 func publishBytes(t *tariff.Tally, digits, count uint64) uint64 {
 	if digits <= 38 {
 		return 0
 	}
-	bytes := tariff.AllocBound(t, holderBytes)
-	if count > slowSmallLimbs {
-		bytes = t.Add2(bytes, tariff.AllocBound(t, t.Mul(4, count)))
+	bytes := tariff.AllocBound(t, t.Mul(8, count))
+	if slowHolderBytes != 0 {
+		bytes = t.Add2(bytes, tariff.AllocBound(t, slowHolderBytes))
 	}
 	return bytes
 }

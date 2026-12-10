@@ -131,7 +131,7 @@ func TestEnclosurePrimitivesAreDirected(t *testing.T) {
 	}
 	// A destination aliasing an operand fails closed instead of computing.
 	b := buf()
-	a := ev.load(b, &coefficientView{inline: [5]uint32{7}, count: 1}, 1, 0, false, 4, false)
+	a := ev.load(b, &coefficientView{inline: [3]uint64{7}, count: 1}, 1, 0, false, 4, false)
 	if got := ev.add(b, a, a, 4, false); !got.isZero() || ev.ok() {
 		t.Fatal("aliased add was not refused")
 	}
@@ -507,8 +507,12 @@ func TestEvaluationAllocationInventory(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		if uint64(n) != objects+tc.holders {
-			t.Fatalf("%s: %v allocations, want %d arenas + %d holders", tc.name, n, objects, tc.holders)
+		wantHolders := tc.holders
+		if slowHolderBytes != 0 && tc.holders > 0 {
+			wantHolders *= 2
+		}
+		if uint64(n) != objects+wantHolders {
+			t.Fatalf("%s: %v allocations, want %d arenas + %d holders", tc.name, n, objects, wantHolders)
 		}
 	}
 }

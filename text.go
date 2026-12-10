@@ -12,15 +12,15 @@ import (
 
 // checkedDigitCount refuses a coefficient whose digits cannot fit a Go
 // string, before any size calculation casts the length to int64.
-func checkedDigitCount(limbCount int, top uint32) (uint64, bool) {
+func checkedDigitCount(limbCount int, top uint64) (uint64, bool) {
 	if limbCount < 1 {
 		return 0, false
 	}
 	topDigits := uint64(limbDigits(top))
-	if uint64(limbCount-1) > (uint64(math.MaxInt)-topDigits)/9 {
+	if uint64(limbCount-1) > (uint64(math.MaxInt)-topDigits)/decimalLimbDigits {
 		return 0, false
 	}
-	return uint64(limbCount-1)*9 + topDigits, true
+	return uint64(limbCount-1)*decimalLimbDigits + topDigits, true
 }
 
 // Text returns the canonical text for d with no caller-imposed byte cap.
@@ -286,7 +286,7 @@ func (t *slowText) emit(buf []byte, sink *strings.Builder) int {
 	var emitted uint64
 	for k := t.v.count - 1; k >= 0; k-- {
 		limb := t.v.limb(k)
-		width := 9
+		width := decimalLimbDigits
 		if k == t.v.count-1 {
 			width = int(limbDigits(limb))
 		}
@@ -302,10 +302,10 @@ func (t *slowText) emit(buf []byte, sink *strings.Builder) int {
 			sink.Write(buf[:i])
 			i = 0
 		}
-		if width == 9 {
-			emitNine(buf, i+9, limb)
+		if width == decimalLimbDigits {
+			emitEighteen(buf, i+decimalLimbDigits, limb)
 		} else {
-			emitWord(buf, i+width, uint64(limb))
+			emitWord(buf, i+width, limb)
 		}
 		if inside {
 			at := i + int(t.splitAt-emitted)
@@ -730,12 +730,15 @@ func emitEight(dst []byte, end int, v uint32) {
 	binary.LittleEndian.PutUint64(dst[end-8:], packEightDigits(v)|0x3030_3030_3030_3030)
 }
 
-// emitNine writes a base-10^9 limb as exactly nine digits ending just
+// emitEighteen writes a base-10^18 limb as exactly eighteen digits ending just
 // before dst[end].
-func emitNine(dst []byte, end int, v uint32) {
-	q := v / 1e8
-	emitEight(dst, end, v-q*1e8)
-	dst[end-9] = byte('0' + q)
+func emitEighteen(dst []byte, end int, v uint64) {
+	hi := v / 1e8
+	emitEight(dst, end, uint32(v-hi*1e8))
+	top := hi / 1e8 // below 100
+	emitEight(dst, end-8, uint32(hi-top*1e8))
+	r := uint32(top) * 2
+	dst[end-18], dst[end-17] = twoDigits[r], twoDigits[r+1]
 }
 
 // emitPadded19 writes v < 10^19 as exactly nineteen digits ending just

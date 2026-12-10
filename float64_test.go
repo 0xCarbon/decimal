@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tables"
 )
 
@@ -408,13 +410,13 @@ func TestFloat64LongExactValue(t *testing.T) {
 // longest midpoint 768, both within 86 limbs.
 func TestBinary64ExpansionDigitMaxima(t *testing.T) {
 	t.Parallel()
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	limbs, _ := expandDyadic(&buf, 1<<53-1, -1074)
 	if got := limbsDigits(limbs); got != 767 {
 		t.Fatalf("value maximum %d digits", got)
 	}
 	limbs, _ = expandDyadic(&buf, 1<<54-1, -1075)
-	if got := limbsDigits(limbs); got != 768 || len(limbs) > 86 {
+	if got := limbsDigits(limbs); got != 768 || len(limbs) > 43 {
 		t.Fatalf("midpoint maximum %d digits in %d limbs", got, len(limbs))
 	}
 	limbs, _ = expandDyadic(&buf, 1<<53-1, 971)
@@ -759,9 +761,13 @@ func TestBinary64Allocations(t *testing.T) {
 		}
 	}
 	// A 100-digit pad is built in the stack expansion buffer: only the
-	// published holder and its limbs are allocated.
-	if allocs := testing.AllocsPerRun(50, func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(1, -99) }); allocs != 2 {
-		t.Fatalf("100-digit pad allocated %v times, want 2", allocs)
+	// published limbs are allocated (plus the slowBacking holder under purego).
+	wantPadAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		wantPadAllocs = 2
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(1, -99) }); allocs != wantPadAllocs {
+		t.Fatalf("100-digit pad allocated %v times, want %v", allocs, wantPadAllocs)
 	}
 }
 
@@ -883,7 +889,7 @@ func TestFloat64WorkBoundedAcrossExponents(t *testing.T) {
 			t.Fatalf("%s: %d exact comparisons", label, work.compares)
 		case far && gap > 0x1p-58 && work.compares != 0:
 			t.Fatalf("%s: an exact comparison %.3g from every boundary", label, gap)
-		case work.compares == 1 && (work.products == 0 || work.products > 3*binary64Limbs):
+		case work.compares == 1 && (work.products == 0 || work.products > 3*binary64TariffLimbs):
 			t.Fatalf("%s: %d limb products for one comparison", label, work.products)
 		case work.compares == 0 && work.products != 0:
 			t.Fatalf("%s: %d limb products without a comparison", label, work.products)
@@ -1102,13 +1108,13 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 	rng := rand.New(rand.NewPCG(61, 4))
 	for e := int64(-1075); e <= 1024; e++ {
 		for _, m := range []uint64{1, 3, 1<<53 - 1, 1<<55 - 1, rng.Uint64() >> 9} {
-			var a, b [binary64Limbs]uint32
+			var a, b [binary64Limbs]uint64
 			want, wx := expandDyadic(&a, m, e)
 			got, gx, products := expandDyadicPoint(&b, m, e)
 			if gx != wx || !slices.Equal(got, want) {
 				t.Fatalf("%d·2^%d: table %v at %d, passes %v at %d", m, e, got, gx, want, wx)
 			}
-			if products == 0 || products > 3*binary64Limbs {
+			if products == 0 || products > 3*binary64TariffLimbs {
 				t.Fatalf("%d·2^%d: %d limb products", m, e, products)
 			}
 		}
@@ -1116,10 +1122,10 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 }
 
 // expandDyadic is the repeated-multiply reference for expandDyadicPoint.
-func expandDyadic(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64) {
+func expandDyadic(buf *[binary64Limbs]uint64, m uint64, e int64) (ls []uint64, x int64) {
 	n := 0
 	for v := m; v != 0; v /= decimalLimbBase {
-		buf[n] = uint32(v % decimalLimbBase)
+		buf[n] = v % decimalLimbBase
 		n++
 	}
 	if e < 0 {
@@ -1146,16 +1152,20 @@ func expandDyadic(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32
 	return buf[:n], 0
 }
 
-func multiplyLimbsSmall(buf *[binary64Limbs]uint32, n int, factor uint64) int {
+func multiplyLimbsSmall(buf *[binary64Limbs]uint64, n int, factor uint64) int {
 	var carry uint64
 	for i := range n {
-		product := uint64(buf[i])*factor + carry
-		buf[i] = uint32(product % decimalLimbBase)
-		carry = product / decimalLimbBase
+		hi, lo := bits.Mul64(buf[i], factor)
+		lo, c := bits.Add64(lo, carry, 0)
+		hi += c
+		q, rem := limbs.DivBase128(hi, lo)
+		buf[i] = rem
+		carry = q
 	}
 	for carry != 0 {
-		buf[n] = uint32(carry % decimalLimbBase)
-		carry /= decimalLimbBase
+		q := carry / decimalLimbBase
+		buf[n] = carry - q*decimalLimbBase
+		carry = q
 		n++
 	}
 	return n

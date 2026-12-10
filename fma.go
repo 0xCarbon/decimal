@@ -82,7 +82,7 @@ func fmaProductPlan(dx, dy uint64) (digits, charge uint64, valid bool) {
 // otherwise into one heap buffer, and returns the trimmed product's view
 // and that heap buffer (nil on the stack), which the bare kernel hands
 // over when the sum is the product itself.
-func fmaProduct(x, y *coefficientView, stack []uint32, op string) (coefficientView, []uint32, error) {
+func fmaProduct(x, y *coefficientView, stack []uint64, op string) (coefficientView, []uint64, error) {
 	count, err := arithmeticPhysicalLimbCount(uint64(x.count)+uint64(y.count), op)
 	if err != nil {
 		return coefficientView{}, nil, err
@@ -95,7 +95,7 @@ func fmaProduct(x, y *coefficientView, stack []uint32, op string) (coefficientVi
 		out = trimLimbs(out)
 		return coefficientView{slow: out, count: len(out)}, nil, nil
 	}
-	heap := make([]uint32, count)
+	heap := make([]uint64, count)
 	if !fillMultiply(heap, x, y) {
 		return coefficientView{}, nil, newError(op, ErrInsufficientStorage)
 	}
@@ -139,8 +139,8 @@ func (d Decimal) fmaTerms(y, z Decimal, e int64, budget limits, op string) (Deci
 	if err != nil {
 		return Decimal{}, err
 	}
-	var stack [fmaStackLimbs]uint32
-	var heap []uint32
+	var stack [fmaStackLimbs]uint64
+	var heap []uint64
 	if !a.zero {
 		if a.v, heap, err = fmaProduct(&xv, &yv, stack[:], op); err != nil {
 			return Decimal{}, err
@@ -250,7 +250,7 @@ func (d Decimal) contextFMATerms(y, z Decimal, e int64, ctx Context, budget limi
 	if err := p.admit(&a, &b, budget, pre, op); err != nil {
 		return Decimal{}, 0, err
 	}
-	var stack [fmaStackLimbs]uint32
+	var stack [fmaStackLimbs]uint64
 	if !a.zero && a.v.count == 0 {
 		var err error
 		if a.v, _, err = fmaProduct(&xv, &yv, stack[:], op); err != nil {

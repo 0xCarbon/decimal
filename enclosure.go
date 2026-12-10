@@ -41,11 +41,9 @@ func (x evalNum) isZero() bool { return len(x.m) == 0 }
 // top is the limb exponent just above x's leading limb.
 func (x evalNum) top() int64 { return x.e + int64(len(x.m)) }
 
-func (x evalNum) view() coefficientView { return coefficientView{slow: x.m, count: len(x.m)} }
-
 // adjusted is the decimal exponent of x's leading digit; x is nonzero.
 func (x evalNum) adjusted() int64 {
-	return 9*(x.top()-1) + int64(limbDigits(x.m[len(x.m)-1])) - 1
+	return 9*(x.top()-1) + int64(limbDigits(uint64(x.m[len(x.m)-1]))) - 1
 }
 
 func (x evalNum) negate() evalNum {
@@ -165,7 +163,7 @@ func (ev *evaluator) settle(dst []uint32, n int, e int64, neg, sticky bool, L in
 	if !ev.charge(4*uint64(n) + 1) {
 		return evalNum{}
 	}
-	m := trimLimbs(dst[:n])
+	m := evalTrimLimbs(dst[:n])
 	away := up != neg
 	if len(m) == 0 {
 		if sticky && away {
@@ -186,7 +184,7 @@ func (ev *evaluator) settle(dst []uint32, n int, e int64, neg, sticky bool, L in
 	if sticky && away {
 		carry := true
 		for i := range m {
-			if m[i]++; uint64(m[i]) < decimalLimbBase {
+			if m[i]++; uint64(m[i]) < evalLimbBase {
 				carry = false
 				break
 			}
@@ -312,20 +310,20 @@ func evalAccumulate(out []uint32, x evalNum, bottom int64, subtract bool) bool {
 	i := x.e + from - bottom
 	for j := from; j < int64(len(x.m)); j, i = j+1, i+1 {
 		if subtract {
-			v := uint64(out[i]) + decimalLimbBase - uint64(x.m[j]) - carry
-			out[i], carry = uint32(v%decimalLimbBase), 1-v/decimalLimbBase
+			v := uint64(out[i]) + evalLimbBase - uint64(x.m[j]) - carry
+			out[i], carry = uint32(v%evalLimbBase), 1-v/evalLimbBase
 		} else {
 			v := uint64(out[i]) + uint64(x.m[j]) + carry
-			out[i], carry = uint32(v%decimalLimbBase), v/decimalLimbBase
+			out[i], carry = uint32(v%evalLimbBase), v/evalLimbBase
 		}
 	}
 	for ; carry != 0 && i < int64(len(out)); i++ {
 		if subtract {
-			v := uint64(out[i]) + decimalLimbBase - carry
-			out[i], carry = uint32(v%decimalLimbBase), 1-v/decimalLimbBase
+			v := uint64(out[i]) + evalLimbBase - carry
+			out[i], carry = uint32(v%evalLimbBase), 1-v/evalLimbBase
 		} else {
 			v := uint64(out[i]) + carry
-			out[i], carry = uint32(v%decimalLimbBase), v/decimalLimbBase
+			out[i], carry = uint32(v%evalLimbBase), v/evalLimbBase
 		}
 	}
 	return carry != 0
@@ -335,8 +333,8 @@ func evalAccumulate(out []uint32, x evalNum, bottom int64, subtract bool) bool {
 func evalNegate(out []uint32) {
 	carry := uint64(1)
 	for i := range out {
-		v := decimalLimbBase - 1 - uint64(out[i]) + carry
-		out[i], carry = uint32(v%decimalLimbBase), v/decimalLimbBase
+		v := evalLimbBase - 1 - uint64(out[i]) + carry
+		out[i], carry = uint32(v%evalLimbBase), v/evalLimbBase
 	}
 }
 
@@ -346,7 +344,7 @@ func evalAddUnits(out []uint32, neg bool, c int) bool {
 	if c == 0 {
 		return neg
 	}
-	mag := trimLimbs(out)
+	mag := evalTrimLimbs(out)
 	units := uint64(c)
 	if c < 0 {
 		units = uint64(-c)
@@ -359,7 +357,7 @@ func evalAddUnits(out []uint32, neg bool, c int) bool {
 		carry := units
 		for i := 0; carry != 0; i++ {
 			v := uint64(out[i]) + carry
-			out[i], carry = uint32(v%decimalLimbBase), v/decimalLimbBase
+			out[i], carry = uint32(v%evalLimbBase), v/evalLimbBase
 		}
 		return neg
 	case len(mag) == 1 && uint64(mag[0]) < units:
@@ -368,8 +366,8 @@ func evalAddUnits(out []uint32, neg bool, c int) bool {
 	default:
 		borrow := units
 		for i := 0; borrow != 0; i++ {
-			v := uint64(out[i]) + decimalLimbBase - borrow
-			out[i], borrow = uint32(v%decimalLimbBase), 1-v/decimalLimbBase
+			v := uint64(out[i]) + evalLimbBase - borrow
+			out[i], borrow = uint32(v%evalLimbBase), 1-v/evalLimbBase
 		}
 		return neg
 	}
@@ -390,11 +388,7 @@ func (ev *evaluator) mul(dst []uint32, a, b evalNum, L int, up bool) evalNum {
 	}
 	out := dst[:n]
 	clear(out)
-	av, bv := a.view(), b.view()
-	if !fillMultiply(out, &av, &bv) {
-		ev.broken()
-		return evalNum{}
-	}
+	evalFillMultiply(out, a.m, b.m)
 	return ev.settle(dst, n, a.e+b.e, a.neg != b.neg, false, L, up)
 }
 
@@ -425,7 +419,7 @@ func (ev *evaluator) divSmall(dst []uint32, a evalNum, d uint64, L int, up bool)
 	}
 	var r uint64
 	for i := n - 1; i >= 0; i-- {
-		cur := r * decimalLimbBase
+		cur := r * evalLimbBase
 		if i >= ext {
 			cur += uint64(a.m[i-ext])
 		}
@@ -480,7 +474,7 @@ func (ev *evaluator) div(dst, scratch []uint32, a, b evalNum, L int, up bool) ev
 		copy(u, a.m[-shift:])
 	}
 	copy(v, b.m)
-	q, remZero := divideLimbs(u, un, v, dst[:un-vn+1], nil)
+	q, remZero := evalDivideLimbs(u, un, v, dst[:un-vn+1])
 	return ev.settle(dst, len(q), a.e-int64(shift)-b.e, a.neg != b.neg, sticky || !remZero, L, up)
 }
 
@@ -506,11 +500,41 @@ func (ev *evaluator) load(dst []uint32, v *coefficientView, digits uint64, e10 i
 		return evalNum{}
 	}
 	for i := range keep {
-		dst[i] = alignedLimb(v, shift, uint64(low+i))
+		dst[i] = evalAlignedLimb(v, shift, uint64(low+i))
 	}
 	sticky := false
 	for j := 0; j < low && !sticky; j++ {
-		sticky = alignedLimb(v, shift, uint64(j)) != 0
+		sticky = evalAlignedLimb(v, shift, uint64(j)) != 0
+	}
+	return ev.settle(dst, keep, q+int64(low), neg, sticky, L, up)
+}
+
+// load32 is load for a base-10^9 limb slice m.
+func (ev *evaluator) load32(dst []uint32, m []uint32, digits uint64, e10 int64, neg bool, L int, up bool) evalNum {
+	if len(m) == 0 {
+		return evalNum{}
+	}
+	q := e10 / 9
+	if e10%9 < 0 {
+		q--
+	}
+	shift := uint64(e10 - 9*q)
+	total := int((digits + shift + 8) / 9)
+	keep := min(total, L)
+	low := total - keep
+	if keep+1 > cap(dst) {
+		ev.broken()
+		return evalNum{}
+	}
+	if !ev.charge(uint64(total)) {
+		return evalNum{}
+	}
+	for i := range keep {
+		dst[i] = evalAlignedLimb32(m, shift, uint64(low+i))
+	}
+	sticky := false
+	for j := 0; j < low && !sticky; j++ {
+		sticky = evalAlignedLimb32(m, shift, uint64(j)) != 0
 	}
 	return ev.settle(dst, keep, q+int64(low), neg, sticky, L, up)
 }
@@ -519,8 +543,8 @@ func (ev *evaluator) load(dst []uint32, v *coefficientView, digits uint64, e10 i
 func evalSmall(buf []uint32, k uint64, neg bool) evalNum {
 	n := 0
 	for ; k != 0; n++ {
-		buf[n] = uint32(k % decimalLimbBase)
-		k /= decimalLimbBase
+		buf[n] = uint32(k % evalLimbBase)
+		k /= evalLimbBase
 	}
 	return evalNum{m: buf[:n], neg: neg && n > 0}
 }
@@ -533,7 +557,7 @@ func (ev *evaluator) scale(dst []uint32, x evalNum, k int64) evalNum {
 		q--
 	}
 	var f [3]uint32
-	y := ev.mul(dst, x, evalSmall(f[:], uint64(decimalPowers[k-9*q]), false), len(x.m)+1, false)
+	y := ev.mul(dst, x, evalSmall(f[:], uint64(evalPowers[k-9*q]), false), len(x.m)+1, false)
 	if y.isZero() {
 		return y
 	}
@@ -579,7 +603,7 @@ func cmpMag(a, b evalNum) int {
 func (ev *evaluator) cut(dst []uint32, x evalNum, t int64) ([]uint32, divHalf) {
 	shift := 9*x.e - t
 	if shift >= 0 {
-		digits := limbsDigits(x.m) + uint64(shift)
+		digits := evalLimbsDigits(x.m) + uint64(shift)
 		c := int((digits + 8) / 9)
 		if c+1 > cap(dst) {
 			ev.broken()
@@ -588,10 +612,8 @@ func (ev *evaluator) cut(dst []uint32, x evalNum, t int64) ([]uint32, divHalf) {
 		if !ev.charge(uint64(c)) {
 			return nil, divExactClass
 		}
-		v := x.view()
-		s := newShiftStream(&v, uint64(shift))
 		for i := range c {
-			dst[i] = s.next(uint64(i))
+			dst[i] = evalAlignedLimb32(x.m, uint64(shift), uint64(i))
 		}
 		dst[c] = 0
 		return dst[:c], divExactClass
@@ -605,7 +627,7 @@ func (ev *evaluator) cut(dst []uint32, x evalNum, t int64) ([]uint32, divHalf) {
 	}
 	copy(dst, x.m)
 	dst[len(x.m)] = 0
-	return dropDigits(dst[:len(x.m)], divExactClass, uint64(-shift))
+	return evalDropDigits(dst[:len(x.m)], divExactClass, uint64(-shift))
 }
 
 // classify certifies the finisher input for a value v known to lie in
@@ -676,7 +698,7 @@ func evalLimbsEqual(a, b []uint32) bool {
 // evalLimbsSuccessor reports b = a+1 for trimmed limbs.
 func evalLimbsSuccessor(a, b []uint32) bool {
 	i := 0
-	for i < len(a) && uint64(a[i]) == decimalLimbBase-1 {
+	for i < len(a) && uint64(a[i]) == evalLimbBase-1 {
 		if i >= len(b) || b[i] != 0 {
 			return false
 		}
@@ -697,7 +719,18 @@ func (ev *evaluator) finish(r []uint32, class divHalf, tPrime, etiny, ideal int6
 	if !ev.charge(2*uint64(len(r)) + 4) {
 		return ev.failure(op)
 	}
-	out, verdict := roundContext(r, class, tPrime, etiny, ideal, neg, ctx)
+	r = evalTrimLimbs(r)
+	n18 := (len(r) + 1) / 2
+	var stack [divStackLimbs]uint64
+	var buf []uint64
+	if n18+1 <= len(stack) {
+		buf = stack[:n18+1]
+	} else {
+		buf = make([]uint64, n18+1)
+	}
+	r18 := evalPack18(buf, r)
+	buf[len(r18)] = 0
+	out, verdict := roundContext(r18, class, tPrime, etiny, ideal, neg, ctx)
 	switch verdict {
 	case contextOverflows:
 		return ev.overflow(neg, ctx, op)
@@ -707,7 +740,7 @@ func (ev *evaluator) finish(r []uint32, class divHalf, tPrime, etiny, ideal int6
 		ev.broken()
 		return ev.failure(op)
 	}
-	result := ev.publish(out.r, out.exponent, neg)
+	result := ev.publish18(out.r, out.exponent, neg)
 	if !ev.ok() {
 		return ev.failure(op)
 	}
@@ -717,7 +750,7 @@ func (ev *evaluator) finish(r []uint32, class divHalf, tPrime, etiny, ideal int6
 // finishZero publishes an exact zero at exponent 0 without guard handling,
 // as every exact-zero result of the context arithmetic does.
 func (ev *evaluator) finishZero(op string) (Decimal, Conditions, error) {
-	result := ev.publish(nil, 0, false)
+	result := ev.publish18(nil, 0, false)
 	if !ev.ok() {
 		return ev.failure(op)
 	}
@@ -735,10 +768,10 @@ func (ev *evaluator) overflow(neg bool, ctx *Context, op string) (Decimal, Condi
 		return ev.failure(op)
 	}
 	for i := range out {
-		out[i] = uint32(decimalLimbBase - 1)
+		out[i] = uint32(evalLimbBase - 1)
 	}
 	if width := 1 + (n-1)%9; width < 9 {
-		out[count-1] = decimalPowers[width] - 1
+		out[count-1] = evalPowers[width] - 1
 	}
 	result := ev.publish(out, int64(ctx.emax)-int64(n)+1, neg)
 	if !ev.ok() {
@@ -748,10 +781,53 @@ func (ev *evaluator) overflow(neg bool, ctx *Context, op string) (Decimal, Condi
 	return contextOutcome(result, events, ctx.traps, op)
 }
 
-// publish admits and publishes a finished coefficient: stored exponent,
-// digit quota, one charged write pass with the holder's allocator
-// envelope, then physical addressability of the holder.
+// publish packs base-10^9 limbs to base-10^18 and publishes under the meter.
 func (ev *evaluator) publish(r []uint32, exponent int64, neg bool) Decimal {
+	r = evalTrimLimbs(r)
+	if len(r) == 0 {
+		return ev.publish18(nil, exponent, neg)
+	}
+	n18 := (len(r) + 1) / 2
+	var stack [divStackLimbs]uint64
+	if n18 <= len(stack) {
+		return ev.publish18(evalPack18(stack[:n18], r), exponent, neg)
+	}
+	// Admit and allocate the final []uint64 backing directly (zero extra copy).
+	if !ev.ok() {
+		return Decimal{}
+	}
+	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
+		ev.fail(evaluationStatus{code: ErrExponentRange})
+		return Decimal{}
+	}
+	n := evalLimbsDigits(r)
+	if s := ev.meter.resultDigits(n); s.code != 0 {
+		ev.fail(s)
+		return Decimal{}
+	}
+	var tally tariff.Tally
+	heap := publishBytes(&tally, n, uint64(n18))
+	if tally.Overflow {
+		ev.fail(evaluationStatus{code: ErrInsufficientStorage})
+		return Decimal{}
+	}
+	if s := ev.meter.phase(n, heap); s.code != 0 {
+		ev.fail(s)
+		return Decimal{}
+	}
+	if heap != 0 {
+		if s := ev.meter.physical(uint64(n18)*8 + slowHolderBytes); s.code != 0 {
+			ev.fail(s)
+			return Decimal{}
+		}
+	}
+	out := make([]uint64, n18)
+	evalPack18(out, r)
+	return publishOwned(out, int32(exponent), neg)
+}
+
+// publish18 admits and publishes a finished base-10^18 coefficient.
+func (ev *evaluator) publish18(r []uint64, exponent int64, neg bool) Decimal {
 	if !ev.ok() {
 		return Decimal{}
 	}
@@ -776,7 +852,7 @@ func (ev *evaluator) publish(r []uint32, exponent int64, neg bool) Decimal {
 		return Decimal{}
 	}
 	if heap != 0 {
-		if s := ev.meter.physical(uint64(len(r))*4 + holderBytes); s.code != 0 {
+		if s := ev.meter.physical(uint64(len(r))*8 + slowHolderBytes); s.code != 0 {
 			ev.fail(s)
 			return Decimal{}
 		}
@@ -817,7 +893,7 @@ func evalUint(x evalNum) (uint64, bool) {
 		if i >= x.e {
 			limb = uint64(x.m[i-x.e])
 		}
-		hi, lo := bits.Mul64(v, decimalLimbBase)
+		hi, lo := bits.Mul64(v, evalLimbBase)
 		lo, carry := bits.Add64(lo, limb, 0)
 		if hi != 0 || carry != 0 {
 			return 0, false
@@ -825,4 +901,399 @@ func evalUint(x evalNum) (uint64, bool) {
 		v = lo
 	}
 	return v, true
+}
+
+// --- Local base-10^9 boundary helpers for enclosure.go (retired in Wave 5) ---
+
+const evalLimbBase uint64 = 1_000_000_000
+
+var evalPowers = [10]uint32{
+	1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+}
+
+func evalTrimLimbs(r []uint32) []uint32 {
+	n := len(r)
+	for n > 0 && r[n-1] == 0 {
+		n--
+	}
+	return r[:n]
+}
+
+func evalLimbsDigits(r []uint32) uint64 {
+	if len(r) == 0 {
+		return 0
+	}
+	return uint64(len(r)-1)*9 + uint64(limbDigits(uint64(r[len(r)-1])))
+}
+
+func evalPack18(dst []uint64, src []uint32) []uint64 {
+	src = evalTrimLimbs(src)
+	n := (len(src) + 1) / 2
+	for i := range n {
+		v := uint64(src[2*i])
+		if 2*i+1 < len(src) {
+			v += uint64(src[2*i+1]) * evalLimbBase
+		}
+		dst[i] = v
+	}
+	return dst[:n]
+}
+
+func evalUnpackView(dst []uint32, v *coefficientView) int {
+	n := 0
+	for i := range v.count {
+		w := v.limb(i)
+		dst[n] = uint32(w % evalLimbBase)
+		dst[n+1] = uint32(w / evalLimbBase)
+		n += 2
+	}
+	return len(evalTrimLimbs(dst[:n]))
+}
+
+func evalLimb9(v *coefficientView, idx uint64) uint32 {
+	limbIdx := idx / 2
+	if limbIdx >= uint64(v.count) {
+		return 0
+	}
+	w := v.limb(int(limbIdx))
+	if idx%2 == 0 {
+		return uint32(w % evalLimbBase)
+	}
+	return uint32(w / evalLimbBase)
+}
+
+func evalAlignedLimb(v *coefficientView, shift, index uint64) uint32 {
+	whole, part := shift/9, shift%9
+	if index < whole {
+		return 0
+	}
+	src := index - whole
+	if part == 0 {
+		return evalLimb9(v, src)
+	}
+	scale := uint64(evalPowers[part])
+	split := uint64(evalPowers[9-part])
+	lo := (uint64(evalLimb9(v, src)) % split) * scale
+	var hi uint64
+	if src > 0 {
+		hi = uint64(evalLimb9(v, src-1)) / split
+	}
+	return uint32(lo + hi)
+}
+
+func evalAlignedLimb32(m []uint32, shift, index uint64) uint32 {
+	whole, part := shift/9, shift%9
+	if index < whole {
+		return 0
+	}
+	src := index - whole
+	at := func(i uint64) uint32 {
+		if i < uint64(len(m)) {
+			return m[i]
+		}
+		return 0
+	}
+	if part == 0 {
+		return at(src)
+	}
+	scale := uint64(evalPowers[part])
+	split := uint64(evalPowers[9-part])
+	lo := (uint64(at(src)) % split) * scale
+	var hi uint64
+	if src > 0 {
+		hi = uint64(at(src-1)) / split
+	}
+	return uint32(lo + hi)
+}
+
+func evalDigit32(m []uint32, pos uint64) uint32 {
+	idx := pos / 9
+	if idx >= uint64(len(m)) {
+		return 0
+	}
+	return (m[idx] / evalPowers[pos%9]) % 10
+}
+
+func evalFillMultiply(out, a, b []uint32) {
+	for i, ai := range a {
+		if ai == 0 {
+			continue
+		}
+		fa := uint64(ai)
+		var carry uint64
+		for j, bj := range b {
+			s := uint64(out[i+j]) + fa*uint64(bj) + carry
+			out[i+j] = uint32(s % evalLimbBase)
+			carry = s / evalLimbBase
+		}
+		for k := i + len(b); carry != 0; k++ {
+			s := uint64(out[k]) + carry
+			out[k] = uint32(s % evalLimbBase)
+			carry = s / evalLimbBase
+		}
+	}
+}
+
+func evalDivideLimbs(u []uint32, un int, v, q []uint32) ([]uint32, bool) {
+	n := len(v)
+	if n == 1 {
+		d := uint64(v[0])
+		var r uint64
+		for i := un - 1; i >= 0; i-- {
+			cur := r*evalLimbBase + uint64(u[i])
+			q[i] = uint32(cur / d)
+			r = cur % d
+		}
+		return evalTrimLimbs(q[:un]), r == 0
+	}
+	if un < n {
+		return q[:0], len(evalTrimLimbs(u[:un])) == 0
+	}
+	m := un - n
+	scale := evalLimbBase / (uint64(v[n-1]) + 1)
+	if scale > 1 {
+		var carry uint64
+		for i := range un {
+			s := uint64(u[i])*scale + carry
+			u[i] = uint32(s % evalLimbBase)
+			carry = s / evalLimbBase
+		}
+		u[un] = uint32(carry)
+		carry = 0
+		for i := range n {
+			s := uint64(v[i])*scale + carry
+			v[i] = uint32(s % evalLimbBase)
+			carry = s / evalLimbBase
+		}
+	} else {
+		u[un] = 0
+	}
+	v1, v2 := uint64(v[n-1]), uint64(v[n-2])
+	for j := m; j >= 0; j-- {
+		top := uint64(u[j+n])*evalLimbBase + uint64(u[j+n-1])
+		qhat, rhat := top/v1, top%v1
+		if qhat >= evalLimbBase {
+			qhat = evalLimbBase - 1
+			rhat = top - qhat*v1
+		}
+		for rhat < evalLimbBase && qhat*v2 > rhat*evalLimbBase+uint64(u[j+n-2]) {
+			qhat--
+			rhat += v1
+		}
+		var borrow int64
+		for i := range n {
+			p := qhat * uint64(v[i])
+			lo, hi := p%evalLimbBase, p/evalLimbBase
+			t := int64(u[j+i]) - int64(lo) - borrow
+			borrow = int64(hi)
+			for t < 0 {
+				t += int64(evalLimbBase)
+				borrow++
+			}
+			u[j+i] = uint32(t)
+		}
+		t := int64(u[j+n]) - borrow
+		if t < 0 {
+			qhat--
+			var carry uint64
+			for i := range n {
+				s := uint64(u[j+i]) + uint64(v[i]) + carry
+				if s >= evalLimbBase {
+					u[j+i] = uint32(s - evalLimbBase)
+					carry = 1
+				} else {
+					u[j+i] = uint32(s)
+					carry = 0
+				}
+			}
+			u[j+n] = uint32(t + int64(carry))
+		} else {
+			u[j+n] = uint32(t)
+		}
+		q[j] = uint32(qhat)
+	}
+	remZero := true
+	for i := range n {
+		if u[i] != 0 {
+			remZero = false
+			break
+		}
+	}
+	return evalTrimLimbs(q[:m+1]), remZero
+}
+
+func evalShiftRightDigits(r []uint32, k uint64) {
+	if k == 0 || len(r) == 0 {
+		return
+	}
+	whole := k / 9
+	part := k % 9
+	if whole >= uint64(len(r)) {
+		clear(r)
+		return
+	}
+	n := len(r) - int(whole)
+	if part == 0 {
+		copy(r, r[whole:])
+		clear(r[n:])
+		return
+	}
+	div := uint64(evalPowers[part])
+	mul := uint64(evalPowers[9-part])
+	for i := range n {
+		lo := uint64(r[int(whole)+i]) / div
+		var hi uint64
+		if int(whole)+i+1 < len(r) {
+			hi = (uint64(r[int(whole)+i+1]) % div) * mul
+		}
+		r[i] = uint32(lo + hi)
+	}
+	clear(r[n:])
+}
+
+func evalDropDigits(r []uint32, class divHalf, k uint64) ([]uint32, divHalf) {
+	if k == 0 {
+		return evalTrimLimbs(r), class
+	}
+	guard := evalDigit32(r, k-1)
+	sticky := class != divExactClass
+	if k >= 2 && !sticky {
+		below := k - 1
+		whole, part := below/9, below%9
+		for i := uint64(0); i < whole && i < uint64(len(r)) && !sticky; i++ {
+			sticky = r[i] != 0
+		}
+		if !sticky && part != 0 && whole < uint64(len(r)) {
+			sticky = r[whole]%evalPowers[part] != 0
+		}
+	}
+	evalShiftRightDigits(r, k)
+	var out divHalf
+	switch {
+	case guard == 0 && !sticky:
+		out = divExactClass
+	case guard < 5:
+		out = divBelow
+	case guard == 5 && !sticky:
+		out = divHalfClass
+	default:
+		out = divAbove
+	}
+	return evalTrimLimbs(r), out
+}
+
+func evalSqrtLayout(s, r uint64) sqrtLayout {
+	tn, tr := 1+(s-1)/9, 1+(r-1)/9
+	return sqrtLayout{
+		n: tn + 1,
+		u: max(tn+1, tr+2, 2*tr),
+		w: max(tn-tr+1, tr+2),
+	}
+}
+
+func evalSqrtNewton(n []uint32, rootDigits uint64, u, xb, qb []uint32) []uint32 {
+	// Seed x0 >= floor(sqrt(N)) using float64 on top 3 base-10^9 limbs.
+	tn := len(n)
+	var f float64
+	for i := tn - 1; i >= max(0, tn-3); i-- {
+		f = f*float64(evalLimbBase) + float64(n[i])
+	}
+	e := 9 * max(0, tn-3)
+	if e%2 == 1 {
+		f *= 10
+		e--
+	}
+	lead := min(rootDigits, 17)
+	h := e/2 - int(rootDigits-lead)
+	g := math.Sqrt(f) * math.Pow10(h)
+	seed := uint64(g * (1 + 2e-15))
+	z := rootDigits - lead
+	clear(xb)
+	whole, part := z/9, z%9
+	factor := uint64(evalPowers[part])
+	var carry uint64
+	idx := whole
+	for seed != 0 || carry != 0 {
+		v := (seed%evalLimbBase)*factor + carry
+		xb[idx] = uint32(v % evalLimbBase)
+		carry = v / evalLimbBase
+		seed /= evalLimbBase
+		idx++
+	}
+	x := evalTrimLimbs(xb[:idx])
+	for {
+		vn := len(x)
+		work := u[:max(len(n), vn)+1]
+		clear(work)
+		copy(work, n)
+		// evalDivideLimbs mutates divisor v in place during normalization, so copy x if needed?
+		// Wait: u has room for work (un+1) only; use qb for q and restore or scale-unscale!
+		// Even cleaner: normalize/unnormalize in a tiny local copy? No, x is in xb and we only read x in sqrtAverage!
+		// Wait: evalDivideLimbs scales v in place ONLY when scale > 1. Unscaling v after division restores x exactly!
+		q := evalSqrtDiv(work, len(n), x, qb)
+		// y = floor((x + q) / 2) in qb.
+		m := max(len(x), len(q))
+		var c uint64
+		for i := range m {
+			s := c
+			if i < len(x) {
+				s += uint64(x[i])
+			}
+			if i < len(q) {
+				s += uint64(q[i])
+			}
+			qb[i] = uint32(s % evalLimbBase)
+			c = s / evalLimbBase
+		}
+		qb[m] = uint32(c)
+		var rem uint64
+		for i := m; i >= 0; i-- {
+			cur := rem*evalLimbBase + uint64(qb[i])
+			qb[i] = uint32(cur >> 1)
+			rem = cur & 1
+		}
+		clear(qb[m+1:])
+		y := evalTrimLimbs(qb[:m+1])
+		if evalCmp32(y, x) >= 0 {
+			return x
+		}
+		xb, qb = qb, xb
+		x = y
+	}
+}
+
+func evalSqrtDiv(u []uint32, un int, v, q []uint32) []uint32 {
+	n := len(v)
+	scale := uint64(1)
+	if n > 1 && un >= n {
+		scale = evalLimbBase / (uint64(v[n-1]) + 1)
+	}
+	res, _ := evalDivideLimbs(u, un, v, q)
+	if scale > 1 {
+		var r uint64
+		for i := n - 1; i >= 0; i-- {
+			cur := r*evalLimbBase + uint64(v[i])
+			v[i] = uint32(cur / scale)
+			r = cur % scale
+		}
+	}
+	return res
+}
+
+func evalCmp32(a, b []uint32) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	for i := len(a) - 1; i >= 0; i-- {
+		if a[i] != b[i] {
+			if a[i] < b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
 }

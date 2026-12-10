@@ -11,11 +11,14 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/core/fixed"
 )
 
 // Exported sinks keep timed benchmark loops from being optimized away.
 var (
 	SinkDecimal decimal.Decimal
+	SinkDec64   fixed.Dec64
+	SinkDec128  fixed.Dec128
 	SinkString  string
 	SinkInt     int
 	SinkBytes   []byte
@@ -785,6 +788,18 @@ func BenchDecimalF8Database(b *testing.B) {
 	db := OpenF8(b)
 	defer db.Close()
 	values, _, valid := F8Corpus()
+	sqlValues := make([]decimal.SQLDecimal, len(values))
+	fixed64Values := make([]fixed.Dec64, len(values))
+	fixed128Values := make([]fixed.Dec128, len(values))
+	for i, v := range values {
+		sqlValues[i] = decimal.SQLDecimal{Decimal: v}
+		f64, ok := decimal.ToFixed64(v)
+		if !ok {
+			b.Fatalf("F8 value %d (%v) does not fit fixed.Dec64", i, v)
+		}
+		fixed64Values[i] = f64
+		fixed128Values[i] = f64.To128()
+	}
 	for _, variant := range PortfolioFamilyVariants["F8Database"] {
 		got, want := F8Accuracy(b, db, variant)
 		b.Run("decimal/"+variant, func(b *testing.B) {
@@ -800,10 +815,22 @@ func BenchDecimalF8Database(b *testing.B) {
 					err = db.QueryRow("echo", values[i]).Scan(&out)
 				case "sqldecimal-compose":
 					var out decimal.Decimal
-					err = db.QueryRow("echo", decimal.SQLDecimal{Decimal: values[i]}).Scan(&out)
+					err = db.QueryRow("echo", &sqlValues[i]).Scan(&out)
 				case "null-roundtrip":
 					var out decimal.NullDecimal
 					err = db.QueryRow("echo", decimal.NullDecimal{Decimal: values[i], Valid: valid[i]}).Scan(&out)
+				case "fixed64-valuer-scan":
+					var out fixed.Dec64
+					err = db.QueryRow("echo", fixed64Values[i]).Scan(&out)
+				case "fixed64-null-roundtrip":
+					var out fixed.NullDec64
+					err = db.QueryRow("echo", fixed.NullDec64{Dec64: fixed64Values[i], Valid: valid[i]}).Scan(&out)
+				case "fixed128-valuer-scan":
+					var out fixed.Dec128
+					err = db.QueryRow("echo", fixed128Values[i]).Scan(&out)
+				case "fixed128-null-roundtrip":
+					var out fixed.NullDec128
+					err = db.QueryRow("echo", fixed.NullDec128{Dec128: fixed128Values[i], Valid: valid[i]}).Scan(&out)
 				}
 				if err != nil {
 					b.Fatal(err)

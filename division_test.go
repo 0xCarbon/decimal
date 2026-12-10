@@ -423,50 +423,51 @@ func TestDivNamedVectors(t *testing.T) {
 func TestDivideLimbsAgainstBigInt(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(7, 8))
-	toBig := func(limbs []uint32) *big.Int {
+	toBig := func(limbs []uint64) *big.Int {
 		v := new(big.Int)
+		base := new(big.Int).SetUint64(decimalLimbBase)
 		for _, limb := range slices.Backward(limbs) {
-			v.Mul(v, big.NewInt(int64(decimalLimbBase)))
-			v.Add(v, big.NewInt(int64(limb)))
+			v.Mul(v, base)
+			v.Add(v, new(big.Int).SetUint64(limb))
 		}
 		return v
 	}
 	// Witnesses for Algorithm D's add-back step (a qhat one too large after
-	// the two-limb correction), found by counting its extra limb steps.
-	for _, w := range [][2][]uint32{
-		{{205147989, 0, 999999999, 500000001}, {44626981, 999999999, 500000001}},
-		{{893001023, 999999999, 499999999, 499999999}, {556650913, 500000001, 500000000}},
-		{{0, 221779563, 500000001, 1, 499999999}, {431336675, 500000001, 499999999}},
+	// the two-limb correction).
+	for _, w := range [][2][]uint64{
+		{{205147989, 0, decimalLimbBase - 1, decimalLimbBase/2 + 1}, {44626981, decimalLimbBase - 1, decimalLimbBase/2 + 1}},
+		{{893001023, decimalLimbBase - 1, decimalLimbBase/2 - 1, decimalLimbBase/2 - 1}, {556650913, decimalLimbBase/2 + 1, decimalLimbBase / 2}},
+		{{0, 221779563, decimalLimbBase/2 + 1, 1, decimalLimbBase/2 - 1}, {431336675, decimalLimbBase/2 + 1, decimalLimbBase/2 - 1}},
 	} {
 		un, vn := len(w[0]), len(w[1])
-		u := append(append([]uint32(nil), w[0]...), make([]uint32, max(un, vn)+1-un)...)
-		v := append([]uint32(nil), w[1]...)
+		u := append(append([]uint64(nil), w[0]...), make([]uint64, max(un, vn)+1-un)...)
+		v := append([]uint64(nil), w[1]...)
 		wantQ, wantR := new(big.Int).QuoRem(toBig(w[0]), toBig(w[1]), new(big.Int))
 		var c divCount
-		q, _ := divideLimbs(u, un, v, make([]uint32, un-vn+2), &c)
+		q, _ := divideLimbs(u, un, v, make([]uint64, un-vn+2), &c)
 		if toBig(q).Cmp(wantQ) != 0 || toBig(u[:vn]).Cmp(wantR) != 0 {
 			t.Fatalf("add-back witness %v / %v: q=%v r=%v, want %v %v", w[0], w[1], toBig(q), toBig(u[:vn]), wantQ, wantR)
 		}
 	}
 	for range 20000 {
 		un, vn := 1+rng.IntN(12), 1+rng.IntN(6)
-		u := make([]uint32, max(un, vn)+1)
-		v := make([]uint32, vn)
+		u := make([]uint64, max(un, vn)+1)
+		v := make([]uint64, vn)
 		for i := range un {
-			u[i] = uint32(rng.Uint64N(decimalLimbBase))
+			u[i] = rng.Uint64N(decimalLimbBase)
 		}
 		for i := range vn {
-			v[i] = uint32(rng.Uint64N(decimalLimbBase))
+			v[i] = rng.Uint64N(decimalLimbBase)
 			if rng.IntN(4) == 0 {
-				v[i] = uint32(decimalLimbBase - 1)
+				v[i] = decimalLimbBase - 1
 			}
 		}
 		if v[vn-1] == 0 {
-			v[vn-1] = 1 + uint32(rng.IntN(5))
+			v[vn-1] = 1 + uint64(rng.IntN(5))
 		}
 		wantQ, wantR := new(big.Int).QuoRem(toBig(u[:un]), toBig(v), new(big.Int))
-		original := append([]uint32(nil), v...)
-		q, zero := divideLimbs(u, un, v, make([]uint32, max(un-vn+2, 2)), nil)
+		original := append([]uint64(nil), v...)
+		q, zero := divideLimbs(u, un, v, make([]uint64, max(un-vn+2, 2)), nil)
 		if toBig(q).Cmp(wantQ) != 0 || toBig(u[:vn]).Cmp(wantR) != 0 || zero != (wantR.Sign() == 0) {
 			t.Fatalf("u=%v v=%v: q=%v r=%v, want %v %v", u[:un], original, toBig(q), toBig(u[:vn]), wantQ, wantR)
 		}
@@ -620,7 +621,7 @@ func TestDivTariffBoundsCountedWork(t *testing.T) {
 		if !p.ok {
 			continue
 		}
-		var stack [divStackLimbs]uint32
+		var stack [divStackLimbs]uint64
 		num, den, quot, ok := divScratchBuffers(&stack, &s, p, 1)
 		if !ok {
 			continue
@@ -1283,14 +1284,14 @@ func TestFinishContextRefusesNegativeDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tPrime := range []int64{0, 100, math.MaxInt64 - 10} {
-		r := make([]uint32, 1, 2)
+		r := make([]uint64, 1, 2)
 		r[0] = 5
 		got, conditions, err := finishContext(r, divBelow, tPrime, 0, 0, false, &ctx, 1, limits{}, "probe")
 		if !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("t′=%d: (%v, %v, %v), want the checked refusal", tPrime, got, conditions, err)
 		}
 	}
-	r := make([]uint32, 1, 2)
+	r := make([]uint64, 1, 2)
 	r[0] = 5
 	got, conditions, err := finishContext(r, divExactClass, -3, 0, 0, false, &ctx, 1, limits{}, "probe")
 	if err != nil || conditions != 0 || got.String() != "0.005" {
@@ -1582,7 +1583,7 @@ func divSameResult(a Decimal, ac Conditions, ae error, b Decimal, bc Conditions,
 	if a.words != b.words || a.meta != b.meta || (a.slow == nil) != (b.slow == nil) || ac != bc || !reflect.DeepEqual(ae, be) {
 		return false
 	}
-	return a.slow == nil || slices.Equal(a.slow.limbs, b.slow.limbs)
+	return a.slow == nil || slices.Equal(a.slowLimbs(), b.slowLimbs())
 }
 
 // divInlineCorpus returns inline fast-path operands: inline dividends and

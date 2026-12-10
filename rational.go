@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"math/bits"
 
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
@@ -269,11 +270,11 @@ func ratAdmitted(operandWords, resultDigits uint64) bool {
 	if !ok || scratch > rt.MaxAddressBytes {
 		return false
 	}
-	limbs := 1 + (resultDigits-1)/9
-	if limbs > uint64(math.MaxInt)/4 {
+	count := digitLimbs(resultDigits)
+	if count > maxPhysicalLimbs {
 		return false
 	}
-	result, ok := tariff.RoundPage(limbs*4 + 64)
+	result, ok := tariff.RoundPage(count*8 + slowHolderBytes)
 	if !ok || result > rt.MaxObjectBytes {
 		return false
 	}
@@ -355,11 +356,11 @@ func (s *ratSource) plan(t int64) ratPlan {
 }
 
 // digits computes q = trunc(|n|·10^k / d) (or |n| / (d·10^−k)) and the half
-// class of the discarded part, then converts q to base-10^9 limbs with a
+// class of the discarded part, then converts q to base-10^18 limbs with a
 // spare limb for the finisher's rounding carry.
-func (s *ratSource) digits(p ratPlan) ([]uint32, divHalf) {
+func (s *ratSource) digits(p ratPlan) ([]uint64, divHalf) {
 	if p.tiny {
-		return make([]uint32, 0, 2), divBelow
+		return make([]uint64, 0, 2), divBelow
 	}
 	// The signed numerator is used directly: QuoRem truncates toward zero,
 	// so |q| and |rem| are the magnitudes' quotient and remainder.
@@ -399,22 +400,22 @@ func (s *ratSource) digits(p ratPlan) ([]uint32, divHalf) {
 // multiplication.
 const ratTextConversionWords = 32
 
-// bigToLimbs converts a nonnegative big.Int to little-endian base-10^9
+// bigToLimbs converts a nonnegative big.Int to little-endian base-10^18
 // limbs, trimmed, with one spare zero limb of capacity.
-func bigToLimbs(x *big.Int) []uint32 { return bigToLimbsCounted(x, nil) }
+func bigToLimbs(x *big.Int) []uint64 { return bigToLimbsCounted(x, nil) }
 
-func bigToLimbsCounted(x *big.Int, count *ratCount) []uint32 {
+func bigToLimbsCounted(x *big.Int, count *ratCount) []uint64 {
 	words := x.Bits()
 	if len(words) > ratTextConversionWords {
 		// math/big's divide-and-conquer text conversion is subquadratic;
-		// its digits are packed into limbs nine at a time.
+		// its digits are packed into limbs eighteen at a time.
 		text := x.Append(nil, 10)
-		out := make([]uint32, 1+(len(text)-1)/9+1)
+		out := make([]uint64, digitLimbs(uint64(len(text)))+1)
 		used := 0
-		for end := len(text); end > 0; end -= 9 {
-			var limb uint32
-			for _, c := range text[max(end-9, 0):end] {
-				limb = limb*10 + uint32(c-'0')
+		for end := len(text); end > 0; end -= decimalLimbDigits {
+			var limb uint64
+			for _, c := range text[max(end-decimalLimbDigits, 0):end] {
+				limb = limb*10 + uint64(c-'0')
 			}
 			out[used] = limb
 			used++
@@ -426,39 +427,48 @@ func bigToLimbsCounted(x *big.Int, count *ratCount) []uint32 {
 
 // bigToLimbsByWords is bigToLimbs by repeated limb multiplication, which
 // allocates only the result.
-func bigToLimbsByWords(x *big.Int, count *ratCount) []uint32 {
+func bigToLimbsByWords(x *big.Int, count *ratCount) []uint64 {
 	words := x.Bits()
 	n := uint64(len(words)) * uint64(bits.UintSize)
 	u, _, _ := binaryEnvelope(max(n, 1))
-	out := make([]uint32, 1+(u-1)/9+1)
+	out := make([]uint64, digitLimbs(u)+1)
 	used := 0
-	chunks := n / 32
-	for chunkIndex := chunks; chunkIndex > 0; chunkIndex-- {
-		position := chunkIndex - 1
-		var chunk uint32
-		if bits.UintSize == 32 {
-			chunk = uint32(words[int(position)])
-		} else {
-			word := uint64(words[int(position/2)])
-			if position%2 == 0 {
-				chunk = uint32(word)
-			} else {
-				chunk = uint32(word >> 32)
+	if bits.UintSize == 64 {
+		for wi := len(words) - 1; wi >= 0; wi-- {
+			carry := uint64(words[wi])
+			for i := range used {
+				q, rem := limbs.DivBase128(out[i], carry)
+				out[i] = rem
+				carry = q
+			}
+			for carry != 0 {
+				q := carry / decimalLimbBase
+				out[used] = carry - q*decimalLimbBase
+				carry = q
+				used++
+			}
+			if count != nil {
+				count.limbSteps += uint64(used)
 			}
 		}
-		carry := uint64(chunk)
-		for i := range used {
-			scalar := uint64(out[i])*(1<<32) + carry
-			out[i] = uint32(scalar % decimalLimbBase)
-			carry = scalar / decimalLimbBase
-		}
-		for carry != 0 {
-			out[used] = uint32(carry % decimalLimbBase)
-			carry /= decimalLimbBase
-			used++
-		}
-		if count != nil {
-			count.limbSteps += uint64(used)
+	} else {
+		for wi := len(words) - 1; wi >= 0; wi-- {
+			carry := uint64(words[wi])
+			for i := range used {
+				p := out[i]
+				q, rem := limbs.DivBase128(p>>32, p<<32|carry)
+				out[i] = rem
+				carry = q
+			}
+			for carry != 0 {
+				q := carry / decimalLimbBase
+				out[used] = carry - q*decimalLimbBase
+				carry = q
+				used++
+			}
+			if count != nil {
+				count.limbSteps += uint64(used)
+			}
 		}
 	}
 	return out[:used]
@@ -497,6 +507,10 @@ func fromRatToExponent(r *big.Rat, target int32, mode RoundingMode, budget limit
 	// quotient is exact, which decides its refusal.
 	if budget.MaxDigits != 0 && mode != Exact && !p.tiny && s.quotientDigitsFloor(p.k) > budget.MaxDigits {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if p.tiny {
+		var tiny [2]uint64
+		return finishToExponent(tiny[:0], divBelow, t, 0, s.negative, mode, p.charge, budget, op)
 	}
 	q, class := s.digits(p)
 	return finishToExponent(q, class, t, 0, s.negative, mode, p.charge, budget, op)
@@ -612,6 +626,10 @@ func fromRatContextGeneral(r *big.Rat, ctx Context, budget limits, op string) (D
 		// The exact attempt proved the value does not terminate, so Exact
 		// refuses without the division (a guarded overflow refuses alike).
 		return contextExactRefusal(op)
+	}
+	if p.tiny {
+		var tiny [2]uint64
+		return finishContext(tiny[:0], divBelow, tPrime, etiny, 0, s.negative, &ctx, charge, budget, op)
 	}
 	q, class := s.digits(p)
 	return finishContext(q, class, tPrime, etiny, 0, s.negative, &ctx, charge, budget, op)
@@ -782,11 +800,11 @@ func fiveLadder(x, quotient, rem, five *big.Int, limit, v uint64, count *ratCoun
 	return x, quotient, v
 }
 
-func (s *ratSource) exactDigits(e ratExactPlan) (q []uint32, m uint64, terminating bool) {
+func (s *ratSource) exactDigits(e ratExactPlan) (q []uint64, m uint64, terminating bool) {
 	return s.exactDigitsCounted(e, nil)
 }
 
-func (s *ratSource) exactDigitsCounted(e ratExactPlan, count *ratCount) (q []uint32, m uint64, terminating bool) {
+func (s *ratSource) exactDigitsCounted(e ratExactPlan, count *ratCount) (q []uint64, m uint64, terminating bool) {
 	denominator := s.d
 	if denominator == nil {
 		denominator = big.NewInt(1) // admitted work, never the precharge
@@ -1029,7 +1047,7 @@ func countTrailingZeros(v *coefficientView) uint64 {
 	for i := range v.count {
 		limb := v.limb(i)
 		if limb == 0 {
-			z += 9
+			z += decimalLimbDigits
 			continue
 		}
 		for limb%10 == 0 {

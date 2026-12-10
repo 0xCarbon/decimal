@@ -501,10 +501,9 @@ func TestArithmeticLogicalResultQuotaOnReuse(t *testing.T) {
 
 func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
 	t.Parallel()
-	// On 386 this is a synthetic plan just beyond the maximum addressable
-	// uint32 slice byte count; no allocation is attempted. On 64-bit the
-	// corresponding digit count exceeds uint64 and cannot be represented.
-	maxLimbs := uint64(math.MaxInt) / 4
+	// Physical limb slices are capped by both addressable memory (MaxInt/8)
+	// and the 29-bit slowLen field in Decimal.meta.
+	maxLimbs := maxPhysicalLimbs
 	assertResource := func(op string, err error) {
 		t.Helper()
 		var oe *Error
@@ -512,8 +511,8 @@ func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
 			t.Fatalf("%s physical preflight identity: %v", op, err)
 		}
 	}
-	if maxLimbs <= math.MaxUint64/9 {
-		digits := maxLimbs*9 + 1
+	if maxLimbs <= math.MaxUint64/decimalLimbDigits {
+		digits := maxLimbs*decimalLimbDigits + 1
 		for _, op := range []string{"Context.Add", "Context.Sub"} {
 			_, err := arithmeticLimbCount(digits, op)
 			assertResource(op, err)
@@ -539,8 +538,8 @@ func TestArithmeticSharedSlowOperandsConcurrent(t *testing.T) {
 	if a.slow == nil || b.slow == nil {
 		t.Fatal("shared-operand test requires two slow coefficients")
 	}
-	aLimbs := slices.Clone(a.slow.limbs)
-	bLimbs := slices.Clone(b.slow.limbs)
+	aLimbs := slices.Clone(a.slowLimbs())
+	bLimbs := slices.Clone(b.slowLimbs())
 	aBefore, bBefore := a.coefficientDigits(), b.coefficientDigits()
 	ai, _ := new(big.Int).SetString(aBefore, 10)
 	bi, _ := new(big.Int).SetString(bBefore, 10)
@@ -575,7 +574,7 @@ func TestArithmeticSharedSlowOperandsConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if !slices.Equal(a.slow.limbs, aLimbs) || !slices.Equal(b.slow.limbs, bLimbs) || a.coefficientDigits() != aBefore || b.coefficientDigits() != bBefore {
+	if !slices.Equal(a.slowLimbs(), aLimbs) || !slices.Equal(b.slowLimbs(), bLimbs) || a.coefficientDigits() != aBefore || b.coefficientDigits() != bBefore {
 		t.Fatal("published slow operand changed")
 	}
 }
@@ -761,7 +760,7 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 			if left.slow == nil || right.slow != left.slow {
 				t.Fatal("test did not construct a shared slow holder")
 			}
-			before := slices.Clone(left.slow.limbs)
+			before := slices.Clone(left.slowLimbs())
 			var got Decimal
 			var err error
 			if tc.operation == "add" {
@@ -784,9 +783,9 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 				if got.slow == nil || got.slow == left.slow {
 					t.Fatal("successful result must own an independent slow holder")
 				}
-				got.slow.limbs[0] ^= 1 // test-only alias challenge
+				got.slowLimbs()[0] ^= 1 // test-only alias challenge
 			}
-			if !slices.Equal(left.slow.limbs, before) || !slices.Equal(right.slow.limbs, before) || left.coefficientDigits() != tc.digits || right.coefficientDigits() != tc.digits || left.negative() || right.negative() != (tc.operation == "sub") {
+			if !slices.Equal(left.slowLimbs(), before) || !slices.Equal(right.slowLimbs(), before) || left.coefficientDigits() != tc.digits || right.coefficientDigits() != tc.digits || left.negative() || right.negative() != (tc.operation == "sub") {
 				t.Fatal("shared slow operand changed")
 			}
 		})
@@ -888,13 +887,13 @@ func TestArithmeticCarryRefusalPreallocationAndOwnership(t *testing.T) {
 	for _, width := range []int{1, 1000} {
 		digits := strings.Repeat("9", width)
 		a, b := MustParse(digits), One()
-		var before []uint32
+		var before []uint64
 		if a.slow != nil {
-			before = slices.Clone(a.slow.limbs)
+			before = slices.Clone(a.slowLimbs())
 		}
 		got, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(width)})).Add(a, b)
 		assertCarryRefusal(t, got, err, "Context.Add")
-		if a.coefficientDigits() != digits || b.coefficientDigits() != "1" || (a.slow != nil && !slices.Equal(a.slow.limbs, before)) {
+		if a.coefficientDigits() != digits || b.coefficientDigits() != "1" || (a.slow != nil && !slices.Equal(a.slowLimbs(), before)) {
 			t.Fatal("refusal mutated an operand")
 		}
 		admitted, _, admitErr := (Context{}.WithBudget(Budget{MaxDigits: uint64(width + 1)})).Add(a, b)
@@ -1596,9 +1595,9 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 	for _, literal := range []string{strings.Repeat("9", 80) + "E-40", "1234.50"} {
 		x := MustParse(literal)
 		text, exponent := x.String(), x.exponent()
-		var limbs []uint32
+		var limbs []uint64
 		if x.slow != nil {
-			limbs = slices.Clone(x.slow.limbs)
+			limbs = slices.Clone(x.slowLimbs())
 		}
 		r, ok := new(big.Rat).SetString(literal)
 		if !ok {
@@ -1618,7 +1617,7 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 		fresh := func() Decimal { return MustParse(literal) }
 		checkUnchanged := func(name string) {
 			t.Helper()
-			if x.String() != text || x.exponent() != exponent || (limbs != nil && !slices.Equal(x.slow.limbs, limbs)) {
+			if x.String() != text || x.exponent() != exponent || (limbs != nil && !slices.Equal(x.slowLimbs(), limbs)) {
 				t.Fatalf("%s mutated its aliased receiver/operand %s", name, literal)
 			}
 		}
@@ -1880,12 +1879,12 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 				a, b := pair.a, pair.b
 				aText, bText := a.String(), b.String()
 				aSlow, bSlow := a.slow, b.slow
-				var aLimbs, bLimbs []uint32
+				var aLimbs, bLimbs []uint64
 				if aSlow != nil {
-					aLimbs = slices.Clone(aSlow.limbs)
+					aLimbs = slices.Clone(a.slowLimbs())
 				}
 				if bSlow != nil {
-					bLimbs = slices.Clone(bSlow.limbs)
+					bLimbs = slices.Clone(b.slowLimbs())
 				}
 				got, err := c.run(a, b)
 				var oe *Error
@@ -1901,7 +1900,7 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 					t.Fatalf("refusal allocated %d bytes, want only the error object", bytes)
 				}
 				if a.String() != aText || b.String() != bText || a.slow != aSlow || b.slow != bSlow ||
-					aSlow != nil && !slices.Equal(aSlow.limbs, aLimbs) || bSlow != nil && !slices.Equal(bSlow.limbs, bLimbs) {
+					aSlow != nil && !slices.Equal(a.slowLimbs(), aLimbs) || bSlow != nil && !slices.Equal(b.slowLimbs(), bLimbs) {
 					t.Fatal("refusal changed an operand")
 				}
 			})
@@ -1958,11 +1957,11 @@ func dispatchSample(r *rand.Rand, base int32) (Decimal, *big.Int) {
 	exponent := int64(base) + int64(r.Intn(41)-20)
 	exponent = max(math.MinInt32, min(math.MaxInt32, exponent))
 	negative := c.Sign() != 0 && r.Intn(2) == 0
-	var limbs []uint32
-	billion := new(big.Int).SetUint64(decimalLimbBase)
+	var limbs []uint64
+	limbBase := new(big.Int).SetUint64(decimalLimbBase)
 	for q, m := new(big.Int).Set(c), new(big.Int); q.Sign() != 0; {
-		q.DivMod(q, billion, m)
-		limbs = append(limbs, uint32(m.Uint64()))
+		q.DivMod(q, limbBase, m)
+		limbs = append(limbs, m.Uint64())
 	}
 	d := publishOwned(limbs, int32(exponent), negative)
 	if negative {

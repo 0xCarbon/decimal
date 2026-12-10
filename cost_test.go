@@ -1711,15 +1711,16 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		return (n + 8191) &^ 8191
 	}
-	holder := uint64(3*strconv.IntSize/8 + 36)
+	physLimbs := func(d uint64) uint64 { return 1 + (d-1)/decimalLimbDigits }
 	publish := func(digits uint64) uint64 {
 		if digits <= 38 {
 			return 0
 		}
-		if count := limbs(digits); count > 9 {
-			return bound(holder) + bound(4*count)
+		total := bound(8 * physLimbs(digits))
+		if slowHolderBytes != 0 {
+			total += bound(slowHolderBytes)
 		}
-		return bound(holder)
+		return total
 	}
 	for range 2000 {
 		dx, dy := uint64(1+r.IntN(300)), uint64(1+r.IntN(120))
@@ -2189,7 +2190,7 @@ func powTestReciprocalPlan(d, m uint64) (exponent, digits, limbs uint64) {
 		top--
 	}
 	for i := top - 1; i >= 0; i-- {
-		limbs = max(limbs, 2*powTestLimbs(size(M>>uint(i+1))), powTestLimbs(size(M>>uint(i)))+1)
+		limbs = max(limbs, 2*digitLimbs(size(M>>uint(i+1))), digitLimbs(size(M>>uint(i)))+1)
 	}
 	return M, size(M), limbs
 }
@@ -2376,10 +2377,10 @@ func TestEstimatePowBound(t *testing.T) {
 	// zero (z mod 9 ≠ 0), forced through every level: each level's buffers,
 	// the exact plan's buffers, the stripped copy of c and the padded result.
 	heapOf := func(limbs uint64) uint64 {
-		if limbs <= 160 {
+		if limbs <= powStackLimbs {
 			return 0
 		}
-		return tariff.AllocBound(new(tariff.Tally), 4*limbs)
+		return tariff.AllocBound(new(tariff.Tally), 8*limbs)
 	}
 	big2 := powDecimal(new(big.Int).Lsh(big.NewInt(1), 5000), 0)
 	est, err := cost.EstimatePow(ShapeOf(big2), -2, Context{}.Spec())
@@ -2389,7 +2390,7 @@ func TestEstimatePowBound(t *testing.T) {
 	checkArithmeticEstimate(t, "2^5000 ^-2", est, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(big2, -2); return err })
 	_, digits5, limbs5 := powTestReciprocalPlan(1506, 2)
 	var tally tariff.Tally
-	if want := heapOf(powTestLimbs(1506)) + heapOf(2*(limbs5+1)) + publishBytes(&tally, digits5, powTestLimbs(digits5)); est.HeapBytes != want {
+	if want := heapOf(digitLimbs(1506)) + heapOf(2*(limbs5+1)) + publishBytes(&tally, digits5, digitLimbs(digits5)); est.HeapBytes != want {
 		t.Fatalf("EstimatePow(2^5000, -2) heap %d, closed form %d", est.HeapBytes, want)
 	}
 	zeroed := MustParse(strings.Repeat("9", 1500) + "0")
@@ -2406,11 +2407,11 @@ func TestEstimatePowBound(t *testing.T) {
 	})
 	var levelHeap uint64
 	for w := uint64(34 + 1 + 3); w < 2*1501; w *= 2 {
-		tw := powTestLimbs(w)
+		tw := digitLimbs(w)
 		levelHeap += heapOf(4*(tw+1) + 2*tw + 1)
 	}
-	// m = 2: one squaring of c at 1,501 digits, 2·t(1501) = 334 limbs.
-	exactLimbs := 2*(334+1) + powTestLimbs(1501) + powTestLimbs(34) + 1
+	// m = 2: one squaring of c at 1,501 digits, 2·digitLimbs(1501) = 168 limbs.
+	exactLimbs := 2*(2*digitLimbs(1501)+1) + digitLimbs(1501) + digitLimbs(34) + 1
 	if want := levelHeap + heapOf(exactLimbs); est.HeapBytes != want {
 		t.Fatalf("EstimatePow(1501 digits, 2, p=34) heap %d, closed form %d", est.HeapBytes, want)
 	}
@@ -2426,7 +2427,7 @@ func TestEstimatePowBound(t *testing.T) {
 		est, err := cost.EstimatePow(ShapeOf(v), 0, ctx.Spec())
 		work, _ := contextFinalCharge(1, uint64(p))
 		var tally tariff.Tally
-		if heap := publishBytes(&tally, uint64(p), powTestLimbs(uint64(p))); err != nil || est.WorkUnits != work || est.Digits != uint64(p) || est.HeapBytes != heap {
+		if heap := publishBytes(&tally, uint64(p), digitLimbs(uint64(p))); err != nil || est.WorkUnits != work || est.Digits != uint64(p) || est.HeapBytes != heap {
 			t.Fatalf("n=0 with 1 overflowing, p=%d: %+v %v, want W=%d N=%d heap %d", p, est, err, work, p, heap)
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("n=0 overflow p=%d", p), est, func(b Budget) error {
@@ -3135,9 +3136,9 @@ func TestEstimateFMABound(t *testing.T) {
 // division fit the estimator, as do the separate live power/division arenas.
 func TestEstimateExactProbeHeap(t *testing.T) {
 	var exact, fallback int
-	exponents := []uint{200, 900}
+	exponents := []uint{500, 900}
 	if testing.Short() {
-		exponents = []uint{200}
+		exponents = []uint{500}
 	}
 	for _, exponent := range exponents {
 		den := new(big.Int).Lsh(big.NewInt(1), exponent)

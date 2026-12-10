@@ -19,7 +19,7 @@ import (
 // limbs, independently of the arithmetic under test.
 func quoRemParts(d Decimal) (*big.Int, int32) {
 	v := coefficientViewOf(d)
-	limbs := make([]uint32, v.count)
+	limbs := make([]uint64, v.count)
 	for i := range limbs {
 		limbs[i] = v.limb(i)
 	}
@@ -706,6 +706,7 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 		calls = append(calls, call{x, y, quoRemOps[rng.IntN(3)]})
 	}
 	big1, big2 := strings.Repeat("7", 500), strings.Repeat("3", 300)
+	big900 := strings.Repeat("7", 900)
 	for _, w := range []struct {
 		x, y string
 		op   intDivOp
@@ -717,6 +718,7 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 		{big1 + "E+3000", big2, intDivRem}, {big1 + "E+3000", big2, intDivRemNear},
 		{"7E+3000", big2, intDivRem},
 		{big1, "9" + big1, intDivRemNear}, {big1, "1" + strings.Repeat("0", 500), intDivRemNear},
+		{big900, "1" + strings.Repeat("0", 900), intDivRemNear},
 		{"7E+3000", "12345678901234567890123456789012345678901234567891", intDivRem}, {"7E+3000", "12345678901234567890123456789012345678901234567891", intDivRemNear},
 		{big2 + "E+1", "9" + big1 + "E-1", intDivRem}, {big2 + "E+1", "9" + big1 + "E-1", intDivRemNear},
 		{"0E+5", big2, intDivRem}, {"0E+5", big2, intDivQuo},
@@ -949,7 +951,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 		s := intDivShape{dx: 20, dy: 20, ex: ex, ey: ey}
 		plan := planIntDiv(intDivRem, s, false, 0, intDivForceNone)
 		stream := planIntDiv(intDivRem, s, false, 0, intDivForceStream)
-		if plan.path != intDivModular || plan.arena != 25 || stream.c <= lastStream {
+		if plan.path != intDivModular || plan.arena != 18 || stream.c <= lastStream {
 			t.Fatalf("k=%d: path %s arena %d, stream C %d after %d", k, plan.path, plan.arena, stream.c, lastStream)
 		}
 		lastStream = stream.c
@@ -958,7 +960,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 		}
 		byBits[bits.Len64(uint64(k))] = plan.c
 		got, _, err, c := countedQuoRem(x, y, intDivRem, Context{}, Budget{}, intDivForceNone)
-		if err != nil || c.path.units > plan.c || c.arena != 25 {
+		if err != nil || c.path.units > plan.c || c.arena != 18 {
 			t.Fatalf("k=%d: (%v, %v) work %d > C %d, arena %d", k, got, err, c.path.units, plan.c, c.arena)
 		}
 		cy, _ := new(big.Int).SetString(d20, 10)
@@ -995,7 +997,7 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 100})).Rem(x, y); err != nil {
 		t.Fatalf("digit cap at N = dx: %v", err)
 	}
-	holder, limbs := x.slow, append([]uint32(nil), x.slow.limbs...)
+	holder, limbs := x.slow, append([]uint64(nil), x.slowLimbs()...)
 	xc, rc := x, r
 	var wg sync.WaitGroup
 	for i := range 8 {
@@ -1026,7 +1028,7 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if x.slow != holder || r.slow != holder || !slices.Equal(holder.limbs, limbs) || x.String() != MustParse(text).String() || r.String() != x.String() {
+	if x.slow != holder || r.slow != holder || !slices.Equal(x.slowLimbs(), limbs) || x.String() != MustParse(text).String() || r.String() != x.String() {
 		t.Fatalf("operand or result changed: %v %v", x, r)
 	}
 }

@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // How Pow computes integer powers: write the operand's
@@ -210,7 +212,7 @@ type powPlan struct {
 }
 
 func powStepCharge(a, b uint64) (uint64, bool) {
-	ta, tb := digitLimbs(a), digitLimbs(b)
+	ta, tb := tariffTiles(a), tariffTiles(b)
 	tiles, ok1 := arithmeticMul(ta, tb)
 	total, ok2 := checkedSum(tiles, a, b)
 	return total, ok1 && ok2
@@ -268,13 +270,13 @@ func newPowPlanBound(l powLog, d, mMax uint64) powPlan {
 
 // powStackLimbs holds the scratch of every Decimal128 truncated level and
 // of exact powers of up to about 250 digits.
-const powStackLimbs = 160
+const powStackLimbs = 80
 
 // powArena hands out consecutive, capacity-bounded slices of one scratch
 // buffer, so a kernel's buffers are one allocation (or the caller's stack).
-type powArena struct{ buf []uint32 }
+type powArena struct{ buf []uint64 }
 
-func (a *powArena) take(n uint64) []uint32 {
+func (a *powArena) take(n uint64) []uint64 {
 	s := a.buf[:n:n]
 	a.buf = a.buf[n:]
 	return s
@@ -282,7 +284,7 @@ func (a *powArena) take(n uint64) []uint32 {
 
 // powScratch returns total limbs from the caller's stack when they fit,
 // after physical admission of the heap plan and a result of resultDigits.
-func powScratch(stack *[powStackLimbs]uint32, total, resultDigits uint64) (powArena, bool) {
+func powScratch(stack *[powStackLimbs]uint64, total, resultDigits uint64) (powArena, bool) {
 	if !divAdmitted(total, resultDigits) {
 		return powArena{}, false
 	}
@@ -291,28 +293,28 @@ func powScratch(stack *[powStackLimbs]uint32, total, resultDigits uint64) (powAr
 		clear(buf)
 		return powArena{buf: buf}, true
 	}
-	return powArena{buf: make([]uint32, total)}, true
+	return powArena{buf: make([]uint64, total)}, true
 }
 
 // powView is a read-only view of trimmed limbs.
-func powView(r []uint32) coefficientView { return coefficientView{slow: r, count: len(r)} }
+func powView(r []uint64) coefficientView { return coefficientView{slow: r, count: len(r)} }
 
 // powTop returns the leading 19 digits of a dfull-digit coefficient,
 // padded with zeros when it is shorter.
 func powTop(v *coefficientView, dfull uint64) uint64 {
-	limbs := v.limbs()
-	i := len(limbs) - 1
-	m := uint64(limbs[i])
-	digits := int(limbDigits(limbs[i]))
-	for i--; i >= 0 && digits+9 <= 19; i-- {
-		m = m*decimalLimbBase + uint64(limbs[i])
-		digits += 9
-	}
-	if i >= 0 && digits < 19 {
-		keep := 19 - digits
-		q, _ := divPow10Word(uint64(limbs[i]), 9-keep)
-		m = m*pow10Words[keep] + q
-		return m
+	ls := v.limbs()
+	i := len(ls) - 1
+	m := ls[i]
+	digits := int(limbDigits(ls[i]))
+	if i--; i >= 0 {
+		if digits+decimalLimbDigits <= 19 {
+			m = m*decimalLimbBase + ls[i]
+			digits += decimalLimbDigits
+		} else {
+			keep := 19 - digits
+			q, _ := divPow10Word(ls[i], decimalLimbDigits-keep)
+			return m*pow10Words[keep] + q
+		}
 	}
 	if digits < 19 {
 		m *= pow10Words[19-digits]
@@ -322,19 +324,19 @@ func powTop(v *coefficientView, dfull uint64) uint64 {
 
 // powTruncate writes ⌊v/10^s⌋ into out (which has room for it) and returns
 // it trimmed.
-func powTruncate(v *coefficientView, s uint64, out []uint32) []uint32 {
+func powTruncate(v *coefficientView, s uint64, out []uint64) []uint64 {
 	clear(out)
 	return trimLimbs(out[:shiftLimbsRight(out, v.limbs(), s)])
 }
 
 // powStrip is c = C/10^z as a view: a subslice of C's limbs when z is a
 // whole number of limbs, otherwise a shifted copy in buf.
-func powStrip(v *coefficientView, z uint64, buf []uint32) coefficientView {
+func powStrip(v *coefficientView, z uint64, buf []uint64) coefficientView {
 	if z == 0 {
 		return *v
 	}
-	if z%9 == 0 && v.slow != nil {
-		s := v.slow[z/9:]
+	if z%decimalLimbDigits == 0 && v.slow != nil {
+		s := v.slow[z/decimalLimbDigits:]
 		return coefficientView{slow: s, count: len(s)}
 	}
 	return powView(powTruncate(v, z, buf))
@@ -342,7 +344,7 @@ func powStrip(v *coefficientView, z uint64, buf []uint32) coefficientView {
 
 // powStripLimbs is the scratch powStrip needs.
 func powStripLimbs(v *coefficientView, z, dc uint64) uint64 {
-	if z == 0 || z%9 == 0 && v.slow != nil {
+	if z == 0 || z%decimalLimbDigits == 0 && v.slow != nil {
 		return 0
 	}
 	return digitLimbs(dc)
@@ -350,7 +352,7 @@ func powStripLimbs(v *coefficientView, z, dc uint64) uint64 {
 
 // powMultiply writes a·b into out (cleared, len(a)+len(b) limbs), counts
 // t(a)·t(b)+a+b and returns the trimmed product.
-func powMultiply(out []uint32, a, b *coefficientView, cnt *powCount) []uint32 {
+func powMultiply(out []uint64, a, b *coefficientView, cnt *powCount) []uint64 {
 	out = out[:a.count+b.count]
 	clear(out)
 	fillMultiply(out, a, b)
@@ -366,7 +368,7 @@ func powMultiply(out []uint32, a, b *coefficientView, cnt *powCount) []uint32 {
 // over exact limbs. x and y hold the plan's limbs plus one spare each; the
 // result, trimmed, keeps a zero limb beyond its length for a rounding
 // carry.
-func powExact(c *coefficientView, m uint64, x, y []uint32, cnt *powCount) []uint32 {
+func powExact(c *coefficientView, m uint64, x, y []uint64, cnt *powCount) []uint64 {
 	cur := x[:c.count]
 	for i := range cur {
 		cur[i] = c.limb(i)
@@ -389,7 +391,7 @@ func powExact(c *coefficientView, m uint64, x, y []uint32, cnt *powCount) []uint
 // powPublish publishes an exact coefficient r followed by zeros trailing
 // zeros, at exponent, after the final digit cap. W = B was admitted before
 // the work. The result never aliases scratch.
-func powPublish(r []uint32, zeros uint64, exponent int64, negative bool, budget limits, op string, cnt *powCount) (Decimal, error) {
+func powPublish(r []uint64, zeros uint64, exponent int64, negative bool, budget limits, op string, cnt *powCount) (Decimal, error) {
 	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
 		return arithmeticFailure(op, ErrExponentRange)
 	}
@@ -407,13 +409,13 @@ func powPublish(r []uint32, zeros uint64, exponent int64, negative bool, budget 
 	cnt.add(zeros)
 	count := digitLimbs(n)
 	if n <= 38 {
-		var inline [5]uint32
+		var inline [3]uint64
 		out := inline[:count]
 		powShiftLeft(out, r, zeros)
 		return publishInlineArithmetic(out, e, negative), nil
 	}
-	if count <= slowSmallLimbs {
-		var small [slowSmallLimbs]uint32
+	if count <= slowStackLimbs {
+		var small [slowStackLimbs]uint64
 		out := small[:count]
 		powShiftLeft(out, r, zeros)
 		return publishScratch(out, e, negative), nil
@@ -421,24 +423,31 @@ func powPublish(r []uint32, zeros uint64, exponent int64, negative bool, budget 
 	if _, err := arithmeticLimbCount(n, op); err != nil {
 		return Decimal{}, err
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	powShiftLeft(out, r, zeros)
 	return publishOwned(out, e, negative), nil
 }
 
 // powShiftLeft writes r·10^k into out, which holds exactly that many limbs.
-func powShiftLeft(out, r []uint32, k uint64) {
+func powShiftLeft(out, r []uint64, k uint64) {
 	clear(out)
-	whole, part := k/9, k%9
-	factor := uint64(decimalPowers[part])
+	whole, part := k/decimalLimbDigits, k%decimalLimbDigits
+	if part == 0 {
+		copy(out[whole:], r)
+		return
+	}
+	factor := pow10Words[part]
 	var carry uint64
 	for i, limb := range r {
-		v := uint64(limb)*factor + carry
-		out[whole+uint64(i)] = uint32(v % decimalLimbBase)
-		carry = v / decimalLimbBase
+		hi, lo := bits.Mul64(limb, factor)
+		lo, c := bits.Add64(lo, carry, 0)
+		hi += c
+		q, rem := limbs.DivBase128(hi, lo)
+		out[whole+uint64(i)] = rem
+		carry = q
 	}
 	if carry != 0 {
-		out[whole+uint64(len(r))] = uint32(carry)
+		out[whole+uint64(len(r))] = carry
 	}
 }
 
@@ -600,7 +609,7 @@ func (o *powOperand) powPositive(m uint64, e int32, negative bool, budget limits
 	}
 	strip := powStripLimbs(&o.v, o.z, o.d)
 	total, ok := checkedSum(2*(plan.limbs+1), strip)
-	var stack [powStackLimbs]uint32
+	var stack [powStackLimbs]uint64
 	arena, admittedPlan := powScratch(&stack, total, hi)
 	if !ok || !admittedPlan {
 		return arithmeticFailure(op, ErrInsufficientStorage)
@@ -637,18 +646,18 @@ func powPredicateMax(d uint64, five bool) uint64 {
 // at most one pass fails or finishes on a single limb.
 func powPredicateCharge(d uint64, five bool) (uint64, bool) {
 	_, _, step := powPredicateSteps(five)
-	return arithmeticMul(digitLimbs(d), 1+powPredicateMax(d, five)/step)
+	return arithmeticMul(tariffTiles(d), 1+powPredicateMax(d, five)/step)
 }
 
 // powPredicate reports whether the trimmed limbs v (destroyed) are 2^a (or
 // 5^a when five), and a.
-func powPredicate(v []uint32, five bool, cnt *powCount) (uint64, bool) {
+func powPredicate(v []uint64, five bool, cnt *powCount) (uint64, bool) {
 	base, q, step := powPredicateSteps(five)
 	var a uint64
 	for {
 		cnt.add(uint64(len(v)))
-		if len(v) == 1 && uint64(v[0]) < q {
-			x := uint64(v[0])
+		if len(v) == 1 && v[0] < q {
+			x := v[0]
 			for x > 1 {
 				if x%base != 0 {
 					return 0, false
@@ -660,9 +669,10 @@ func powPredicate(v []uint32, five bool, cnt *powCount) (uint64, bool) {
 		}
 		var r uint64
 		for i := len(v) - 1; i >= 0; i-- {
-			cur := r*decimalLimbBase + uint64(v[i])
-			v[i] = uint32(cur / q)
-			r = cur % q
+			hi, lo := bits.Mul64(r, decimalLimbBase)
+			lo, c := bits.Add64(lo, v[i], 0)
+			hi += c
+			v[i], r = bits.Div64(hi, lo, q)
 		}
 		if r != 0 {
 			return 0, false
@@ -686,7 +696,7 @@ func (o *powOperand) powReciprocal(m uint64, e int32, negative bool, budget limi
 	default:
 		return Decimal{}, conditionError(op, Inexact, powRemedy)
 	}
-	var stack [powStackLimbs]uint32
+	var stack [powStackLimbs]uint64
 	var a uint64
 	prior := o.scan
 	if o.d > 1 || o.lastDigit() != 1 {
@@ -728,7 +738,7 @@ func (o *powOperand) powReciprocal(m uint64, e int32, negative bool, budget limi
 	if a == 0 {
 		base = 1
 	}
-	bv := coefficientView{inline: [5]uint32{uint32(base)}, count: 1}
+	bv := coefficientView{inline: [3]uint64{base}, count: 1}
 	plan := newPowPlan(newPowLog(base*1_000_000_000_000_000_000, true), 1, power)
 	charge, ok := arithmeticAdd(prior, plan.charge)
 	if !plan.ok || !admitted(budget.MaxDigits, plan.lo, true) || !admitted(budget.MaxWork, charge, ok) {
@@ -764,8 +774,8 @@ func powGuard(m uint64) uint64 {
 // dy + 1, the normalization 2(tn+n+1) and the loop 2(tn−n+1)(n+1), with
 // tn − n ≤ ⌈(p+1)/9⌉ for every divisor of at most dy digits).
 func powDivCharge(dy, p uint64) (uint64, bool) {
-	n := digitLimbs(dy)
-	tn := digitLimbs(dy + p + 1)
+	n := tariffTiles(dy)
+	tn := tariffTiles(dy + p + 1)
 	base, ok1 := checkedSum(dy+p+1, dy, 1)
 	loop, ok2 := arithmeticMul((p+9)/9+1, n+1)
 	loop, ok3 := arithmeticMul(loop, 2)
@@ -785,7 +795,7 @@ func powDivLimbs(dy, p uint64) (num, den, quot uint64) {
 // truncated exponentiations of at most 2⌈log2 m⌉ products each at
 // t(w)²+2w, plus two reciprocal divisions for n < 0.
 func powLevelCharge(w, m, p uint64, reciprocal bool) (uint64, bool) {
-	tw := digitLimbs(w)
+	tw := tariffTiles(w)
 	product, ok1 := arithmeticMul(tw, tw)
 	product, ok2 := checkedSum(product, w, w)
 	steps, ok3 := arithmeticMul(4, uint64(bits.Len64(m-1)))
@@ -831,7 +841,7 @@ func powExactLimbs(plan powPlan, strip, pad, p uint64, reciprocal bool) uint64 {
 // at most w digits (rounding up when up and a nonzero digit was dropped),
 // and writes it into dst (cleared). It returns the result and the number
 // of digits dropped.
-func powTruncProduct(dst, prod []uint32, a, b *coefficientView, w uint64, up bool, cnt *powCount) ([]uint32, int64) {
+func powTruncProduct(dst, prod []uint64, a, b *coefficientView, w uint64, up bool, cnt *powCount) ([]uint64, int64) {
 	r := powMultiply(prod, a, b, cnt)
 	var k uint64
 	if dp := limbsDigits(r); dp > w {
@@ -845,8 +855,8 @@ func powTruncProduct(dst, prod []uint32, a, b *coefficientView, w uint64, up boo
 		shiftRightDigits(r, k)
 		r = trimLimbs(r)
 		if droppedNonzero {
-			// A carry past r's top limb needs r = 10^(9·len(r)) − 1, so
-			// w = 9·len(r) < dp and the product's cleared limbs hold it.
+			// A carry past r's top limb needs r = 10^(18·len(r)) − 1, so
+			// w = 18·len(r) < dp and the product's cleared limbs hold it.
 			r = incrementLimbs(r)
 			if limbsDigits(r) > w { // exactly 10^w
 				shiftRightDigits(r, 1)
@@ -863,7 +873,7 @@ func powTruncProduct(dst, prod []uint32, a, b *coefficientView, w uint64, up boo
 // powTruncPower brackets base^m at w digits from one side: base holds the
 // truncated base at scale s (its value is base·10^s), and the result is
 // r·10^scale.
-func powTruncPower(base []uint32, s int64, m, w uint64, up bool, cur, prod []uint32, cnt *powCount) ([]uint32, int64) {
+func powTruncPower(base []uint64, s int64, m, w uint64, up bool, cur, prod []uint64, cnt *powCount) ([]uint64, int64) {
 	clear(cur)
 	r := cur[:copy(cur, base)]
 	scale := s
@@ -885,7 +895,7 @@ func powTruncPower(base []uint32, s int64, m, w uint64, up bool, cur, prod []uin
 // powBounds brackets C^m at width w from both sides (U is a second
 // truncated exponentiation, rounded up): lower·10^scaleL ≤ C^m ≤
 // upper·10^scaleU, each of at most w digits.
-func (o *powOperand) powBounds(m, w uint64, arena *powArena, cnt *powCount) (lower []uint32, scaleL int64, upper []uint32, scaleU int64) {
+func (o *powOperand) powBounds(m, w uint64, arena *powArena, cnt *powCount) (lower []uint64, scaleL int64, upper []uint64, scaleU int64) {
 	tw := digitLimbs(w)
 	baseL, baseU := arena.take(tw+1), arena.take(tw+1)
 	curL, curU := arena.take(tw+1), arena.take(tw+1)
@@ -893,7 +903,7 @@ func (o *powOperand) powBounds(m, w uint64, arena *powArena, cnt *powCount) (low
 	// The truncated base: c itself when it has at most w digits, else its
 	// leading w digits at scale dfull−w; the dropped part then contains
 	// c's nonzero last digit, so the upward base is one unit more.
-	var bl, bu []uint32
+	var bl, bu []uint64
 	var sl, su int64
 	if o.d <= w {
 		sl, su = int64(o.z), int64(o.z)
@@ -922,7 +932,7 @@ func (o *powOperand) powBounds(m, w uint64, arena *powArena, cnt *powCount) (low
 // prefix Q of the value's magnitude at exponent f (relative to C^m, or to
 // 1/C^m for n < 0), with the value strictly inside (Q, Q+1)·10^f, or ok =
 // false when the level cannot decide.
-func (o *powOperand) powLevel(m, w, p uint64, reciprocal bool, arena *powArena, cnt *powCount) (q []uint32, f int64, ok bool) {
+func (o *powOperand) powLevel(m, w, p uint64, reciprocal bool, arena *powArena, cnt *powCount) (q []uint64, f int64, ok bool) {
 	lower, scaleL, upper, scaleU := o.powBounds(m, w, arena, cnt)
 	dl, du := limbsDigits(lower), limbsDigits(upper)
 	if !reciprocal {
@@ -946,7 +956,7 @@ func (o *powOperand) powLevel(m, w, p uint64, reciprocal bool, arena *powArena, 
 	num, den, quot := powDivLimbs(w, p)
 	nb, db := arena.take(num), arena.take(den)
 	qL, qU := arena.take(quot), arena.take(quot)
-	one := coefficientView{inline: [5]uint32{1}, count: 1}
+	one := coefficientView{inline: [3]uint64{1}, count: 1}
 	f = -scaleL - int64(dl) - int64(p)
 	sL := divSource{x: one, y: powView(lower), dx: 1, dy: dl, ideal: -scaleL}
 	pl := sL.plan(f)
@@ -975,7 +985,7 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 	}
 	switch {
 	case n == 0:
-		one := [2]uint32{1}
+		one := [2]uint64{1}
 		return finishContext(one[:1:2], divExactClass, 0, etiny, 0, false, &ctx, 1, budget, op)
 	case d.isZero():
 		work, _ := contextFinalCharge(1, 1)
@@ -1053,7 +1063,7 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 		}
 		if adjHi < etiny-1 {
 			// Below a tenth of the Etiny quantum: 0 or one quantum.
-			empty := [1]uint32{}
+			empty := [1]uint64{}
 			return finishContext(empty[:0:1], divBelow, etiny-1, etiny, etiny, negative, &ctx, o.scan, budget, op)
 		}
 	} else if !shortReciprocal && (adjLo-precision+1 > math.MaxInt32 || adjHi-precision+2 < math.MinInt32) ||
@@ -1068,7 +1078,7 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 	charge := o.scan
 	chargeOK := true
 	w := p + 1 + powGuard(m)
-	var stack [powStackLimbs]uint32
+	var stack [powStackLimbs]uint64
 	for w < dhi {
 		level, ok := powLevelCharge(w, m, p, reciprocal)
 		charge, ok2 = arithmeticAdd(charge, level)
@@ -1078,7 +1088,7 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 		}
 		levelLimbs := powLevelLimbs(w, p, reciprocal)
 		if levelLimbs > powStackLimbs {
-			if err := budget.checkAlloc(op, levelLimbs*4); err != nil {
+			if err := budget.checkAlloc(op, levelLimbs*8); err != nil {
 				return Decimal{}, 0, err
 			}
 		}
@@ -1158,14 +1168,14 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 			return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
 		}
 	}
-	var stack [powStackLimbs]uint32
+	var stack [powStackLimbs]uint64
 	limbs, resultBound := powExactLimbs(plan, strip, pad, p, reciprocal), p+1
 	if reciprocal {
 		// Size the power independently of unused quotient precision.
 		limbs, resultBound = 2*(plan.limbs+1)+strip, 0
 	}
 	if limbs > powStackLimbs {
-		if err := budget.checkAlloc(op, limbs*4); err != nil {
+		if err := budget.checkAlloc(op, limbs*8); err != nil {
 			return Decimal{}, 0, err
 		}
 	}
@@ -1199,7 +1209,7 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 	// 1/(c^m·10^mE) through the Div context kernel; its exact quotient is
 	// stripped toward −mE, which leaves the reciprocal cohort.
 	dr := limbsDigits(r)
-	one := coefficientView{inline: [5]uint32{1}, count: 1}
+	one := coefficientView{inline: [3]uint64{1}, count: 1}
 	s := divSource{x: one, y: powView(r), dx: 1, dy: dr, ideal: -mE, negative: negative}
 	tPrime, _ := divContextTarget(1, dr, -mE, *ctx)
 	dp := s.plan(tPrime)

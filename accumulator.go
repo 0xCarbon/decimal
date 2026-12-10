@@ -7,6 +7,8 @@ import (
 	"iter"
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // Accumulator accumulates an exact running sum (or sum of products) across
@@ -34,13 +36,12 @@ type Accumulator struct {
 	work       uint64
 	allocBytes uint64
 
-	pos           []uint64
-	neg           []uint64
-	slowEmin      int32
-	slowNormCount uint32
-	maxAdjusted   int64
-	hasNonzero    bool
-	conditions    Conditions
+	pos         []uint64
+	neg         []uint64
+	slowEmin    int32
+	maxAdjusted int64
+	hasNonzero  bool
+	conditions  Conditions
 }
 
 // NewAccumulator returns an exact, unbudgeted Accumulator.
@@ -72,7 +73,6 @@ func (a *Accumulator) Reset() {
 	a.pos = a.pos[:0]
 	a.neg = a.neg[:0]
 	a.slowEmin = 0
-	a.slowNormCount = 0
 	a.maxAdjusted = 0
 	a.hasNonzero = false
 	a.conditions = 0
@@ -356,12 +356,9 @@ func (a *Accumulator) addSlow(d Decimal, op string) error {
 	} else {
 		if newEmin < a.slowEmin {
 			if a.hasNonzero {
-				if err := a.normalizeSlow(op); err != nil {
-					return err
-				}
 				delta := uint64(int64(a.slowEmin) - int64(newEmin))
 				oldLen := len(a.pos)
-				shiftNeed := oldLen + int(delta/9) + 2
+				shiftNeed := oldLen + int(delta/decimalLimbDigits) + 2
 				if shiftNeed > needLen {
 					needLen = shiftNeed
 					if err := a.checkSlowAlloc(needLen, op); err != nil {
@@ -380,39 +377,41 @@ func (a *Accumulator) addSlow(d Decimal, op string) error {
 		}
 	}
 
-	// Accumulate d into pos or neg.
+	// Accumulate d into normalized pos or neg.
 	if !dZero {
-		acc := a.pos
-		if d.negative() {
-			acc = a.neg
-		}
 		offset := uint64(int64(dExp) - int64(a.slowEmin))
-		q, r := int(offset/9), offset%9
-		scale := pow10Words[r]
+		q := int(offset / decimalLimbDigits)
 		view := coefficientViewOf(d)
-		if q+view.count+1 > len(acc) {
-			grow := q + view.count + 1
+		if q+view.count+2 > len(a.pos) {
+			grow := q + view.count + 2
 			if err := a.checkSlowAlloc(grow, op); err != nil {
 				return err
 			}
 			a.ensureSlowLen(grow)
-			if d.negative() {
-				acc = a.neg
-			} else {
-				acc = a.pos
-			}
 		}
-		for j := range view.count {
-			x := uint64(view.limb(j)) * scale
-			acc[q+j] += x % decimalLimbBase
-			acc[q+j+1] += x / decimalLimbBase
+		acc := a.pos
+		if d.negative() {
+			acc = a.neg
 		}
-		a.slowNormCount++
-		if a.slowNormCount >= 1<<30 {
-			if err := a.normalizeSlow(op); err != nil {
+		if carry := sumAccumulateShifted(acc, &view, offset); carry != 0 {
+			digits := uint64(len(a.pos))*decimalLimbDigits + uint64(wordDigits(carry))
+			if err := a.lim.checkDigits(op, digits, true); err != nil {
 				return err
 			}
-			a.slowNormCount = 0
+			need := len(a.pos) + 1
+			if err := a.checkSlowAlloc(need, op); err != nil {
+				return err
+			}
+			oldLen := len(a.pos)
+			a.ensureSlowLen(need)
+			if d.negative() {
+				a.neg[oldLen] = carry
+			} else {
+				a.pos[oldLen] = carry
+			}
+			if adj := int64(a.slowEmin) + int64(digits) - 1; !newHasNonzero || adj > newMaxAdj {
+				newMaxAdj = adj
+			}
 		}
 	}
 
@@ -473,10 +472,10 @@ func (a *Accumulator) spillInline(newEmin int32) {
 		m3 = 0 - m3 - b
 	}
 	w := wide256{m0, m1, m2, m3}
-	var limbs [slowSmallLimbs]uint32
+	var ls [5]uint64
 	n := 0
 	for w != (wide256{}) {
-		limbs[n] = uint32(w.divPow10(9))
+		ls[n] = w.divPow10(decimalLimbDigits)
 		n++
 	}
 	acc := a.pos
@@ -484,38 +483,8 @@ func (a *Accumulator) spillInline(newEmin int32) {
 		acc = a.neg
 	}
 	offset := uint64(int64(a.emin) - int64(newEmin))
-	q, r := int(offset/9), offset%9
-	scale := pow10Words[r]
-	for j := range n {
-		x := uint64(limbs[j]) * scale
-		acc[q+j] += x % decimalLimbBase
-		acc[q+j+1] += x / decimalLimbBase
-	}
-}
-
-func (a *Accumulator) normalizeSlow(op string) error {
-	cPos := normalizeLimbsCarry(a.pos)
-	cNeg := normalizeLimbsCarry(a.neg)
-	if cPos|cNeg == 0 {
-		return nil
-	}
-	top := max(cPos, cNeg)
-	digits := uint64(len(a.pos))*9 + uint64(wordDigits(top))
-	if err := a.lim.checkDigits(op, digits, true); err != nil {
-		return err
-	}
-	need := len(a.pos) + 1
-	if err := a.checkSlowAlloc(need, op); err != nil {
-		return err
-	}
-	oldLen := len(a.pos)
-	a.ensureSlowLen(need)
-	a.pos[oldLen] = cPos
-	a.neg[oldLen] = cNeg
-	if adj := int64(a.slowEmin) + int64(digits) - 1; !a.hasNonzero || adj > a.maxAdjusted {
-		a.maxAdjusted = adj
-	}
-	return nil
+	view := coefficientView{slow: ls[:n], count: n}
+	sumAccumulateShifted(acc, &view, offset)
 }
 
 func (a *Accumulator) result(op string) (Decimal, Conditions, error) {
@@ -526,15 +495,12 @@ func (a *Accumulator) result(op string) (Decimal, Conditions, error) {
 	var exact Decimal
 	if !a.slow {
 		if a.a2|a.a3 != 0 && a.lim.MaxAllocBytes != 0 {
-			if err := publishAllocCheck(a.lim, 77, slowSmallLimbs, op); err != nil {
+			if err := publishAllocCheck(a.lim, 77, 5, op); err != nil {
 				return Decimal{}, 0, err
 			}
 		}
 		exact = finishSumWide(a.a0, a.a1, a.a2, a.a3, a.emin)
 	} else {
-		if err := a.normalizeSlow(op); err != nil {
-			return Decimal{}, 0, err
-		}
 		positive, negative := a.pos, a.neg
 		resultNegative := false
 		if sumLimbsLess(positive, negative) {
@@ -543,14 +509,14 @@ func (a *Accumulator) result(op string) (Decimal, Conditions, error) {
 		}
 		width := len(positive)
 		if width <= sumStackLimbs {
-			var out [sumStackLimbs]uint32
+			var out [sumStackLimbs]uint64
 			sumDifference(out[:width], positive, negative)
 			exact = publishScratch(out[:width], a.slowEmin, resultNegative)
 		} else {
-			if err := publishAllocCheck(a.lim, uint64(width)*9, uint64(width), op); err != nil {
+			if err := publishAllocCheck(a.lim, uint64(width)*decimalLimbDigits, uint64(width), op); err != nil {
 				return Decimal{}, 0, err
 			}
-			out := make([]uint32, width)
+			out := make([]uint64, width)
 			sumDifference(out, positive, negative)
 			exact = publishOwned(out, a.slowEmin, resultNegative)
 		}
@@ -567,36 +533,35 @@ func (a *Accumulator) result(op string) (Decimal, Conditions, error) {
 	return res, conds, err
 }
 
-func normalizeLimbsCarry(acc []uint64) uint64 {
-	var carry uint64
-	for j := range acc {
-		v := acc[j] + carry
-		acc[j] = v % decimalLimbBase
-		carry = v / decimalLimbBase
-	}
-	return carry
-}
-
-// shiftLimbsUp multiplies a normalized base-10^9 slice (length oldLen, grown
-// to at least oldLen + delta/9 + 2) in-place by 10^delta.
+// shiftLimbsUp multiplies a normalized base-10^18 slice (length oldLen, grown
+// to at least oldLen + delta/18 + 2) in-place by 10^delta.
 func shiftLimbsUp(acc []uint64, oldLen int, delta uint64) {
 	if delta == 0 || oldLen == 0 {
 		return
 	}
-	q, r := int(delta/9), delta%9
+	q, r := int(delta/decimalLimbDigits), int(delta%decimalLimbDigits)
+	if r == 0 {
+		copy(acc[q:q+oldLen], acc[:oldLen])
+		clear(acc[:q])
+		return
+	}
 	scale := pow10Words[r]
 	for j := oldLen - 1; j >= 0; j-- {
 		v := acc[j]
 		acc[j] = 0
-		if v == 0 {
-			continue
+		var hi, lo uint64
+		if v != 0 {
+			pHi, pLo := bits.Mul64(v, scale)
+			hi, lo = limbs.DivBase128(pHi, pLo)
 		}
-		x := v * scale
-		acc[j+q] += x % decimalLimbBase
-		if x >= decimalLimbBase {
-			acc[j+q+1] += x / decimalLimbBase
+		if j == oldLen-1 {
+			acc[j+q+1] = hi
+		} else {
+			acc[j+q+1] += hi
 		}
+		acc[j+q] = lo
 	}
+	clear(acc[:q])
 }
 
 func wide256SignedDigits(a0, a1, a2, a3 uint64) uint64 {
@@ -613,12 +578,5 @@ func wide256SignedDigits(a0, a1, a2, a3 uint64) uint64 {
 	if a2|a3 == 0 {
 		return inlineDigits(uint128{a0, a1})
 	}
-	w := wide256{a0, a1, a2, a3}
-	var n uint64
-	var top uint64
-	for w != (wide256{}) {
-		top = w.divPow10(9)
-		n++
-	}
-	return (n-1)*9 + uint64(wordDigits(top))
+	return wide256{a0, a1, a2, a3}.digits()
 }

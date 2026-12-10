@@ -62,9 +62,9 @@ func (d Decimal) IsInteger() bool {
 		_, rem := divPow10Wide(w, int(drop))
 		return rem == 0
 	}
-	limbs := d.slow.limbs
-	whole := drop / 9
-	rem := drop % 9
+	limbs := d.slowLimbs()
+	whole := drop / decimalLimbDigits
+	rem := drop % decimalLimbDigits
 	if whole >= uint64(len(limbs)) {
 		return false
 	}
@@ -76,7 +76,8 @@ func (d Decimal) IsInteger() bool {
 	if rem == 0 {
 		return true
 	}
-	return uint64(limbs[whole])%pow10Words[rem] == 0
+	_, r := divPow10Word(limbs[whole], int(rem))
+	return r == 0
 }
 
 // Min returns the numerically smaller operand. For equal values it returns

@@ -894,11 +894,11 @@ func TestPowTruncatedWidth(t *testing.T) {
 		p := uint64(1 + r.IntN(40))
 		w := p + 1 + powGuard(m)
 		o := newPowOperand(powDecimal(c, 0))
-		buf := make([]uint32, powLevelLimbs(w, p, false))
+		buf := make([]uint64, powLevelLimbs(w, p, false))
 		arena := powArena{buf: buf}
 		lower, sl, upper, su := o.powBounds(m, w, &arena, nil)
 		exact := new(big.Int).Exp(c, new(big.Int).SetUint64(m), nil)
-		toRat := func(r []uint32, s int64) *big.Rat {
+		toRat := func(r []uint64, s int64) *big.Rat {
 			v := powDecimal(big.NewInt(0), 0)
 			v = publishScratch(r, 0, false)
 			return new(big.Rat).Mul(divRat(t, v), pow10Rat(s))
@@ -1376,6 +1376,10 @@ func TestPowHugeExponentBudgets(t *testing.T) {
 // results of at most 81 digits allocate once (the fused holder), with or
 // without appended cohort zeros.
 func TestPowAllocations(t *testing.T) {
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
@@ -1384,13 +1388,13 @@ func TestPowAllocations(t *testing.T) {
 		{"bare inline", func() { _, _ = MustParse("1.5").Pow(7) }, 0},
 		{"bare inline reciprocal", func() { _, _ = MustParse("2").Pow(-9) }, 0},
 		{"bare inline with zeros", func() { _, _ = MustParse("120").Pow(3) }, 0},
-		{"bare 48 digits", func() { _, _ = MustParse("3").Pow(100) }, 1},
-		{"bare 80 digits", func() { _, _ = MustParse("12345678901234567890").Pow(4) }, 1},
-		{"bare 81 digits with zeros", func() { _, _ = MustParse("1234567890123456789000").Pow(3) }, 1},
+		{"bare 48 digits", func() { _, _ = MustParse("3").Pow(100) }, slowAllocs},
+		{"bare 80 digits", func() { _, _ = MustParse("12345678901234567890").Pow(4) }, slowAllocs},
+		{"bare 81 digits with zeros", func() { _, _ = MustParse("1234567890123456789000").Pow(3) }, slowAllocs},
 		{"context Decimal128", func() { _, _, _ = Decimal128().Pow(MustParse("1.05"), 365) }, 0},
 		{"context Decimal128 reciprocal", func() { _, _, _ = Decimal128().Pow(MustParse("3"), -77) }, 0},
 		{"context exact path", func() { _, _, _ = Decimal128().Pow(MustParse("1.1"), 10) }, 0},
-		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Pow(MustParse("7"), 1000) }, 1},
+		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Pow(MustParse("7"), 1000) }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)
@@ -1545,7 +1549,7 @@ func TestPowLevelRejectsExactValues(t *testing.T) {
 			o := newPowOperand(New(c, 0))
 			for p := uint64(1); p+1 < d; p++ {
 				w := d + uint64(m%3)
-				buf := make([]uint32, powLevelLimbs(w, p, true))
+				buf := make([]uint64, powLevelLimbs(w, p, true))
 				arena := powArena{buf: buf}
 				q, f, ok := o.powLevel(m, w, p, true, &arena, nil)
 				// At w ≥ d the bounds are c^m itself, so the prefix exponent is

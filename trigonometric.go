@@ -228,12 +228,12 @@ func (ev *evaluator) sqrtDirected(st *evalStage, dst []uint32, a evalNum, L int,
 			nb[i] = 0
 		}
 	}
-	N := trimLimbs(nb[:total])
+	N := evalTrimLimbs(nb[:total])
 	E := e - int64(pre) + int64(drop)
-	s := limbsDigits(N)
+	s := evalLimbsDigits(N)
 	r := (s + 1) / 2
 	charge, ok := sqrtCharge(s, r)
-	l := newSqrtLayout(s, r)
+	l := evalSqrtLayout(s, r)
 	if !ok || l.u > uint64(cap(ub)) || 2*l.w > uint64(cap(wb)) {
 		ev.broken()
 		return evalNum{}
@@ -243,7 +243,7 @@ func (ev *evaluator) sqrtDirected(st *evalStage, dst []uint32, a evalNum, L int,
 	}
 	nn := nb[: len(N)+1 : len(N)+1]
 	nn[len(N)] = 0
-	root := sqrtNewton(nn[:len(N)], r, ub[:l.u], wb[:l.w], wb[l.w:2*l.w], nil)
+	root := evalSqrtNewton(nn[:len(N)], r, ub[:l.u], wb[:l.w], wb[l.w:2*l.w])
 	// Exact iff root² = N and nothing was truncated.
 	exact := !sticky
 	if exact {

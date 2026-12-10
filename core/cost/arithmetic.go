@@ -159,7 +159,7 @@ func addSubTariffSpan(t *costTally, x, y reduceSpan) (work, digits uint64) {
 func estimateAddSubSpans(x, y reduceSpan) (Cost, error) {
 	var t costTally
 	work, digits := addSubTariffSpan(&t, x, y)
-	count := 1 + (digits-1)/9
+	count := digitLimbs(digits)
 	if t.overflow || !limbCountOK(digits) {
 		return estimateError(ErrInsufficientStorage)
 	}
@@ -184,7 +184,7 @@ func contextEstimate(base, exactDigits uint64, maxAdjusted int64, ctx arith.Cont
 	if !ok || !limbCountOK(n) {
 		return estimateError(ErrInsufficientStorage)
 	}
-	count := 1 + (n-1)/9
+	count := digitLimbs(n)
 	return finishCost(&t, Cost{WorkUnits: work, Digits: n, HeapBytes: publishBytes(&t, n, count)})
 }
 
@@ -261,7 +261,7 @@ func estimateMulWork(x, y Shape) (Cost, error) {
 	if !ok || t.overflow {
 		return estimateError(ErrInsufficientStorage)
 	}
-	count := t.add(1+(dx-1)/9, 1+(dy-1)/9)
+	count := t.add(digitLimbs(dx), digitLimbs(dy))
 	if !physicalLimbCountOK(count) {
 		return estimateError(ErrInsufficientStorage)
 	}
@@ -298,12 +298,12 @@ func fmaEstimateProduct(t *costTally, x, y Shape) (digits, pre, heap uint64, ok 
 	if !ok || x.Digits == 0 || y.Digits == 0 {
 		return digits, pre, 0, ok
 	}
-	count := t.add(1+(x.Digits-1)/9, 1+(y.Digits-1)/9)
+	count := t.add(digitLimbs(x.Digits), digitLimbs(y.Digits))
 	if !physicalLimbCountOK(count) || t.overflow {
 		return 0, 0, 0, false
 	}
 	if count > fmaStackLimbs {
-		heap = allocBound(t, t.mul(4, count))
+		heap = allocBound(t, t.mul(8, count))
 	}
 	return digits, pre, heap, true
 }
@@ -388,10 +388,10 @@ func (c quantizeCount) cmpUint(n uint64) int {
 }
 
 func quantizePhysicalOK(n quantizeCount) bool {
-	if n.hi >= 9 {
+	if n.hi >= 18 {
 		return false
 	}
-	limbs, rem := bits.Div64(n.hi, n.lo, 9)
+	limbs, rem := bits.Div64(n.hi, n.lo, 18)
 	if rem != 0 {
 		limbs++
 	}
@@ -447,7 +447,7 @@ func estimateQuantize(x Shape, target int32, ctx arith.ContextSpec) (Cost, error
 		if !quantizePhysicalOK(length) {
 			return estimateError(ErrInsufficientStorage)
 		}
-		heap = publishBytes(&t, length.lo, 1+(length.lo-1)/9)
+		heap = publishBytes(&t, length.lo, digitLimbs(length.lo))
 	}
 	return finishCost(&t, Cost{WorkUnits: work.lo, Digits: length.lo, HeapBytes: heap})
 }
@@ -494,7 +494,7 @@ func EstimateRoundToMultiple(x, m Shape) (Cost, error) {
 	if !limbCountOK(digits) {
 		return estimateError(ErrInsufficientStorage)
 	}
-	count := 1 + (digits-1)/9
+	count := digitLimbs(digits)
 	heap := t.add(quotient.HeapBytes, publishBytes(&t, digits, count))
 	return finishCost(&t, Cost{WorkUnits: work, Digits: digits, HeapBytes: heap})
 }
@@ -512,7 +512,7 @@ func sumEnvelope(s SumShape) (uint64, bool) {
 }
 
 func sumCharges(s SumShape, envelope uint64) (uint64, bool) {
-	passes, ok1 := checkedMul(2, digitLimbs(envelope))
+	passes, ok1 := checkedMul(2, tariffTiles(envelope))
 	work, ok2 := checkedSum(uint64(s.Count), s.Digits, passes)
 	return work, ok1 && ok2
 }
@@ -530,13 +530,13 @@ func EstimateSum(s SumShape) (Cost, error) {
 	if !ok {
 		return estimateError(ErrInsufficientStorage)
 	}
-	width := 1 + (envelope-1)/9 + 1
+	width := digitLimbs(envelope) + 1
 	if !physicalLimbCountOK(2 * width) {
 		return estimateError(ErrInsufficientStorage)
 	}
 	var t costTally
 	var heap uint64
-	count := 1 + (envelope-1)/9
+	count := digitLimbs(envelope)
 	if width > sumStackLimbs {
 		heap = allocBound(&t, t.mul(16, width))
 		count = width

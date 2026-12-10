@@ -7,11 +7,15 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
-const decimalLimbBase = uint64(1_000_000_000)
-
-var decimalPowers = [...]uint32{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000}
+const (
+	decimalLimbBase   = limbs.Base
+	decimalLimbDigits = limbs.DigitsPerLimb
+)
 
 // Hasher supplies Decimal's numeric equality and seeded hash to consumers.
 // It has no seed or mutable state; the caller owns the maphash.Hash.
@@ -48,10 +52,8 @@ func (Hasher) Hash(h *maphash.Hash, value Decimal) {
 func hashSlow(h *maphash.Hash, value Decimal) {
 	v := coefficientViewOf(value)
 	k := removableZeros(&v, value.exponent())
-	q, r := int(k/9), uint32(k%9)
+	q, r := int(k/decimalLimbDigits), int(k%decimalLimbDigits)
 	count := reducedLimbCount(&v, q, r)
-	// One buffered write per chunk instead of one per limb; maphash hashes
-	// the concatenated byte stream, so the hash is unchanged.
 	var buf [hashChunk]byte
 	buf[0] = 1
 	if value.negative() {
@@ -61,27 +63,25 @@ func hashSlow(h *maphash.Hash, value Decimal) {
 	n := 5 + binary.PutUvarint(buf[5:], uint64(count))
 	cursor := newReducedCursor(&v, q, r)
 	for range count {
-		if n > len(buf)-4 {
+		if n > len(buf)-8 {
 			_, _ = h.Write(buf[:n])
 			n = 0
 		}
 		limb, _ := cursor.next()
-		binary.BigEndian.PutUint32(buf[n:], limb)
-		n += 4
+		binary.BigEndian.PutUint64(buf[n:], limb)
+		n += 8
 	}
 	_, _ = h.Write(buf[:n])
 }
 
-// hashChunk is Hash's stack buffer size for slow-band values: the header
-// (sign, exponent and a uvarint count of at most ten bytes) plus a batch of
-// base-10^9 limbs.
+// hashChunk is Hash's stack buffer size for slow-band values.
 const hashChunk = 128
 
 // hashWord writes Hash's canonical encoding of an already reduced nonzero
 // one-word value in one call: sign byte, reduced exponent, uvarint limb
-// count (at most three below 2^64) and big-endian base-10^9 limbs.
+// count (1 or 2 below 2^64) and big-endian base-10^18 limbs.
 func hashWord(h *maphash.Hash, reduced Decimal) {
-	var buf [1 + 4 + 1 + 3*4]byte
+	var buf [1 + 4 + 1 + 2*8]byte
 	buf[0] = 1
 	if reduced.negative() {
 		buf[0] = 2
@@ -90,44 +90,33 @@ func hashWord(h *maphash.Hash, reduced Decimal) {
 	w := reduced.words.lo
 	if w < decimalLimbBase {
 		buf[5] = 1
-		binary.BigEndian.PutUint32(buf[6:], uint32(w))
-		_, _ = h.Write(buf[:10])
-		return
-	}
-	q := w / decimalLimbBase
-	r0 := uint32(w - q*decimalLimbBase)
-	if q < decimalLimbBase {
-		buf[5] = 2
-		binary.BigEndian.PutUint32(buf[6:], uint32(q))
-		binary.BigEndian.PutUint32(buf[10:], r0)
+		binary.BigEndian.PutUint64(buf[6:], w)
 		_, _ = h.Write(buf[:14])
 		return
 	}
-	topLimb := q / decimalLimbBase
-	midLimb := uint32(q - topLimb*decimalLimbBase)
-	buf[5] = 3
-	binary.BigEndian.PutUint32(buf[6:], uint32(topLimb))
-	binary.BigEndian.PutUint32(buf[10:], midLimb)
-	binary.BigEndian.PutUint32(buf[14:], r0)
-	_, _ = h.Write(buf[:18])
+	q, r0 := divPow10Word(w, decimalLimbDigits)
+	buf[5] = 2
+	binary.BigEndian.PutUint64(buf[6:], q)
+	binary.BigEndian.PutUint64(buf[14:], r0)
+	_, _ = h.Write(buf[:22])
 }
 
-// hashWide is hashWord for an already reduced two-word value, of three to
-// five limbs.
+// hashWide is hashWord for an already reduced two-word value, of two or three
+// base-10^18 limbs.
 func hashWide(h *maphash.Hash, reduced Decimal) {
-	var limbs [5]uint32
-	count := wordLimbs(&limbs, reduced.words.hi, reduced.words.lo)
-	var buf [1 + 4 + 1 + 5*4]byte
+	var l [3]uint64
+	count := wordLimbs(&l, reduced.words.hi, reduced.words.lo)
+	var buf [1 + 4 + 1 + 3*8]byte
 	buf[0] = 1
 	if reduced.negative() {
 		buf[0] = 2
 	}
 	binary.BigEndian.PutUint32(buf[1:], uint32(reduced.exponent()))
-	buf[5] = byte(count) // a one-byte uvarint
+	buf[5] = byte(count)
 	n := 6
 	for i := count - 1; i >= 0; i-- {
-		binary.BigEndian.PutUint32(buf[n:], limbs[i])
-		n += 4
+		binary.BigEndian.PutUint64(buf[n:], l[i])
+		n += 8
 	}
 	_, _ = h.Write(buf[:n])
 }
@@ -182,11 +171,7 @@ func (d Decimal) reduceEven() Decimal {
 }
 
 // inlineReduceWide is Reduce for a two-word coefficient w whose low
-// nineteen digits are not all zero; ok is false otherwise. One division
-// splits w = q·10^19 + low with q < 2^65. The one-word kernel strips low's
-// m ≤ 18 trailing zeros, which are w's, under the same exponent ceiling,
-// and the reduced coefficient w/10^m = q·10^(19−m) + low/10^m is at most w,
-// so the recombination stays within 128 bits.
+// nineteen digits are not all zero; ok is false otherwise.
 func inlineReduceWide(d Decimal) (Decimal, bool) {
 	q, low := divPow10Wide(d.words, 19)
 	if low == 0 {
@@ -210,27 +195,25 @@ func reduceGeneral(d Decimal) Decimal {
 	if k == 0 {
 		return d
 	}
-	q, r := int(k/9), uint32(k%9)
+	q, r := int(k/decimalLimbDigits), int(k%decimalLimbDigits)
 	count := reducedLimbCount(&v, q, r)
 	exponent := int32(int64(d.exponent()) + int64(k))
-	// The result has no more limbs than its stored input; publication copies
-	// or hands over a fresh buffer, so no value copy observes a mutation.
-	if count <= slowSmallLimbs {
-		var scratch [slowSmallLimbs]uint32
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		reducedFill(scratch[:count], &v, q, r)
 		return publishScratch(scratch[:count], exponent, d.negative())
 	}
-	limbs := make([]uint32, count)
-	reducedFill(limbs, &v, q, r)
-	return publishOwned(limbs, exponent, d.negative())
+	out := make([]uint64, count)
+	reducedFill(out, &v, q, r)
+	return publishOwned(out, exponent, d.negative())
 }
 
 // reducedFill writes the reduced coefficient's limbs, least significant
 // first, from the cursor that yields them most significant first.
-func reducedFill(limbs []uint32, v *coefficientView, q int, r uint32) {
+func reducedFill(out []uint64, v *coefficientView, q, r int) {
 	cursor := newReducedCursor(v, q, r)
-	for i := len(limbs) - 1; i >= 0; i-- {
-		limbs[i], _ = cursor.next()
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i], _ = cursor.next()
 	}
 }
 
@@ -239,9 +222,6 @@ func (d Decimal) Equal(other Decimal) bool { return d.Compare(other) == 0 }
 
 // Compare returns -1, 0, or +1 according to numeric order.
 func (d Decimal) Compare(other Decimal) int {
-	// Two inline operands with one sign and exponent order as their
-	// magnitudes, reversed when negative; a zero is unsigned, so this
-	// covers a zero against a positive value too.
 	if d.meta == other.meta && d.slow == nil && other.slow == nil {
 		cmp := inlineCompare(d.words, other.words)
 		if d.negative() {
@@ -252,8 +232,8 @@ func (d Decimal) Compare(other Decimal) int {
 	return d.compareGeneral(other)
 }
 
-// compareSameScaleLimbs orders two trimmed base-10^9 magnitudes.
-func compareSameScaleLimbs(a, b []uint32) int {
+// compareSameScaleLimbs orders two trimmed base-10^18 magnitudes.
+func compareSameScaleLimbs(a, b []uint64) int {
 	if len(a) != len(b) {
 		if len(a) < len(b) {
 			return -1
@@ -299,9 +279,7 @@ func (d Decimal) compareGeneral(other Decimal) int {
 	if d.slow == nil && other.slow == nil {
 		cmp = inlineCompareMagnitude(d.words, d.exponent(), other.words, other.exponent())
 	} else if d.slow != nil && other.slow != nil && d.exponent() == other.exponent() {
-		// Two limb coefficients at one exponent order as their trimmed
-		// limbs: by length, then from the top limb down.
-		cmp = compareSameScaleLimbs(d.slow.limbs, other.slow.limbs)
+		cmp = compareSameScaleLimbs(d.slowLimbs(), other.slowLimbs())
 	} else {
 		cmp = d.compareSlow(other)
 	}
@@ -318,10 +296,11 @@ func (d Decimal) compareSlow(other Decimal) int {
 }
 
 // coefficientView reads either storage band without changing its cohort or
-// creating a coefficient-sized copy. Inline conversion uses five limbs max.
+// creating a coefficient-sized copy. Inline conversion uses at most three
+// base-10^18 limbs (max uint128 = 3.4e38 < 341 * 10^36).
 type coefficientView struct {
-	inline [5]uint32
-	slow   []uint32
+	inline [3]uint64
+	slow   []uint64
 	count  int
 }
 
@@ -335,77 +314,58 @@ func coefficientViewOf(d Decimal) coefficientView {
 // embeds the view (an addTerm) avoids copying it.
 func (v *coefficientView) load(d Decimal) {
 	if d.slow != nil {
-		v.slow = d.slow.limbs
+		v.slow = d.slowLimbs()
 		v.count = len(v.slow)
 		return
 	}
 	v.count = wordLimbs(&v.inline, d.words.hi, d.words.lo)
 }
 
-// wordLimbs writes the base-10^9 limbs of hi·2^64 + lo, least significant
-// first, and returns their count: zero for zero, at most five. Below 2^64
-// it divides by the constant 10^9, which compiles to a multiply-high; above
-// it, at most two hardware divisions by 10^18 split the value into parts
-// below 10^18 that constant divisions finish, instead of a 128-bit
-// division per limb.
-func wordLimbs(out *[5]uint32, hi, lo uint64) int {
+// wordLimbs writes the base-10^18 limbs of hi·2^64 + lo, least significant
+// first, and returns their count: zero for zero, at most three.
+func wordLimbs(out *[3]uint64, hi, lo uint64) int {
 	if hi == 0 {
-		n := 0
-		for ; lo != 0; n++ {
-			out[n] = uint32(lo % decimalLimbBase)
-			lo /= decimalLimbBase
+		if lo == 0 {
+			return 0
 		}
-		return n
+		if lo < decimalLimbBase {
+			out[0] = lo
+			return 1
+		}
+		q, r := divPow10Word(lo, decimalLimbDigits)
+		out[0], out[1] = r, q
+		return 2
 	}
-	const base = decimalLimbBase * decimalLimbBase // 10^18
-	// hi·2^64 + lo = (qhi·2^64 + qlo)·10^18 + low with qhi = ⌊hi/10^18⌋ ≤ 18,
-	// then the quotient splits into top·10^18 + middle with top < 341.
-	qhi, rem := hi/base, hi%base
-	qlo, low := bits.Div64(rem, lo, base)
-	var top, middle uint64
-	if qhi == 0 {
-		top, middle = qlo/base, qlo%base
-	} else {
-		top, middle = bits.Div64(qhi, qlo, base)
+	q, low := divPow10Wide(uint128{lo, hi}, decimalLimbDigits)
+	top, mid := divPow10Wide(q, decimalLimbDigits)
+	out[0], out[1], out[2] = low, mid, top.lo
+	if top.lo != 0 {
+		return 3
 	}
-	out[0], out[1] = uint32(low%decimalLimbBase), uint32(low/decimalLimbBase)
-	out[2], out[3] = uint32(middle%decimalLimbBase), uint32(middle/decimalLimbBase)
-	out[4] = uint32(top)
-	n := 5 // hi != 0 makes the value at least 2^64 > 10^19: three limbs or more
-	for out[n-1] == 0 {
-		n--
-	}
-	return n
+	return 2
 }
 
-func (v *coefficientView) limbs() []uint32 {
+func (v *coefficientView) limbs() []uint64 {
 	if v.slow != nil {
 		return v.slow
 	}
 	return v.inline[:v.count]
 }
 
-func (v *coefficientView) limb(i int) uint32 {
+func (v *coefficientView) limb(i int) uint64 {
 	if v.slow != nil {
 		return v.slow[i]
 	}
 	return v.inline[i]
 }
 
-func limbDigits(limb uint32) uint32 {
+// limbDigits returns the decimal digit count of a single base-10^18 limb
+// (1 for 0, up to 18 for 10^18-1, and 19 for 10^18 itself).
+func limbDigits(limb uint64) uint32 {
 	if limb < 10 {
-		return 1 // common for the top limb of an inline coefficient
+		return 1
 	}
-	if uint64(limb) >= decimalLimbBase {
-		return 10
-	}
-	// ⌊log10(2)·bitlen⌋ undercounts by at most one; one table compare
-	// fixes it without a division chain.
-	d := uint32(bits.Len32(limb)) * 1233 >> 12
-	if d < uint32(len(decimalPowers)) && limb >= decimalPowers[d] {
-		d++
-	}
-	return d
+	return uint32(arith.Digits10Word(limb))
 }
 
 // adjustedExponent is a signed 128-bit e+digits(c)-1.
@@ -415,7 +375,7 @@ type adjustedExponent struct {
 }
 
 func adjusted(v *coefficientView, exponent int64) adjustedExponent {
-	hi, lo := bits.Mul64(uint64(v.count-1), 9)
+	hi, lo := bits.Mul64(uint64(v.count-1), decimalLimbDigits)
 	var carry uint64
 	lo, carry = bits.Add64(lo, uint64(limbDigits(v.limb(v.count-1))-1), 0)
 	hi += carry
@@ -443,8 +403,8 @@ func compareAdjusted(a, b adjustedExponent) int {
 type digitCursor struct {
 	v         *coefficientView
 	limbIndex int
-	current   uint32
-	divisor   uint32
+	current   uint64
+	divisor   uint64
 	remaining uint32
 }
 
@@ -461,12 +421,12 @@ func (c *digitCursor) next() (uint32, bool) {
 		if c.limbIndex == c.v.count-1 {
 			c.remaining = limbDigits(c.current)
 		} else {
-			c.remaining = 9
+			c.remaining = decimalLimbDigits
 		}
-		c.divisor = decimalPowers[c.remaining-1]
+		c.divisor = pow10Words[c.remaining-1]
 		c.limbIndex--
 	}
-	digit := c.current / c.divisor
+	digit := uint32(c.current / c.divisor)
 	c.current %= c.divisor
 	c.divisor /= 10
 	c.remaining--
@@ -477,9 +437,6 @@ func compareMagnitude(a *coefficientView, ae int64, b *coefficientView, be int64
 	if cmp := compareAdjusted(adjusted(a, ae), adjusted(b, be)); cmp != 0 {
 		return cmp
 	}
-	// Equal adjusted exponents align both most significant digits. Shift the
-	// shorter coefficient virtually to the longer digit length and compare
-	// whole base-10^9 groups from the top.
 	da, oka := arithmeticDigits(a)
 	db, okb := arithmeticDigits(b)
 	if oka && okb {
@@ -491,13 +448,13 @@ func compareMagnitude(a *coefficientView, ae int64, b *coefficientView, be int64
 			a, b, da, db, sign = b, a, db, da, -1
 		}
 		shift := db - da
-		whole, rem := shift/9, shift%9
+		whole, rem := shift/decimalLimbDigits, int(shift%decimalLimbDigits)
 		as, bs := a.limbs(), b.limbs()
 		if rem == 0 {
 			w := int(whole)
 			for i := len(bs); i > 0; i-- {
 				g := i - 1
-				var x uint32
+				var x uint64
 				if g >= w {
 					x = as[g-w]
 				}
@@ -511,22 +468,21 @@ func compareMagnitude(a *coefficientView, ae int64, b *coefficientView, be int64
 			}
 			return 0
 		}
-		mul := uint64(decimalPowers[rem])
+		mul := pow10Words[rem]
 		idx := len(bs) - 1 - int(whole)
-		var loCarry uint32
+		var loCarry uint64
 		if idx < len(as) {
-			p := uint64(as[idx]) * mul
-			hi := p / decimalLimbBase
-			loCarry = uint32(p - hi*decimalLimbBase)
+			pHi, pLo := bits.Mul64(as[idx], mul)
+			_, loCarry = limbs.DivBase128(pHi, pLo)
 		}
 		for i := len(bs); i > 0; i-- {
 			g := i - 1
 			x := loCarry
 			idx--
 			if idx >= 0 {
-				p := uint64(as[idx]) * mul
-				hi := uint32(p / decimalLimbBase)
-				loCarry = uint32(p - uint64(hi)*decimalLimbBase)
+				pHi, pLo := bits.Mul64(as[idx], mul)
+				hi, lo := limbs.DivBase128(pHi, pLo)
+				loCarry = lo
 				x += hi
 			} else {
 				loCarry = 0
@@ -545,7 +501,6 @@ func compareMagnitude(a *coefficientView, ae int64, b *coefficientView, be int64
 }
 
 // compareDigits is the digit-cursor comparison for equal adjusted exponents.
-// It serves coefficient lengths whose digit count exceeds uint64.
 func compareDigits(a, b *coefficientView) int {
 	ac, bc := newDigitCursor(a), newDigitCursor(b)
 	for {
@@ -564,12 +519,12 @@ func compareDigits(a, b *coefficientView) int {
 }
 
 // saturatedZeroLimbDigits caps a potentially enormous zero-limb run before
-// multiplying it by nine.
+// multiplying it by 18.
 func saturatedZeroLimbDigits(zeroLimbs, distance uint64) uint64 {
-	if zeroLimbs >= (distance+8)/9 {
+	if zeroLimbs >= (distance+decimalLimbDigits-1)/decimalLimbDigits {
 		return distance
 	}
-	return zeroLimbs * 9
+	return zeroLimbs * decimalLimbDigits
 }
 
 func removableZeros(v *coefficientView, exponent int32) uint64 {
@@ -577,68 +532,55 @@ func removableZeros(v *coefficientView, exponent int32) uint64 {
 	if distance == 0 {
 		return 0
 	}
-	limit := (distance + 8) / 9
-	limbs := v.limbs()
-	maxLimbs := min(limit, uint64(len(limbs)))
+	limit := (distance + decimalLimbDigits - 1) / decimalLimbDigits
+	ls := v.limbs()
+	maxLimbs := min(limit, uint64(len(ls)))
 	var lowZeros uint64
-	for lowZeros < maxLimbs && limbs[lowZeros] == 0 {
+	for lowZeros < maxLimbs && ls[lowZeros] == 0 {
 		lowZeros++
 	}
 	k := saturatedZeroLimbDigits(lowZeros, distance)
 	if k == distance {
 		return k
 	}
-	limb := limbs[lowZeros] // nonzero by the carrier invariant
-	if limb&1 != 0 {
-		return k
-	}
+	limb := ls[lowZeros] // nonzero by the carrier invariant
 	rem := distance - k
-	if limb%10000 == 0 && rem >= 4 {
-		limb, k, rem = limb/10000, k+4, rem-4
-		if limb%10000 == 0 && rem >= 4 {
-			return k + 4
-		}
-	}
-	if limb%100 == 0 && rem >= 2 {
-		limb, k, rem = limb/100, k+2, rem-2
-	}
-	if limb%10 == 0 && rem >= 1 {
-		k++
-	}
-	return k
+	maxStrip := int(min(rem, decimalLimbDigits-1))
+	_, stripped := arith.StripTrailingZeros10Word(limb, maxStrip)
+	return k + uint64(stripped)
 }
 
-func reducedLimbCount(v *coefficientView, q int, r uint32) int {
+func reducedLimbCount(v *coefficientView, q, r int) int {
 	count := v.count - q
-	if r != 0 && v.limb(v.count-1) < decimalPowers[r] {
+	if r != 0 && v.limb(v.count-1) < pow10Words[r] {
 		count--
 	}
 	return count
 }
 
 type reducedCursor struct {
-	limbs []uint32
+	limbs []uint64
 	index int
 	floor int
-	scale uint64 // 10^(9-r) when r != 0; 0 when r == 0
+	scale uint64 // 10^(18-r) when r != 0; 0 when r == 0
 	carry uint64
 }
 
-func newReducedCursor(v *coefficientView, q int, r uint32) reducedCursor {
-	limbs := v.limbs()
-	idx := len(limbs) - 1
+func newReducedCursor(v *coefficientView, q, r int) reducedCursor {
+	ls := v.limbs()
+	idx := len(ls) - 1
 	var scale, carry uint64
 	if r != 0 {
-		scale = uint64(decimalPowers[9-r])
-		if top := limbs[idx]; top < decimalPowers[r] {
-			carry = uint64(top) * scale
+		scale = pow10Words[decimalLimbDigits-r]
+		if top := ls[idx]; top < pow10Words[r] {
+			carry = top * scale
 			idx--
 		}
 	}
-	return reducedCursor{limbs: limbs, index: idx, floor: q, scale: scale, carry: carry}
+	return reducedCursor{limbs: ls, index: idx, floor: q, scale: scale, carry: carry}
 }
 
-func (c *reducedCursor) next() (uint32, bool) {
+func (c *reducedCursor) next() (uint64, bool) {
 	if c.index < c.floor {
 		return 0, false
 	}
@@ -647,9 +589,9 @@ func (c *reducedCursor) next() (uint32, bool) {
 	if c.scale == 0 {
 		return limb, true
 	}
-	p := uint64(limb) * c.scale
-	hi := p / decimalLimbBase
-	q := uint32(c.carry + hi)
-	c.carry = p - hi*decimalLimbBase
+	pHi, pLo := bits.Mul64(limb, c.scale)
+	hi, lo := limbs.DivBase128(pHi, pLo)
+	q := c.carry + hi
+	c.carry = lo
 	return q, true
 }

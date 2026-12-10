@@ -254,12 +254,7 @@ func BoundEvaluation(budget Budget) (EvaluationBound, error) {
 // --- Internal checked arithmetic, sizing, and addressability helpers ---
 
 const (
-	wordBytes      = uint64(bits.UintSize / 8)
-	slowSmallLimbs = 9
-	// holderBytes is the size of a slowCoefficient payload (slice header + 9 uint32).
-	holderBytes = 3*wordBytes + 4*slowSmallLimbs
-	// slowCoefficientSize is the padded struct size of slowCoefficient.
-	slowCoefficientSize = (holderBytes + wordBytes - 1) &^ (wordBytes - 1)
+	wordBytes = uint64(bits.UintSize / 8)
 	// bigIntBytes is sizeof(big.Int) = {neg bool, abs []Word} = 4 words.
 	bigIntBytes = 4 * wordBytes
 	// bigRatBytes is sizeof(big.Rat) = {a, b big.Int} = 8 words.
@@ -267,14 +262,19 @@ const (
 	// errorBytes is sizeof(decimal.Error) = 3 strings + uint64 + uint8 + uint8 + uint16 (+ pad).
 	errorBytes = 6*wordBytes + 8 + max(4, wordBytes)
 
-	bigIntPage        = uint64(1 << 13)
-	bigIntObjectBytes = uint64(64)
-	divStackLimbs     = 48
-	sqrtStackLimbs    = 64
-	powStackLimbs     = 160
-	fmaStackLimbs     = 48
-	sumStackLimbs     = 32
-	binary64Limbs     = 87
+	bigIntPage          = uint64(1 << 13)
+	bigIntObjectBytes   = uint64(64)
+	divStackLimbs       = 48
+	sqrtStackLimbs      = 48
+	powStackLimbs       = 80
+	fmaStackLimbs       = 48
+	sumStackLimbs       = 32
+	binary64Limbs       = 44
+	binary64TariffLimbs = 87
+
+	// maxPhysicalLimbs caps a base-10^18 []uint64 backing slice both by Go
+	// int-indexed byte length and by Decimal's 29-bit slowLen metadata field.
+	maxPhysicalLimbs = min(uint64(math.MaxInt)/8, (uint64(1)<<29)-1)
 )
 
 type costTally struct{ overflow bool }
@@ -316,9 +316,9 @@ func publishBytes(t *costTally, digits, count uint64) uint64 {
 	if digits <= 38 {
 		return 0
 	}
-	bytes := allocBound(t, holderBytes)
-	if count > slowSmallLimbs {
-		bytes = t.add(bytes, allocBound(t, t.mul(4, count)))
+	bytes := allocBound(t, t.mul(8, count))
+	if slowHolderBytes != 0 {
+		bytes = t.add(bytes, allocBound(t, slowHolderBytes))
 	}
 	return bytes
 }
@@ -367,16 +367,20 @@ func admitted(limit, amount uint64, ok bool) bool {
 	return limit == 0 || ok && amount <= limit
 }
 
-func digitLimbs(d uint64) uint64 {
+func tariffTiles(d uint64) uint64 {
 	return 1 + (d-1)/9
 }
 
+func digitLimbs(d uint64) uint64 {
+	return 1 + (d-1)/18
+}
+
 func physicalLimbCountOK(limbs uint64) bool {
-	return limbs != 0 && limbs <= uint64(math.MaxInt)/4
+	return limbs != 0 && limbs <= maxPhysicalLimbs
 }
 
 func limbCountOK(digits uint64) bool {
-	return digits != 0 && physicalLimbCountOK(1+(digits-1)/9)
+	return digits != 0 && physicalLimbCountOK(digitLimbs(digits))
 }
 
 func contextFinalCharge(base, n uint64) (uint64, bool) {
@@ -412,10 +416,10 @@ func divScratchHeap(limbs, stackLimit uint64) (uint64, bool) {
 		return 0, true
 	}
 	maxObject := currentTarget.maxObjectBytes
-	if maxObject == 0 || limbs > uint64(math.MaxInt)/4 {
+	if maxObject == 0 || limbs > maxPhysicalLimbs {
 		return 0, false
 	}
-	bytes, ok := roundObject(limbs * 4)
+	bytes, ok := roundObject(limbs * 8)
 	return bytes, ok && bytes <= maxObject
 }
 
@@ -431,11 +435,11 @@ func divAdmitted(scratchLimbs, resultDigits uint64) bool {
 	}
 	var resultBytes uint64
 	if resultDigits > 38 {
-		limbs := 1 + (resultDigits-1)/9
-		if limbs > uint64(math.MaxInt)/4 {
+		limbs := digitLimbs(resultDigits)
+		if limbs > maxPhysicalLimbs {
 			return false
 		}
-		resultBytes, ok = roundObject(limbs*4 + 64)
+		resultBytes, ok = roundObject(limbs*8 + slowHolderBytes)
 		if !ok || resultBytes > maxObject {
 			return false
 		}

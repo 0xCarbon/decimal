@@ -392,15 +392,19 @@ func TestRoundingAllocationClass(t *testing.T) {
 	cash, nickel := MustParse("2.525"), MustParse("0.05")
 	long, quarter := MustParse(strings.Repeat("9", 60)+".5"), MustParse("0.25")
 	small, hundred := MustParse("12345.678"), MustParse(strings.Repeat("8", 100))
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
 		allow float64
 	}{
 		{"multiple inline", func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(cash, nickel) }, 0},
-		{"multiple 62 digits", func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(long, quarter) }, 1},
+		{"multiple 62 digits", func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(long, quarter) }, slowAllocs},
 		{"precision inline", func() { _, _, _ = (Context{precision: 4, rounding: TiesToEven}).RoundToPrecision(small) }, 0},
-		{"precision 60 of 100 digits", func() { _, _, _ = (Context{precision: 60, rounding: TiesToEven}).RoundToPrecision(hundred) }, 1},
+		{"precision 60 of 100 digits", func() { _, _, _ = (Context{precision: 60, rounding: TiesToEven}).RoundToPrecision(hundred) }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)

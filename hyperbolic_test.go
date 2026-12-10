@@ -28,7 +28,7 @@ func TestHyperbolicKernelsEncloseOracle(t *testing.T) {
 	for i := range 1500 {
 		L := 2 + i%2
 		k := 1 + rng.IntN(12)
-		n := 1 + rng.Int64N(int64(3*decimalPowers[min(k, 8)]))
+		n := 1 + rng.Int64N(int64(3*evalPowers[min(k, 8)]))
 		a := New(n, -int32(k))
 		if a.Compare(New(3, 0)) > 0 {
 			continue

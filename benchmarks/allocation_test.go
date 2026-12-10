@@ -130,42 +130,42 @@ func allocationRows(tb testing.TB) []allocationRow {
 			return d, err
 		}, sigRound(new(big.Rat).Add(new(big.Rat).Mul(r(nines38), r(sevens38)), r(threes18)), 34), 0},
 		{"slow/fma38x38", func() (decimal.Decimal, error) { return fmaExact(x38, y38, z18) },
-			str(new(big.Rat).Add(new(big.Rat).Mul(r(nines38), r(sevens38)), r(threes18))), 1},
-		{"slow/sub41", func() (decimal.Decimal, error) { return s41.Sub(y38) }, str(new(big.Rat).Sub(r(nines41), r(sevens38))), 1},
-		{"slow/add-above-2^128", func() (decimal.Decimal, error) { return s41.Add(x38) }, str(new(big.Rat).Add(r(nines41), r(nines38))), 1},
-		{"slow/mul38x18", func() (decimal.Decimal, error) { return x38.Mul(z18) }, str(new(big.Rat).Mul(r(nines38), r(threes18))), 1},
-		{"slow/mul38x38", func() (decimal.Decimal, error) { return x38.Mul(y38) }, str(new(big.Rat).Mul(r(nines38), r(sevens38))), 1},
+			str(new(big.Rat).Add(new(big.Rat).Mul(r(nines38), r(sevens38)), r(threes18))), slowPublishAllocs},
+		{"slow/sub41", func() (decimal.Decimal, error) { return s41.Sub(y38) }, str(new(big.Rat).Sub(r(nines41), r(sevens38))), slowPublishAllocs},
+		{"slow/add-above-2^128", func() (decimal.Decimal, error) { return s41.Add(x38) }, str(new(big.Rat).Add(r(nines41), r(nines38))), slowPublishAllocs},
+		{"slow/mul38x18", func() (decimal.Decimal, error) { return x38.Mul(z18) }, str(new(big.Rat).Mul(r(nines38), r(threes18))), slowPublishAllocs},
+		{"slow/mul38x38", func() (decimal.Decimal, error) { return x38.Mul(y38) }, str(new(big.Rat).Mul(r(nines38), r(sevens38))), slowPublishAllocs},
 		{"slow/div-to-exponent-30", func() (decimal.Decimal, error) {
 			d, _, err := exactCtx.DivToExponent(x38, z18, -30)
 			return d, err
-		}, quo(r(nines38), r(threes18), -30), 1},
+		}, quo(r(nines38), r(threes18), -30), slowPublishAllocs},
 		{"slow/quantize62", func() (decimal.Decimal, error) {
 			d, _, err := q.Quantize(-12, decimal.TiesToEven)
 			return d, err
-		}, str(r(q60)), 1},
-		{"slow/parse45", func() (decimal.Decimal, error) { return decimal.Parse(big45) }, big45, 1},
-		{"slow/from-big-int81", func() (decimal.Decimal, error) { return decimal.FromBigInt(big81) }, nines81, 1},
+		}, str(r(q60)), slowPublishAllocs},
+		{"slow/parse45", func() (decimal.Decimal, error) { return decimal.Parse(big45) }, big45, slowPublishAllocs},
+		{"slow/from-big-int81", func() (decimal.Decimal, error) { return decimal.FromBigInt(big81) }, nines81, slowPublishAllocs},
 		{"slow/compose81", func() (decimal.Decimal, error) {
 			var d decimal.Decimal
 			err := d.Compose(0, false, raw81, -2)
 			return d, err
-		}, nines81 + "/100", 1},
+		}, nines81 + "/100", slowPublishAllocs},
 		{"slow/twos-complement60", func() (decimal.Decimal, error) {
 			return decimal.NewTwosComplement(raw60, binary.BigEndian, 0)
-		}, bytes60.String(), 1},
-		{"slow/from-float64-exact", func() (decimal.Decimal, error) { return decimal.FromFloat64Exact(1e-5) }, str(new(big.Rat).SetFloat64(1e-5)), 1},
+		}, bytes60.String(), slowPublishAllocs},
+		{"slow/from-float64-exact", func() (decimal.Decimal, error) { return decimal.FromFloat64Exact(1e-5) }, str(new(big.Rat).SetFloat64(1e-5)), slowPublishAllocs},
 		{"slow/context60-add", func() (decimal.Decimal, error) {
 			d, _, err := ctx60.Add(x50, y49)
 			return d, err
-		}, str(new(big.Rat).Add(r(p50a), r(p49b))), 1},
+		}, str(new(big.Rat).Add(r(p50a), r(p49b))), slowPublishAllocs},
 		{"slow/context60-overflow", func() (decimal.Decimal, error) {
 			// Overflow under guards publishes the largest finite value:
 			// sixty nines at Emax (conditions checked elsewhere).
 			d, _, err := guarded60.Mul(top, ten)
 			return d, err
-		}, strings.Repeat("9", 60) + strings.Repeat("0", 40), 1},
-		{"wide/from-big-int82", func() (decimal.Decimal, error) { return decimal.FromBigInt(big82) }, ten81, 2},
-		{"wide/mul60x60", func() (decimal.Decimal, error) { return x60.Mul(y60) }, str(new(big.Rat).Mul(r(d60a), r(d60b))), 2},
+		}, strings.Repeat("9", 60) + strings.Repeat("0", 40), slowPublishAllocs},
+		{"wide/from-big-int82", func() (decimal.Decimal, error) { return decimal.FromBigInt(big82) }, ten81, slowPublishAllocs},
+		{"wide/mul60x60", func() (decimal.Decimal, error) { return x60.Mul(y60) }, str(new(big.Rat).Mul(r(d60a), r(d60b))), slowPublishAllocs},
 	}
 }
 
@@ -276,7 +276,7 @@ func TestAllocationBudgets(t *testing.T) {
 		budget float64
 	}{
 		{"running-sum/below-2^128", "1", 0},
-		{"running-sum/above-2^128", strings.Repeat("9", 40), 1},
+		{"running-sum/above-2^128", strings.Repeat("9", 40), slowPublishAllocs},
 	} {
 		sum, step := mustDecimal(t, tc.start), mustDecimal(t, "123456789.123456789")
 		oracle, stepRat := ratOf(t, tc.start), ratOf(t, "123456789.123456789")
@@ -339,51 +339,51 @@ func TestAllocationClassBoundaries(t *testing.T) {
 		want   string
 		budget float64
 	}{
-		{"add/carry-81", func() (decimal.Decimal, error) { return x81.Add(one1) }, new(big.Int).Add(p80, one).String(), 1},
-		{"add/nines-carry-81", func() (decimal.Decimal, error) { return n80e1.Add(one1) }, new(big.Int).Add(new(big.Int).Mul(new(big.Int).Sub(p80, one), big.NewInt(10)), one).String(), 1},
-		{"add/80+80-81", func() (decimal.Decimal, error) { return x80.Add(y80) }, new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), 1},
-		{"add/82", func() (decimal.Decimal, error) { return x82.Add(one1) }, new(big.Int).Add(p81, one).String(), 2},
-		{"sub/borrow-81", func() (decimal.Decimal, error) { return x82.Sub(one1) }, b81.String(), 1},
-		{"sub/82", func() (decimal.Decimal, error) { return x83.Sub(one1) }, b82.String(), 2},
-		{"mul/41x41-81", func() (decimal.Decimal, error) { return p40.Mul(p40) }, p80.String(), 1},
-		{"mul/41x41-82", func() (decimal.Decimal, error) { return p41.Mul(p41) }, new(big.Int).Mul(new(big.Int).Sub(pow(41), one), new(big.Int).Sub(pow(41), one)).String(), 2},
-		{"quantize/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-21, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), 1},
-		{"quantize/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-22, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), 2},
-		{"context-stream/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx81.Add(x80, y80) }), new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), 1},
-		{"context-stream/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx82.Add(x82, one1) }), new(big.Int).Add(p81, one).String(), 2},
-		{"context-overflow/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g81.Mul(top, ten) }), nines(81) + strings.Repeat("0", 19), 1},
-		{"context-overflow/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g82.Mul(top, ten) }), nines(82) + strings.Repeat("0", 18), 2},
-		{"parse/81", func() (decimal.Decimal, error) { return decimal.Parse(text81) }, text81, 1},
-		{"parse/82", func() (decimal.Decimal, error) { return decimal.Parse(text82) }, text82, 2},
+		{"add/carry-81", func() (decimal.Decimal, error) { return x81.Add(one1) }, new(big.Int).Add(p80, one).String(), slowPublishAllocs},
+		{"add/nines-carry-81", func() (decimal.Decimal, error) { return n80e1.Add(one1) }, new(big.Int).Add(new(big.Int).Mul(new(big.Int).Sub(p80, one), big.NewInt(10)), one).String(), slowPublishAllocs},
+		{"add/80+80-81", func() (decimal.Decimal, error) { return x80.Add(y80) }, new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), slowPublishAllocs},
+		{"add/82", func() (decimal.Decimal, error) { return x82.Add(one1) }, new(big.Int).Add(p81, one).String(), slowPublishAllocs},
+		{"sub/borrow-81", func() (decimal.Decimal, error) { return x82.Sub(one1) }, b81.String(), slowPublishAllocs},
+		{"sub/82", func() (decimal.Decimal, error) { return x83.Sub(one1) }, b82.String(), slowPublishAllocs},
+		{"mul/41x41-81", func() (decimal.Decimal, error) { return p40.Mul(p40) }, p80.String(), slowPublishAllocs},
+		{"mul/41x41-82", func() (decimal.Decimal, error) { return p41.Mul(p41) }, new(big.Int).Mul(new(big.Int).Sub(pow(41), one), new(big.Int).Sub(pow(41), one)).String(), slowPublishAllocs},
+		{"quantize/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-21, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), slowPublishAllocs},
+		{"quantize/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-22, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), slowPublishAllocs},
+		{"context-stream/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx81.Add(x80, y80) }), new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), slowPublishAllocs},
+		{"context-stream/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx82.Add(x82, one1) }), new(big.Int).Add(p81, one).String(), slowPublishAllocs},
+		{"context-overflow/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g81.Mul(top, ten) }), nines(81) + strings.Repeat("0", 19), slowPublishAllocs},
+		{"context-overflow/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g82.Mul(top, ten) }), nines(82) + strings.Repeat("0", 18), slowPublishAllocs},
+		{"parse/81", func() (decimal.Decimal, error) { return decimal.Parse(text81) }, text81, slowPublishAllocs},
+		{"parse/82", func() (decimal.Decimal, error) { return decimal.Parse(text82) }, text82, slowPublishAllocs},
 		{"div-to-exponent/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
 			return exactCtx.DivToExponent(x81, one1, 0)
-		}), p80.String(), 1},
+		}), p80.String(), slowPublishAllocs},
 		{"div-to-exponent/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
 			return exactCtx.DivToExponent(x82, one1, 0)
-		}), p81.String(), 2},
-		{"from-big-int/81", func() (decimal.Decimal, error) { return decimal.FromBigInt(b81) }, b81.String(), 1},
-		{"from-big-int/82", func() (decimal.Decimal, error) { return decimal.FromBigInt(b82) }, b82.String(), 2},
+		}), p81.String(), slowPublishAllocs},
+		{"from-big-int/81", func() (decimal.Decimal, error) { return decimal.FromBigInt(b81) }, b81.String(), slowPublishAllocs},
+		{"from-big-int/82", func() (decimal.Decimal, error) { return decimal.FromBigInt(b82) }, b82.String(), slowPublishAllocs},
 		{"compose/81", func() (decimal.Decimal, error) {
 			var d decimal.Decimal
 			err := d.Compose(0, false, raw81, 0)
 			return d, err
-		}, b81.String(), 1},
+		}, b81.String(), slowPublishAllocs},
 		{"compose/82", func() (decimal.Decimal, error) {
 			var d decimal.Decimal
 			err := d.Compose(0, false, raw82, 0)
 			return d, err
-		}, b82.String(), 2},
+		}, b82.String(), slowPublishAllocs},
 		{"twos-complement/81", func() (decimal.Decimal, error) {
 			return decimal.NewTwosComplement(lane81, binary.BigEndian, 0)
-		}, b81.String(), 1},
+		}, b81.String(), slowPublishAllocs},
 		{"twos-complement/82", func() (decimal.Decimal, error) {
 			return decimal.NewTwosComplement(lane82, binary.BigEndian, 0)
-		}, b82.String(), 2},
-		{"reduce/81", func() (decimal.Decimal, error) { return red81.Reduce(), nil }, nines(81) + strings.Repeat("0", 10), 1},
-		{"reduce/82", func() (decimal.Decimal, error) { return red82.Reduce(), nil }, nines(82) + strings.Repeat("0", 10), 2},
-		// Operand-bound rows: the result is inline, but the operation's own
-		// buffer follows its operands (the operand envelope).
-		{"operand/sub-cancel-100", func() (decimal.Decimal, error) { return h100a.Sub(h100b) }, "1", 1},
+		}, b82.String(), slowPublishAllocs},
+		{"reduce/81", func() (decimal.Decimal, error) { return red81.Reduce(), nil }, nines(81) + strings.Repeat("0", 10), slowPublishAllocs},
+		{"reduce/82", func() (decimal.Decimal, error) { return red82.Reduce(), nil }, nines(82) + strings.Repeat("0", 10), slowPublishAllocs},
+		// Operand-bound rows: 100 digits is 6 base-10^18 limbs (fits stack scratch),
+		// so sub-cancel-100 allocates 0; div-600-by-599 allocates 1 scratch arena.
+		{"operand/sub-cancel-100", func() (decimal.Decimal, error) { return h100a.Sub(h100b) }, "1", 0},
 		{"operand/div-600-by-599", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
 			return exactCtx.DivToExponent(num, den, 0)
 		}), quo600Int.String(), 1},

@@ -83,11 +83,11 @@ func binaryAdmitted(sourceBytes, digits uint64) bool {
 	if maxObject == 0 {
 		return false
 	}
-	limbs := 1 + (digits-1)/9
-	if limbs > uint64(math.MaxInt)/4 {
+	limbs := digitLimbs(digits)
+	if limbs > maxPhysicalLimbs {
 		return false
 	}
-	result, ok := roundObject(limbs*4 + 64)
+	result, ok := roundObject(limbs*8 + slowHolderBytes)
 	if !ok || result > maxObject {
 		return false
 	}
@@ -130,11 +130,11 @@ func ratAdmitted(operandWords, resultDigits uint64) bool {
 	if !ok || scratch > maxAddress {
 		return false
 	}
-	limbs := 1 + (resultDigits-1)/9
-	if limbs > uint64(math.MaxInt)/4 {
+	limbs := digitLimbs(resultDigits)
+	if limbs > maxPhysicalLimbs {
 		return false
 	}
-	result, ok := roundObject(limbs*4 + 64)
+	result, ok := roundObject(limbs*8 + slowHolderBytes)
 	if !ok || result > maxObject {
 		return false
 	}
@@ -279,8 +279,11 @@ func ratCost(charge uint64, operandWords []uint64, nmax uint64) (Cost, error) {
 		}
 		heap = t.add(heap, scratch)
 	}
-	count := 1 + (nmax-1)/9
-	heap = t.add(heap, allocBound(&t, t.mul(4, count)), allocBound(&t, holderBytes))
+	count := digitLimbs(nmax)
+	if len(operandWords) > 0 {
+		heap = t.add(heap, allocBound(&t, t.mul(8, count+1)))
+	}
+	heap = t.add(heap, publishBytes(&t, nmax, count))
 	return finishCost(&t, Cost{WorkUnits: work, Digits: nmax, HeapBytes: heap})
 }
 
@@ -394,7 +397,7 @@ func binary64Passes(e int64) uint64 {
 // using a zero-allocation stack base-10^9 expansion.
 func expandDyadicDigits(m uint64, e int64) (digits uint64, x int64) {
 	const base = 1_000_000_000
-	var buf [binary64Limbs]uint32
+	var buf [binary64TariffLimbs]uint32
 	n := 0
 	for v := m; v != 0; {
 		buf[n] = uint32(v % base)
@@ -462,19 +465,19 @@ func EstimateFromFloat64ToExponent(f float64, target int32) (Cost, error) {
 		pad = uint64(x - t)
 	}
 	var tally costTally
-	charge := tally.add(binary64Passes(e)*binary64Limbs, (pad+8)/9)
+	charge := tally.add(binary64Passes(e)*binary64TariffLimbs, (pad+8)/9)
 	d, x := expandDyadicDigits(m, e)
 	var n uint64
 	var heap uint64
 	switch {
 	case pad != 0:
 		n = tally.add(d, pad)
-		count := 1 + (n-1)/9
+		count := digitLimbs(n)
 		if count >= binary64Limbs {
 			if !ratAdmitted(0, tally.mul(n, 2)) {
 				return estimateError(ErrInsufficientStorage)
 			}
-			heap = allocBound(&tally, tally.mul(4, count+1))
+			heap = allocBound(&tally, tally.mul(8, count+1))
 		}
 		heap = tally.add(heap, publishBytes(&tally, n, count))
 	default:
@@ -483,7 +486,7 @@ func EstimateFromFloat64ToExponent(f float64, target int32) (Cost, error) {
 		if d > drop {
 			n = d - drop + 1
 		}
-		heap = publishBytes(&tally, n, 1+(n-1)/9)
+		heap = publishBytes(&tally, n, digitLimbs(n))
 	}
 	work, ok := contextFinalCharge(charge, n)
 	if !ok {
@@ -509,7 +512,7 @@ func EstimateFromFloat64(f float64, ctx arith.ContextSpec) (Cost, error) {
 			n = p
 		}
 	}
-	return ratCost(binary64Passes(e)*binary64Limbs, nil, n)
+	return ratCost(binary64Passes(e)*binary64TariffLimbs, nil, n)
 }
 
 // --- BigInt / Rat / Binary conversions ---
@@ -535,9 +538,9 @@ func bigIntIngressPreflight(n uint64, budget Budget, target targetLimits) (bigIn
 	if !ok || !admitted(budget.MaxInputDigits, u, true) || !admitted(budget.MaxDigits, u, true) {
 		return bigIntIngressPlan{}, false
 	}
-	plan := bigIntIngressPlan{u: u, limbs: 1 + (u-1)/9}
+	plan := bigIntIngressPlan{u: u, limbs: digitLimbs(u)}
 	if budget.MaxWork != 0 {
-		t, ok := checkedMul(plan.limbs, 2)
+		t, ok := checkedMul(tariffTiles(u), 2)
 		if !ok {
 			return bigIntIngressPlan{}, false
 		}
@@ -550,8 +553,8 @@ func bigIntIngressPreflight(n uint64, budget Budget, target targetLimits) (bigIn
 			return bigIntIngressPlan{}, false
 		}
 	}
-	outputBytes, ok := checkedMul(plan.limbs, 4)
-	if !ok || plan.limbs > target.maxInt || outputBytes > target.maxInt || slowCoefficientSize > target.maxInt {
+	outputBytes, ok := checkedMul(plan.limbs, 8)
+	if !ok || plan.limbs > target.maxInt || plan.limbs > maxPhysicalLimbs || outputBytes > target.maxInt || slowHolderBytes > target.maxInt {
 		return bigIntIngressPlan{}, false
 	}
 	sourceWords := 1 + (n-1)/target.wordBits
@@ -564,7 +567,7 @@ func bigIntIngressPreflight(n uint64, budget Budget, target targetLimits) (bigIn
 	}
 	sourceRounded, ok1 := roundObject(sourceBytes)
 	outputRounded, ok2 := roundObject(outputBytes)
-	holderRounded, ok3 := roundObject(slowCoefficientSize)
+	holderRounded, ok3 := roundObject(slowHolderBytes)
 	if !ok1 || !ok2 || !ok3 || outputRounded > target.maxObjectBytes || holderRounded > target.maxObjectBytes {
 		return bigIntIngressPlan{}, false
 	}
@@ -724,7 +727,7 @@ func EstimateRat(x Shape) (Cost, error) {
 			t.mul(2, allocBound(&t, wordBytes)),
 		)
 		if z > 0 {
-			heap = t.add(heap, publishBytes(&t, d, 1+(d-1)/9))
+			heap = t.add(heap, publishBytes(&t, d, digitLimbs(d)))
 		}
 		c.WorkUnits, c.HeapBytes = max(c.WorkUnits, work), max(c.HeapBytes, heap)
 	}
@@ -743,7 +746,7 @@ func estimateBinary(n uint64, emptyIsZero bool) (Cost, error) {
 	if !ok || t.overflow || !binaryAdmitted(n, u) {
 		return estimateError(ErrInsufficientStorage)
 	}
-	count := 1 + (u-1)/9 + 1
+	count := digitLimbs(u) + 1
 	return finishCost(&t, Cost{
 		WorkUnits:   w,
 		Digits:      u,
@@ -1003,18 +1006,18 @@ func estimateParseExact(inputBytes, maxDigits uint64) (Cost, error) {
 	var t costTally
 	n := inputBytes
 	digits := textCap(max(n, 1), maxDigits)
-	count := 1 + (digits-1)/9
+	count := digitLimbs(digits)
 	heap := max(publishBytes(&t, digits, count), textErrorBytes(&t, n))
 	return finishCost(&t, Cost{Digits: digits, InputBytes: n, HeapBytes: heap})
 }
 
 func parseRoundingCost(t *costTally, n, total, digits uint64) (Cost, error) {
-	count := 1 + (max(total, 1)-1)/9
+	count := digitLimbs(max(total, 1))
 	var heap uint64
 	if count+1 > divStackLimbs {
-		heap = allocBound(t, t.mul(4, count+1))
+		heap = allocBound(t, t.mul(8, count+1))
 	}
-	resultCount := 1 + (max(digits, 1)-1)/9
+	resultCount := digitLimbs(max(digits, 1))
 	heap = t.add(heap, publishBytes(t, digits, resultCount))
 	heap = max(heap, textErrorBytes(t, n))
 	return finishCost(t, Cost{Digits: digits, InputBytes: n, HeapBytes: heap})
@@ -1196,9 +1199,9 @@ func estimateScanFloat64(f float64) (Cost, error) {
 	}
 	digits, _ := expandDyadicDigits(m, e)
 	var t costTally
-	count := 1 + (digits-1)/9
+	count := digitLimbs(digits)
 	return finishCost(&t, Cost{
-		WorkUnits: binary64Passes(e) * binary64Limbs,
+		WorkUnits: binary64Passes(e) * binary64TariffLimbs,
 		Digits:    digits,
 		HeapBytes: publishBytes(&t, digits, count),
 	})

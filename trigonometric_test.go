@@ -851,7 +851,7 @@ func TestTrigonometricKernelsEncloseOracle(t *testing.T) {
 			worst := [3]*big.Rat{new(big.Rat), new(big.Rat), new(big.Rat)}
 			for range 750 {
 				k := 1 + rng.IntN(12)
-				n := 1 + rng.Int64N(int64(30*decimalPowers[min(k, 8)]))
+				n := 1 + rng.Int64N(int64(30*evalPowers[min(k, 8)]))
 				if rng.IntN(2) == 0 {
 					n = -n
 				}

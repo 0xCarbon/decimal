@@ -536,7 +536,7 @@ func (t *addTerm) reduce(was, now reduceSpan) {
 	case now.hi == 0:
 		t.exponent = now.exponent
 	default:
-		*t = addTerm{v: coefficientView{inline: [5]uint32{1}, count: 1}, exponent: now.exponent, digits: 1, negative: now.negative}
+		*t = addTerm{v: coefficientView{inline: [3]uint64{1}, count: 1}, exponent: now.exponent, digits: 1, negative: now.negative}
 	}
 }
 
@@ -737,7 +737,7 @@ func contextRoundWide(w wide256, exponent int64, negative bool, ctx Context) (ro
 // exact product Context.Mul builds on the stack and rounds once. Longer
 // operands stream the product instead, so that no call holds more than its
 // result.
-const contextProductLimbs = 128
+const contextProductLimbs = 64
 
 func (d Decimal) contextMul(other Decimal, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	return d.contextMulPath(other, ctx, budget, op, false)
@@ -812,7 +812,7 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 // enough for the stack: one pass of the multiplication kernel, then the
 // shared finisher rounds the exact product once.
 func contextRunProduct(p *contextPlan, ctx *Context, budget limits, op string) (Decimal, Conditions, error) {
-	var stack [contextProductLimbs + 1]uint32 // a spare limb for the rounding carry
+	var stack [contextProductLimbs + 1]uint64 // a spare limb for the rounding carry
 	if !fillMultiply(stack[:p.groups], &p.a, &p.b) {
 		return contextRun(*p, *ctx, budget, op)
 	}

@@ -939,7 +939,7 @@ func TestLimbWordsDoesNotWrap(t *testing.T) {
 		counts = append(counts, rng.IntN(math.MaxInt32/4))
 	}
 	for _, count := range counts {
-		if want := (uint64(count)*30 + 63) / 64; uint64(limbWords(count)) != want || limbWords(count) < 0 {
+		if want := (uint64(count)*60 + 63) / 64; uint64(limbWords(count)) != want || limbWords(count) < 0 {
 			t.Fatalf("limbWords(%d) = %d, want %d", count, limbWords(count), want)
 		}
 	}

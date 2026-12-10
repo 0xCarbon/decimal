@@ -446,7 +446,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 	}
 	budget := Budget{MaxDigits: 41, MaxWork: 206}
 	aBefore, bBefore, ctxBefore := a, b, ctx
-	aLimbs, bLimbs := slices.Clone(a.slow.limbs), slices.Clone(b.slow.limbs)
+	aLimbs, bLimbs := slices.Clone(a.slowLimbs()), slices.Clone(b.slowLimbs())
 	type operation struct {
 		name, kind  string
 		call        func() (Decimal, Conditions, error)
@@ -532,7 +532,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 	if !guarded || pair != ctxBefore.guards() {
 		t.Fatalf("shared context guard input leaked: %+v guarded %v", pair, guarded)
 	}
-	if !reflect.DeepEqual(a, aBefore) || !reflect.DeepEqual(b, bBefore) || !slices.Equal(a.slow.limbs, aLimbs) || !slices.Equal(b.slow.limbs, bLimbs) || ctx != ctxBefore {
+	if !reflect.DeepEqual(a, aBefore) || !reflect.DeepEqual(b, bBefore) || !slices.Equal(a.slowLimbs(), aLimbs) || !slices.Equal(b.slowLimbs(), bLimbs) || ctx != ctxBefore {
 		t.Fatal("shared operand or context changed")
 	}
 	for _, entry := range ops {
@@ -1438,7 +1438,7 @@ func TestContextArithmeticSlowOperandImmutability(t *testing.T) {
 	a := MustParse(strings.Repeat("739182645", 100))
 	b := MustParse(strings.Repeat("845291736", 100))
 	aCopy, bCopy := a, b
-	aBefore, bBefore := slices.Clone(a.slow.limbs), slices.Clone(b.slow.limbs)
+	aBefore, bBefore := slices.Clone(a.slowLimbs()), slices.Clone(b.slowLimbs())
 	ctx := contextTestContext(t, 34, TiesToEven, nil, 0)
 	for _, call := range []func() (Decimal, Conditions, error){
 		func() (Decimal, Conditions, error) { return ctx.Add(a, b) },
@@ -1449,7 +1449,7 @@ func TestContextArithmeticSlowOperandImmutability(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(a.slow.limbs, aBefore) || !slices.Equal(b.slow.limbs, bBefore) || a.slow != aCopy.slow || b.slow != bCopy.slow {
+	if !slices.Equal(a.slowLimbs(), aBefore) || !slices.Equal(b.slowLimbs(), bBefore) || a.slow != aCopy.slow || b.slow != bCopy.slow {
 		t.Fatal("shared slow operand changed")
 	}
 }

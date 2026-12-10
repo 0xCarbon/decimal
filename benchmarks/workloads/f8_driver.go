@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/core/fixed"
 )
 
 // F8DriverName is the registered database/sql driver name for the F8 fake driver.
@@ -170,12 +171,13 @@ func F8Accuracy(tb testing.TB, db *sql.DB, variant string) (got, want []string) 
 			got = append(got, string(wire)+" "+out.String())
 			want = append(want, o.Text+" "+o.Text)
 		case "sqldecimal-compose":
+			sqlVal := decimal.SQLDecimal{Decimal: v}
 			var wire F8Captured
-			if err := db.QueryRow("echo", decimal.SQLDecimal{Decimal: v}).Scan(&wire); err != nil {
+			if err := db.QueryRow("echo", &sqlVal).Scan(&wire); err != nil {
 				tb.Fatal(err)
 			}
 			var out decimal.Decimal
-			if err := db.QueryRow("echo", decimal.SQLDecimal{Decimal: v}).Scan(&out); err != nil {
+			if err := db.QueryRow("echo", &sqlVal).Scan(&out); err != nil {
 				tb.Fatal(err)
 			}
 			got = append(got, fmt.Sprintf("%d %t %x %d %s", wire.Form, wire.Negative, new(big.Int).SetBytes(wire.Coefficient), wire.Exponent, out.String()))
@@ -187,6 +189,68 @@ func F8Accuracy(tb testing.TB, db *sql.DB, variant string) (got, want []string) 
 				tb.Fatal(err)
 			}
 			got = append(got, fmt.Sprintf("%t %s", out.Valid, out.Decimal.String()))
+			if valid[i] {
+				want = append(want, "true "+o.Text)
+			} else {
+				want = append(want, "false 0")
+			}
+		case "fixed64-valuer-scan":
+			fv, ok := decimal.ToFixed64(v)
+			if !ok {
+				tb.Fatalf("f8: %v does not fit fixed.Dec64", v)
+			}
+			var wire []byte
+			if err := db.QueryRow("echo", fv).Scan(&wire); err != nil {
+				tb.Fatal(err)
+			}
+			var out fixed.Dec64
+			if err := db.QueryRow("echo", fv).Scan(&out); err != nil {
+				tb.Fatal(err)
+			}
+			got = append(got, string(wire)+" "+out.String())
+			want = append(want, o.Text+" "+o.Text)
+		case "fixed64-null-roundtrip":
+			fv, ok := decimal.ToFixed64(v)
+			if !ok {
+				tb.Fatalf("f8: %v does not fit fixed.Dec64", v)
+			}
+			arg := fixed.NullDec64{Dec64: fv, Valid: valid[i]}
+			var out fixed.NullDec64
+			if err := db.QueryRow("echo", arg).Scan(&out); err != nil {
+				tb.Fatal(err)
+			}
+			got = append(got, fmt.Sprintf("%t %s", out.Valid, out.Dec64.String()))
+			if valid[i] {
+				want = append(want, "true "+o.Text)
+			} else {
+				want = append(want, "false 0")
+			}
+		case "fixed128-valuer-scan":
+			fv, ok := decimal.ToFixed128(v)
+			if !ok {
+				tb.Fatalf("f8: %v does not fit fixed.Dec128", v)
+			}
+			var wire []byte
+			if err := db.QueryRow("echo", fv).Scan(&wire); err != nil {
+				tb.Fatal(err)
+			}
+			var out fixed.Dec128
+			if err := db.QueryRow("echo", fv).Scan(&out); err != nil {
+				tb.Fatal(err)
+			}
+			got = append(got, string(wire)+" "+out.String())
+			want = append(want, o.Text+" "+o.Text)
+		case "fixed128-null-roundtrip":
+			fv, ok := decimal.ToFixed128(v)
+			if !ok {
+				tb.Fatalf("f8: %v does not fit fixed.Dec128", v)
+			}
+			arg := fixed.NullDec128{Dec128: fv, Valid: valid[i]}
+			var out fixed.NullDec128
+			if err := db.QueryRow("echo", arg).Scan(&out); err != nil {
+				tb.Fatal(err)
+			}
+			got = append(got, fmt.Sprintf("%t %s", out.Valid, out.Dec128.String()))
 			if valid[i] {
 				want = append(want, "true "+o.Text)
 			} else {

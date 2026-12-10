@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // Parse accepts one liberal decimal grammar with no caller-imposed budget.
@@ -70,9 +72,8 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 	if budget.MaxDigits != 0 && uint64(significant) > budget.MaxDigits {
 		return Decimal{}, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
 	}
-	limbCount := 1 + (significant-1)/9
-	maxInt := int(^uint(0) >> 1)
-	if limbCount > maxInt/4 {
+	limbCount := int(digitLimbs(uint64(significant)))
+	if uint64(limbCount) > maxPhysicalLimbs {
 		return fail(ErrInsufficientStorage, InsufficientStorage)
 	}
 	exponent := int32(parts.exponent)
@@ -91,13 +92,7 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 	if err := publishAllocCheck(limits{MaxAllocBytes: budget.MaxAllocBytes}, uint64(significant), uint64(limbCount), op); err != nil {
 		return Decimal{}, err
 	}
-	if limbCount <= slowSmallLimbs {
-		h := new(slowCoefficient)
-		h.limbs = h.small[:limbCount]
-		fillCoefficientLimbs(h.limbs, parts)
-		return slowDecimal(h, exponent, parts.negative), nil
-	}
-	return slowDecimal(&slowCoefficient{limbs: coefficientLimbs(parts, limbCount)}, exponent, parts.negative), nil
+	return makeSlowDecimal(coefficientLimbs(parts, limbCount), exponent, parts.negative), nil
 }
 
 // inlineParseMax bounds the literals parseInline tries. A longer literal
@@ -234,67 +229,63 @@ func accumulateWords[T Literal](lo, hi uint64, digits T) (uint64, uint64, bool) 
 	return lo, hi, true
 }
 
-// coefficientLimbs forms a fresh immutable little-endian base-10^9 slice.
+// coefficientLimbs forms a fresh immutable little-endian base-10^18 slice.
 // It reads the two scanner spans directly, with no joined coefficient copy,
-// converting each nine-digit group with one SWAR eight-digit step.
-func coefficientLimbs[T Literal](parts decimalParts[T], count int) []uint32 {
-	limbs := make([]uint32, count)
-	fillCoefficientLimbs(limbs, parts)
-	return limbs
+// converting each 18-digit group with two SWAR nine-digit steps.
+func coefficientLimbs[T Literal](parts decimalParts[T], count int) []uint64 {
+	out := make([]uint64, count)
+	fillCoefficientLimbs(out, parts)
+	return out
 }
 
-// fillCoefficientLimbs writes the spans' digits into limbs, which holds
-// exactly their limb count. Limbs are nine-digit groups counted from the
-// last fraction digit, so the fraction's full groups come first, then at
-// most one group straddling the decimal point, then the integral's full
-// groups and its leading partial group. Each run is its own loop and every
-// full group is one nineDigits step.
-func fillCoefficientLimbs[T Literal](limbs []uint32, parts decimalParts[T]) {
+// fillCoefficientLimbs writes the spans' digits into out, which holds
+// exactly their base-10^18 limb count.
+func fillCoefficientLimbs[T Literal](out []uint64, parts decimalParts[T]) {
 	integral, fraction := parts.integral, parts.fraction
 	i, end := 0, len(fraction)
-	for ; i+4 <= len(limbs) && end >= 36; i += 4 {
+	for ; i+2 <= len(out) && end >= 36; i += 2 {
 		end -= 36
 		s := fraction[end : end+36]
 		_ = s[35]
-		out := limbs[i : i+4]
-		_ = out[3]
-		out[0] = nineDigits(s[27], load64(s[28:36]))
-		out[1] = nineDigits(s[18], load64(s[19:27]))
-		out[2] = nineDigits(s[9], load64(s[10:18]))
-		out[3] = nineDigits(s[0], load64(s[1:9]))
+		o := out[i : i+2]
+		_ = o[1]
+		o[0] = uint64(nineDigits(s[18], load64(s[19:27])))*1_000_000_000 + uint64(nineDigits(s[27], load64(s[28:36])))
+		o[1] = uint64(nineDigits(s[0], load64(s[1:9])))*1_000_000_000 + uint64(nineDigits(s[9], load64(s[10:18])))
 	}
-	for ; i < len(limbs) && end >= 9; i++ {
-		end -= 9
-		limbs[i] = nineDigits(fraction[end], load64(fraction[end+1:end+9]))
+	for ; i < len(out) && end >= 18; i++ {
+		end -= 18
+		s := fraction[end : end+18]
+		_ = s[17]
+		out[i] = uint64(nineDigits(s[0], load64(s[1:9])))*1_000_000_000 + uint64(nineDigits(s[9], load64(s[10:18])))
 	}
-	if i == len(limbs) {
+	if i == len(out) {
 		return
 	}
 	if end != 0 { // the group straddles the decimal point
-		start := max(len(integral)-(9-end), 0)
-		limbs[i] = digitGroup(integral[start:])*decimalPowers[end] + digitGroup(fraction[:end])
+		start := max(len(integral)-(18-end), 0)
+		out[i] = digitGroup18(integral[start:])*pow10Words[end] + digitGroup18(fraction[:end])
 		i++
 		end = start
 	} else {
 		end = len(integral)
 	}
-	for ; i+4 <= len(limbs) && end >= 36; i += 4 {
+	for ; i+2 <= len(out) && end >= 36; i += 2 {
 		end -= 36
 		s := integral[end : end+36]
 		_ = s[35]
-		out := limbs[i : i+4]
-		_ = out[3]
-		out[0] = nineDigits(s[27], load64(s[28:36]))
-		out[1] = nineDigits(s[18], load64(s[19:27]))
-		out[2] = nineDigits(s[9], load64(s[10:18]))
-		out[3] = nineDigits(s[0], load64(s[1:9]))
+		o := out[i : i+2]
+		_ = o[1]
+		o[0] = uint64(nineDigits(s[18], load64(s[19:27])))*1_000_000_000 + uint64(nineDigits(s[27], load64(s[28:36])))
+		o[1] = uint64(nineDigits(s[0], load64(s[1:9])))*1_000_000_000 + uint64(nineDigits(s[9], load64(s[10:18])))
 	}
-	for ; i < len(limbs) && end >= 9; i++ {
-		end -= 9
-		limbs[i] = nineDigits(integral[end], load64(integral[end+1:end+9]))
+	for ; i < len(out) && end >= 18; i++ {
+		end -= 18
+		s := integral[end : end+18]
+		_ = s[17]
+		out[i] = uint64(nineDigits(s[0], load64(s[1:9])))*1_000_000_000 + uint64(nineDigits(s[9], load64(s[10:18])))
 	}
-	if i < len(limbs) {
-		limbs[i] = digitGroup(integral[:end])
+	if i < len(out) {
+		out[i] = digitGroup18(integral[:end])
 	}
 }
 
@@ -305,17 +296,25 @@ func nineDigits(lead byte, x uint64) uint32 {
 	return uint32(lead-'0')*100_000_000 + eightDigits(x)
 }
 
-// digitGroup converts at most nine validated ASCII digits.
-func digitGroup[T Literal](s T) uint32 {
-	var v uint32
+// digitGroup18 converts at most eighteen validated ASCII digits.
+func digitGroup18[T Literal](s T) uint64 {
+	var v uint64
+	if len(s) >= 16 {
+		for i := range len(s) - 16 {
+			v = v*10 + uint64(s[i]-'0')
+		}
+		hi := uint64(eightDigits(load64(s[len(s)-16 : len(s)-8])))
+		lo := uint64(eightDigits(load64(s[len(s)-8:])))
+		return (v*100_000_000+hi)*100_000_000 + lo
+	}
 	if len(s) >= 8 {
 		for i := range len(s) - 8 {
-			v = v*10 + uint32(s[i]-'0')
+			v = v*10 + uint64(s[i]-'0')
 		}
-		return v*100_000_000 + eightDigits(load64(s[len(s)-8:]))
+		return v*100_000_000 + uint64(eightDigits(load64(s[len(s)-8:])))
 	}
 	for i := range len(s) {
-		v = v*10 + uint32(s[i]-'0')
+		v = v*10 + uint64(s[i]-'0')
 	}
 	return v
 }
@@ -437,7 +436,7 @@ func (p *parsedDigits[T]) nonzeroFrom(i uint64) bool {
 
 // prefix fills r with the leading k significant digits (1 ≤ k ≤ D); r
 // holds exactly their limb count.
-func (p *parsedDigits[T]) prefix(r []uint32, k uint64) {
+func (p *parsedDigits[T]) prefix(r []uint64, k uint64) {
 	view := p.parts
 	if n := uint64(len(view.integral)); k <= n {
 		view.integral, view.fraction = view.integral[:k], view.fraction[:0]
@@ -469,10 +468,10 @@ func (p *parsedDigits[T]) class(k uint64) divHalf {
 // retainedScratch returns scratch for the retained leading digits plus the
 // finisher's carry limb: the 48-limb stack buffer when it fits, otherwise
 // an admitted heap buffer.
-func retainedScratch(stack *[divStackLimbs]uint32, digits uint64) ([]uint32, bool) {
+func retainedScratch(stack *[divStackLimbs]uint64, digits uint64) ([]uint64, bool) {
 	count := uint64(0)
 	if digits > 0 {
-		count = 1 + (digits-1)/9
+		count = digitLimbs(digits)
 	}
 	if count+1 <= divStackLimbs {
 		return stack[:count], true
@@ -480,12 +479,12 @@ func retainedScratch(stack *[divStackLimbs]uint32, digits uint64) ([]uint32, boo
 	if !divAdmitted(count+1, digits) {
 		return nil, false
 	}
-	return make([]uint32, count, count+1), true
+	return make([]uint64, count, count+1), true
 }
 
 // retainedDigits builds R and its class for a rounding that discards the
 // last drop significant digits (drop ≥ 0) or appends pad zeros (pad > 0).
-func (p *parsedDigits[T]) retainedDigits(stack *[divStackLimbs]uint32, drop, pad uint64, budget textLimits) ([]uint32, divHalf, bool) {
+func (p *parsedDigits[T]) retainedDigits(stack *[divStackLimbs]uint64, drop, pad uint64, budget textLimits) ([]uint64, divHalf, bool) {
 	var keep uint64
 	if drop < p.digits {
 		keep = p.digits - drop
@@ -507,7 +506,7 @@ func (p *parsedDigits[T]) retainedDigits(stack *[divStackLimbs]uint32, drop, pad
 		}
 	case keep == 0:
 	default:
-		lowCount := 1 + (keep-1)/9
+		lowCount := digitLimbs(keep)
 		p.prefix(r[:lowCount], keep)
 		class = p.class(keep)
 		if pad > 0 {
@@ -519,19 +518,24 @@ func (p *parsedDigits[T]) retainedDigits(stack *[divStackLimbs]uint32, drop, pad
 
 // shiftLimbsLeft multiplies the value in r's first n limbs by 10^pad in
 // place; r holds exactly the padded limb count and the carry fits.
-func shiftLimbsLeft(r []uint32, n int, pad uint64) []uint32 {
-	var carry uint64
-	factor := uint64(decimalPowers[pad%9])
-	for i := range n {
-		product := uint64(r[i])*factor + carry
-		r[i] = uint32(product % decimalLimbBase)
-		carry = product / decimalLimbBase
+func shiftLimbsLeft(r []uint64, n int, pad uint64) []uint64 {
+	part := int(pad % decimalLimbDigits)
+	if part != 0 {
+		var carry uint64
+		factor := pow10Words[part]
+		for i := range n {
+			pHi, pLo := bits.Mul64(r[i], factor)
+			var c uint64
+			pLo, c = bits.Add64(pLo, carry, 0)
+			pHi += c
+			carry, r[i] = limbs.DivBase128(pHi, pLo)
+		}
+		if carry != 0 {
+			r[n] = carry
+			n++
+		}
 	}
-	if carry != 0 {
-		r[n] = uint32(carry)
-		n++
-	}
-	whole := int(pad / 9)
+	whole := int(pad / decimalLimbDigits)
 	copy(r[whole:whole+n], r[:n])
 	clear(r[:whole])
 	return trimLimbs(r[:whole+n])
@@ -603,7 +607,7 @@ func parseToExponentSource[T Literal](s T, target int32, mode RoundingMode, budg
 	} else {
 		pad = uint64(e - t)
 	}
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	r, class, ok := src.retainedDigits(&stack, drop, pad, budget)
 	if !ok {
 		if budget.MaxDigits != 0 {
@@ -713,7 +717,7 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	if ctx.guarded() {
 		etiny = int64(ctx.emin) - (precision - 1)
 	}
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	digits := int64(src.digits)
 	// Round at t′ = E + (D − p) when the literal exceeds the precision, and
 	// at E when it fits (exact first); guards raise t′ to Etiny either way,

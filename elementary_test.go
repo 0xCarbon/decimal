@@ -210,9 +210,9 @@ func oracleLn(x Decimal, prec uint) (lo, hi *big.Rat) {
 func oracleCoefficient(x Decimal) *big.Int {
 	v := coefficientViewOf(x)
 	c := new(big.Int)
-	base := big.NewInt(1_000_000_000)
+	base := new(big.Int).SetUint64(decimalLimbBase)
 	for i := v.count - 1; i >= 0; i-- {
-		c.Mul(c, base).Add(c, big.NewInt(int64(v.limb(i))))
+		c.Mul(c, base).Add(c, new(big.Int).SetUint64(v.limb(i)))
 	}
 	return c
 }
@@ -444,7 +444,7 @@ func TestSeriesKernelsEncloseOracle(t *testing.T) {
 		L := 1 + i%2
 		// a = n/10^k in (0, 1.2] and z in (−0.52, 0.52) with a few digits.
 		k := 1 + rng.IntN(12)
-		n := 1 + rng.Int64N(int64(12*decimalPowers[min(k, 8)]/10))
+		n := 1 + rng.Int64N(int64(12*evalPowers[min(k, 8)]/10))
 		a := New(n, -int32(k))
 		if a.Compare(New(12, -1)) > 0 {
 			continue

@@ -364,7 +364,7 @@ func evalNearestLn10(z evalNum) int64 {
 		switch {
 		case i >= 0:
 			for range i {
-				limb *= decimalLimbBase
+				limb *= evalLimbBase
 			}
 			whole += limb
 		default:
@@ -437,6 +437,7 @@ func (ev *evaluator) atanhSeries(st *evalStage, z evalNum, W int, up bool) evalN
 // any exponent gap.
 type lnInput struct {
 	v      coefficientView
+	m32    []uint32
 	digits uint64
 	tExp   int64
 	k      int64
@@ -448,7 +449,23 @@ type lnInput struct {
 // newLnInput reduces x = C·10^e10 > 0, charging its digit scan.
 func (ev *evaluator) newLnInput(v coefficientView, digits uint64, e10 int64) lnInput {
 	in := lnInput{v: v, digits: digits, k: e10 + int64(digits) - 1, tExp: -int64(digits) + 1}
-	lead := evalLead9(&in.v, digits)
+	return ev.finishLnInput(in, func(pos uint64) uint32 { return quantizeDigit(&in.v, pos) })
+}
+
+// newLnInput32 reduces an evalNum's base-10^9 limbs for lnPoint.
+func (ev *evaluator) newLnInput32(m []uint32, digits uint64, e10 int64) lnInput {
+	in := lnInput{m32: m, digits: digits, k: e10 + int64(digits) - 1, tExp: -int64(digits) + 1}
+	return ev.finishLnInput(in, func(pos uint64) uint32 { return evalDigit32(m, pos) })
+}
+
+func (ev *evaluator) finishLnInput(in lnInput, digitAt func(uint64) uint32) lnInput {
+	var lead uint64
+	for i := range uint64(9) {
+		lead *= 10
+		if i < in.digits {
+			lead += uint64(digitAt(in.digits - 1 - i))
+		}
+	}
 	below := lead >= 316_227_767 // t ≥ √10: use t/10 in [0.316, 1)
 	if below {
 		in.k++
@@ -465,32 +482,20 @@ func (ev *evaluator) newLnInput(v coefficientView, digits uint64, e10 int64) lnI
 	var run uint64
 	if below || lead < 200_000_000 {
 		want := uint32(0)
-		first := digits - 1 // position below the leading 1
+		first := in.digits - 1 // position below the leading 1
 		if below {
-			want, first = 9, digits
+			want, first = 9, in.digits
 		}
 		if !ev.charge(first + 1) { // one step per digit visited
 			return in
 		}
-		for pos := first; pos > 0 && quantizeDigit(&in.v, pos-1) == want; pos-- {
+		for pos := first; pos > 0 && digitAt(pos-1) == want; pos-- {
 			run++
 		}
-		in.unit = !below && run == digits-1
+		in.unit = !below && run == in.digits-1
 	}
 	in.zeros = int(run / 9)
 	return in
-}
-
-// evalLead9 is C's leading nine digits, zero padded.
-func evalLead9(v *coefficientView, digits uint64) uint64 {
-	var lead uint64
-	for i := range uint64(9) {
-		lead *= 10
-		if i < digits {
-			lead += uint64(quantizeDigit(v, digits-1-i))
-		}
-	}
-	return lead
 }
 
 // lnEnclose encloses ln x = ln t + j·ln 2 + k·ln 10 at L limbs. With
@@ -509,8 +514,14 @@ func (ev *evaluator) lnEnclose(st *evalStage, lo, hi []uint32, in *lnInput, L in
 		Lt := L + in.zeros + 1
 		var one, two [3]uint32
 		minus := evalSmall(one[:], 1, true)
-		tlo := ev.load(tl, &in.v, in.digits, in.tExp, false, Lt, false)
-		thi := ev.load(th, &in.v, in.digits, in.tExp, false, Lt, true)
+		var tlo, thi evalNum
+		if in.m32 != nil {
+			tlo = ev.load32(tl, in.m32, in.digits, in.tExp, false, Lt, false)
+			thi = ev.load32(th, in.m32, in.digits, in.tExp, false, Lt, true)
+		} else {
+			tlo = ev.load(tl, &in.v, in.digits, in.tExp, false, Lt, false)
+			thi = ev.load(th, &in.v, in.digits, in.tExp, false, Lt, true)
+		}
 		switch in.j {
 		case 1:
 			tlo, thi = ev.divSmall(tl, tlo, 2, Lt, false), ev.divSmall(th, thi, 2, Lt, true)

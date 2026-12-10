@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"reflect"
 )
 
@@ -54,9 +55,25 @@ func (d *Decimal) Scan(src any) error {
 		case SQLDecimal:
 			*d = s.Decimal
 			return nil
+		case *SQLDecimal:
+			if s != nil {
+				*d = s.Decimal
+				return nil
+			}
 		case int64:
 			*d = inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0)
 			return nil
+		case uint64:
+			*d = inlineDecimal(uint128{lo: s}, 0, false)
+			return nil
+		case int:
+			*d = inlineDecimal(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0)
+			return nil
+		case float64:
+			if v, ok := scanFloat64Inline(s); ok {
+				*d = v
+				return nil
+			}
 		}
 	}
 	return d.scanDefault(src)
@@ -143,9 +160,25 @@ func (n *NullDecimal) Scan(src any) error {
 		case SQLDecimal:
 			*n = NullDecimal{Decimal: s.Decimal, Valid: true}
 			return nil
+		case *SQLDecimal:
+			if s != nil {
+				*n = NullDecimal{Decimal: s.Decimal, Valid: true}
+				return nil
+			}
 		case int64:
 			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0), Valid: true}
 			return nil
+		case uint64:
+			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: s}, 0, false), Valid: true}
+			return nil
+		case int:
+			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0), Valid: true}
+			return nil
+		case float64:
+			if v, ok := scanFloat64Inline(s); ok {
+				*n = NullDecimal{Decimal: v, Valid: true}
+				return nil
+			}
 		}
 	}
 	return n.scanDefault(src)
@@ -196,18 +229,16 @@ func scanValue(src any, budget Budget, op string) (Decimal, error) {
 	case int64:
 		return scanInteger(s < 0, int64Magnitude(s), budget, op)
 	case SQLDecimal:
-		if budget == (Budget{}) {
-			return s.Decimal, nil
-		}
-		return scanDecomposer(s, budget, op)
+		return scanSQLDecimal(s.Decimal, budget, op)
 	case *SQLDecimal:
 		if s == nil {
 			return Decimal{}, newError(op, ErrConversionSyntax)
 		}
-		if budget == (Budget{}) {
-			return s.Decimal, nil
-		}
-		return scanDecomposer(s, budget, op)
+		return scanSQLDecimal(s.Decimal, budget, op)
+	case uint64:
+		return scanInteger(false, s, budget, op)
+	case int:
+		return scanInteger(s < 0, int64Magnitude(int64(s)), budget, op)
 	case float64:
 		return scanFloat64(s, budget, op)
 	case float32:
@@ -296,6 +327,73 @@ func scanInteger(negative bool, magnitude uint64, budget Budget, op string) (Dec
 	return inlineDecimal(uint128{lo: magnitude}, 0, negative), nil
 }
 
+// scanFloat64Inline converts exact finite binary64 values whose decimal
+// expansion fits in uint128 directly without limb expansion: zero, exact
+// integers up to 2^128, and exact dyadic fractions ±m·2^e with -22 ≤ e < 0
+// (where m·5^(-e) < 2^105 fits in uint128).
+func scanFloat64Inline(f float64) (Decimal, bool) {
+	if float64Nonfinite(f) {
+		return Decimal{}, false
+	}
+	negative, m, e := binary64Parts(f)
+	if m == 0 {
+		return Decimal{}, true
+	}
+	if e >= 0 {
+		if int64(bits.Len64(m))+e > 128 {
+			return Decimal{}, false
+		}
+		if e == 0 {
+			return inlineDecimal(uint128{lo: m}, 0, negative), true
+		}
+		if e < 64 {
+			s := uint(e)
+			return inlineDecimal(uint128{lo: m << s, hi: m >> (64 - s)}, 0, negative), true
+		}
+		return inlineDecimal(uint128{hi: m << uint(e-64)}, 0, negative), true
+	}
+	if e >= -22 {
+		hi, lo := bits.Mul64(m, float64Fives[uint(-e)])
+		return inlineDecimal(uint128{lo: lo, hi: hi}, int32(e), negative), true
+	}
+	return Decimal{}, false
+}
+
+// scanSQLDecimal validates a SQLDecimal directly against budget without a
+// Decompose/Compose round-trip.
+func scanSQLDecimal(d Decimal, budget Budget, op string) (Decimal, error) {
+	if budget == (Budget{}) {
+		return d, nil
+	}
+	if budget.MaxInputBytes != 0 && decimalMagnitudeByteLen(d) > budget.MaxInputBytes {
+		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
+	}
+	if budget.MaxDigits != 0 && d.CoefficientDigits() > budget.MaxDigits {
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+	}
+	if budget.MaxWork != 0 && 1 > budget.MaxWork {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
+	}
+	return d, nil
+}
+
+// decimalMagnitudeByteLen returns the exact minimal big-endian byte length of
+// d's coefficient magnitude (matching SQLDecimal.Decompose), in O(1) for
+// inline values and without heap allocation for moderate slow values.
+func decimalMagnitudeByteLen(d Decimal) uint64 {
+	if d.slow == nil {
+		if d.words.hi == 0 {
+			if d.words.lo == 0 {
+				return 0
+			}
+			return uint64((bits.Len64(d.words.lo) + 7) >> 3)
+		}
+		return uint64(8 + (bits.Len64(d.words.hi)+7)>>3)
+	}
+	var scratch [64]byte
+	return uint64(len(appendMagnitudeSlow(scratch[:0], d)))
+}
+
 // scanFloat64 converts the exact binary expansion, charging the
 // expansion's P·87 work before expanding and the expansion's exact digit
 // count before publication allocates.
@@ -307,10 +405,10 @@ func scanFloat64(f float64, budget Budget, op string) (Decimal, error) {
 	if m == 0 {
 		return Decimal{}, nil
 	}
-	if budget.MaxWork != 0 && binary64Passes(e)*binary64Limbs > budget.MaxWork {
+	if budget.MaxWork != 0 && binary64Passes(e)*binary64TariffLimbs > budget.MaxWork {
 		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
 	}
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	limbs, exponent, _ := expandDyadicPoint(&buf, m, e)
 	if budget.MaxDigits != 0 && limbsDigits(limbs) > budget.MaxDigits {
 		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
@@ -323,10 +421,20 @@ func scanFloat64(f float64, budget Budget, op string) (Decimal, error) {
 // envelope U) and work (Compose's W) caps. The coefficient is never
 // retained.
 func scanDecomposer(s decimalDecomposer, budget Budget, op string) (Decimal, error) {
+	switch v := s.(type) {
+	case SQLDecimal:
+		return scanSQLDecimal(v.Decimal, budget, op)
+	case *SQLDecimal:
+		if v == nil {
+			return Decimal{}, newError(op, ErrConversionSyntax)
+		}
+		return scanSQLDecimal(v.Decimal, budget, op)
+	}
 	if rv := reflect.ValueOf(s); rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return Decimal{}, newError(op, ErrConversionSyntax)
 	}
-	form, negative, coefficient, exponent := s.Decompose(nil)
+	var stack [64]byte
+	form, negative, coefficient, exponent := s.Decompose(stack[:0])
 	if form != 0 {
 		return Decimal{}, newError(op, ErrConversionSyntax)
 	}

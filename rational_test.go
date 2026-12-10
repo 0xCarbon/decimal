@@ -784,7 +784,7 @@ func TestBigToLimbsPathsAgree(t *testing.T) {
 				continue
 			}
 			text := x.String()
-			for name, got := range map[string][]uint32{"dispatch": bigToLimbs(x), "words": bigToLimbsByWords(x, nil)} {
+			for name, got := range map[string][]uint64{"dispatch": bigToLimbs(x), "words": bigToLimbsByWords(x, nil)} {
 				if cap(got) <= len(got) || got[len(got)-1] == 0 {
 					t.Fatalf("%s %d words: no spare capacity or untrimmed", name, words)
 				}
@@ -793,7 +793,7 @@ func TestBigToLimbsPathsAgree(t *testing.T) {
 					if i == len(got)-1 {
 						fmt.Fprintf(&b, "%d", g)
 					} else {
-						fmt.Fprintf(&b, "%09d", g)
+						fmt.Fprintf(&b, "%018d", g)
 					}
 				}
 				if b.String() != text {

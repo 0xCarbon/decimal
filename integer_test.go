@@ -546,14 +546,18 @@ func TestFromBigIntBudgetBoundaries(t *testing.T) {
 		}
 	}
 
-	// A zero work cap never evaluates W, so a source whose W formula would
-	// overflow uint64 is still admitted; a positive cap refuses it.
+	// A source exceeding the 29-bit slowLen physical limb ceiling is refused
+	// even with a zero work cap; a representable large source is admitted with
+	// a zero work cap and refused when its positive work cap is too small.
 	unbounded := bigIntTarget{wordBits: uint64(bits.UintSize), maxInt: math.MaxUint64, maxAddressBytes: math.MaxUint64, maxObjectBytes: math.MaxUint64}
-	if _, admitted := bigIntIngressPreflight(1<<40, Budget{}, unbounded); !admitted {
-		t.Fatal("zero work cap imposed the W formula ceiling")
+	if _, admitted := bigIntIngressPreflight(1<<40, Budget{}, unbounded); admitted {
+		t.Fatal("oversize bit length bypassed the physical limb ceiling")
 	}
-	if _, admitted := bigIntIngressPreflight(1<<40, Budget{MaxWork: math.MaxUint64}, unbounded); admitted {
-		t.Fatal("positive work cap admitted an overflowing W")
+	if _, admitted := bigIntIngressPreflight(30_000_000_000, Budget{}, unbounded); !admitted {
+		t.Fatal("zero work cap rejected a representable large source")
+	}
+	if _, admitted := bigIntIngressPreflight(30_000_000_000, Budget{MaxWork: 1}, unbounded); admitted {
+		t.Fatal("positive work cap admitted a source above its work limit")
 	}
 }
 
@@ -701,7 +705,11 @@ func TestFromBigIntPhysicalPlanBoundaries(t *testing.T) {
 	x := bigIntFixture(t, "18446744073709551617")
 	n := uint64(x.BitLen())
 	plan, ok := bigIntIngressPreflight(n, Budget{}, target)
-	if !ok || plan.outputBytes == 0 || plan.outputRoundedBytes != tariff.PageSize || plan.holderRoundedBytes != tariff.PageSize {
+	wantHolderRounded := uint64(0)
+	if slowHolderBytes != 0 {
+		wantHolderRounded = tariff.PageSize
+	}
+	if !ok || plan.outputBytes == 0 || plan.outputRoundedBytes != tariff.PageSize || plan.holderRoundedBytes != wantHolderRounded {
 		t.Fatalf("plan=%+v ok=%t", plan, ok)
 	}
 	sourceRounded, ok := bigIntRoundObject(uint64(len(x.Bits())) * uint64(bits.UintSize/8))
@@ -735,8 +743,11 @@ func TestFromBigIntPhysicalPlanBoundaries(t *testing.T) {
 	if _, admitted := bigIntIngressPreflight(1<<40, Budget{MaxWork: math.MaxUint64}, unbounded); admitted {
 		t.Fatal("positive W overflow admitted")
 	}
-	if _, admitted := bigIntIngressPreflight(1<<40, Budget{}, unbounded); !admitted {
-		t.Fatal("zero W cap imposed formula ceiling")
+	if _, admitted := bigIntIngressPreflight(1<<40, Budget{}, unbounded); admitted {
+		t.Fatal("oversize bit length bypassed physical limb ceiling")
+	}
+	if _, admitted := bigIntIngressPreflight(30_000_000_000, Budget{}, unbounded); !admitted {
+		t.Fatal("zero W cap rejected representable large source")
 	}
 }
 
@@ -1488,18 +1499,19 @@ func bigIntEgressPlanOracle(l uint64, target bigIntTarget) (uint64, bool) {
 func bigIntIngressPlanOracle(n uint64, target bigIntTarget) (outputBytes, sourceBytes uint64, fits bool) {
 	u := new(big.Int).Mul(new(big.Int).SetUint64(n), big.NewInt(30103))
 	u.Quo(u, big.NewInt(100000)).Add(u, big.NewInt(1))
-	limbs := new(big.Int).Add(u, big.NewInt(8))
-	limbs.Quo(limbs, big.NewInt(9))
-	output := new(big.Int).Mul(limbs, big.NewInt(4))
-	holder := big.NewInt(int64(3*target.wordBits/8 + 4*slowSmallLimbs))
+	limbs := new(big.Int).Add(u, big.NewInt(17))
+	limbs.Quo(limbs, big.NewInt(18))
+	output := new(big.Int).Mul(limbs, big.NewInt(8))
+	holder := big.NewInt(int64(slowHolderBytes))
 	wb := new(big.Int).SetUint64(target.wordBits)
 	words := new(big.Int).Add(new(big.Int).SetUint64(n), new(big.Int).Sub(wb, big.NewInt(1)))
 	words.Quo(words, wb)
 	source := new(big.Int).Mul(words, new(big.Int).Quo(wb, big.NewInt(8)))
 	maxInt, maxObject := new(big.Int).SetUint64(target.maxInt), new(big.Int).SetUint64(target.maxObjectBytes)
+	maxLimbs := new(big.Int).SetUint64(maxPhysicalLimbs)
 	total := new(big.Int).Add(bigIntPlanRound(output), bigIntPlanRound(holder))
 	total.Add(total, bigIntPlanRound(source))
-	fits = limbs.Cmp(maxInt) <= 0 && output.Cmp(maxInt) <= 0 && words.Cmp(maxInt) <= 0 && source.Cmp(maxInt) <= 0 &&
+	fits = limbs.Cmp(maxInt) <= 0 && limbs.Cmp(maxLimbs) <= 0 && output.Cmp(maxInt) <= 0 && words.Cmp(maxInt) <= 0 && source.Cmp(maxInt) <= 0 &&
 		bigIntPlanRound(output).Cmp(maxObject) <= 0 && bigIntPlanRound(holder).Cmp(maxObject) <= 0 &&
 		total.Cmp(new(big.Int).SetUint64(target.maxAddressBytes)) <= 0
 	return output.Uint64(), source.Uint64(), fits

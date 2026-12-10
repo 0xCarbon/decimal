@@ -5,6 +5,8 @@ package decimal
 import (
 	"math/bits"
 	"slices"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // Sum returns the exact sum of values: the fold of Add, at the smallest operand
@@ -111,7 +113,7 @@ func sumEnvelope(s SumShape, ok bool) (uint64, bool) {
 // sumCharges returns the full work W = k + Σdᵢ + 2·t(L), whose header
 // precharge is B = k.
 func sumCharges(s SumShape, envelope uint64) (work uint64, ok bool) {
-	passes, ok1 := arithmeticMul(2, digitLimbs(envelope))
+	passes, ok1 := arithmeticMul(2, tariffTiles(envelope))
 	work, ok2 := checkedSum(uint64(s.Count), s.Digits, passes)
 	return work, ok1 && ok2
 }
@@ -236,15 +238,15 @@ func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
 	if a2|a3 == 0 {
 		return inlineDecimal(uint128{a0, a1}, emin, resultNegative)
 	}
-	// At most 2^255 < 10^77: nine base-10^9 limbs.
+	// At most 2^255 < 10^77: five base-10^18 limbs.
 	w := wide256{a0, a1, a2, a3}
-	var limbs [slowSmallLimbs]uint32
+	var ls [5]uint64
 	n := 0
 	for w != (wide256{}) {
-		limbs[n] = uint32(w.divPow10(9))
+		ls[n] = w.divPow10(decimalLimbDigits)
 		n++
 	}
-	return publishScratch(limbs[:n], emin, resultNegative)
+	return publishScratch(ls[:n], emin, resultNegative)
 }
 
 // sumInline adds inline operands within 19 exponent places of emin in a
@@ -275,10 +277,56 @@ func sumInline(values []Decimal, emin int32) Decimal {
 	return finishSumWide(a0, a1, a2, a3, emin)
 }
 
-// sumLimbs is the general path: two accumulators of 64-bit sums of
-// base-10^9 limbs, t(L)+1 limbs each, in one scratch allocation. Each
-// operand adds at most two contributions below 10^9 per slot, so carries
-// are normalized every 2^31 operands and once at the end.
+// sumAccumulateShifted adds v*10^offset into normalized base-10^18 slice acc
+// in place, maintaining acc[i] < decimalLimbBase. Returns any carry past len(acc).
+func sumAccumulateShifted(acc []uint64, v *coefficientView, offset uint64) uint64 {
+	q, r := int(offset/decimalLimbDigits), int(offset%decimalLimbDigits)
+	var carry uint64
+	if r == 0 {
+		for j := range v.count {
+			s := acc[q+j] + v.limb(j) + carry
+			if s >= decimalLimbBase {
+				s -= decimalLimbBase
+				carry = 1
+			} else {
+				carry = 0
+			}
+			acc[q+j] = s
+		}
+	} else {
+		scale := pow10Words[r]
+		var prevHi uint64
+		for j := range v.count {
+			pHi, pLo := bits.Mul64(v.limb(j), scale)
+			hi, lo := limbs.DivBase128(pHi, pLo)
+			// lo + prevHi < 10^18 always (lo is a multiple of 10^r and prevHi < 10^r).
+			s := acc[q+j] + (lo + prevHi) + carry
+			if s >= decimalLimbBase {
+				s -= decimalLimbBase
+				carry = 1
+			} else {
+				carry = 0
+			}
+			acc[q+j] = s
+			prevHi = hi
+		}
+		carry += prevHi
+	}
+	for idx := q + v.count; carry != 0 && idx < len(acc); idx++ {
+		s := acc[idx] + carry
+		if s >= decimalLimbBase {
+			acc[idx] = s - decimalLimbBase
+			carry = 1
+		} else {
+			acc[idx] = s
+			carry = 0
+		}
+	}
+	return carry
+}
+
+// sumLimbs is the general path: two normalized base-10^18 accumulators of
+// digitLimbs(L)+1 limbs each, in one scratch allocation.
 func sumLimbs(values []Decimal, p sumPlan, budget limits, op string) (Decimal, error) {
 	emin := int64(p.shape.MinExponent)
 	width, count, err := sumScratch(p.envelope, op)
@@ -306,72 +354,55 @@ func sumLimbs(values []Decimal, p sumPlan, budget limits, op string) (Decimal, e
 			acc = negative
 		}
 		offset := uint64(int64(v.exponent()) - emin)
-		q, r := offset/9, offset%9
-		scale := pow10Words[r]
 		view := coefficientViewOf(v)
-		for j := range view.count {
-			x := uint64(view.limb(j)) * scale
-			acc[q+uint64(j)] += x % decimalLimbBase
-			acc[q+uint64(j)+1] += x / decimalLimbBase
-		}
-		if uint64(i)%(1<<31) == 1<<31-1 {
-			sumNormalize(positive)
-			sumNormalize(negative)
-		}
+		sumAccumulateShifted(acc, &view, offset)
 	}
-	sumNormalize(positive)
-	sumNormalize(negative)
 	resultNegative := false
 	if sumLimbsLess(positive, negative) {
 		positive, negative = negative, positive
 		resultNegative = true
 	}
 	if width <= sumStackLimbs {
-		var out [sumStackLimbs]uint32
+		var out [sumStackLimbs]uint64
 		sumDifference(out[:width], positive, negative)
 		return publishScratch(out[:width], int32(emin), resultNegative), nil
 	}
 	if err := publishAllocCheck(budget, p.envelope, width, op); err != nil {
 		return Decimal{}, err
 	}
-	out := make([]uint32, width)
+	out := make([]uint64, width)
 	sumDifference(out, positive, negative)
 	return publishOwned(out, int32(emin), resultNegative), nil
 }
 
-// sumDifference writes positive − negative (normalized base-10^9, positive
+// sumDifference writes positive − negative (normalized base-10^18, positive
 // not smaller) into out.
-func sumDifference(out []uint32, positive, negative []uint64) {
+func sumDifference(out, positive, negative []uint64) {
 	var borrow uint64
 	for j := range positive {
-		d := positive[j] + decimalLimbBase - negative[j] - borrow
-		out[j] = uint32(d % decimalLimbBase)
-		borrow = 1 - d/decimalLimbBase
+		pv, nv := positive[j], negative[j]
+		if pv < nv+borrow {
+			out[j] = pv + decimalLimbBase - nv - borrow
+			borrow = 1
+		} else {
+			out[j] = pv - nv - borrow
+			borrow = 0
+		}
 	}
 }
 
 // sumScratch plans the general path's buffers for a digit envelope: two
-// accumulators of width = t(L) + 1 limbs, admitted physically as one
-// allocation of 2·width limbs. sumLimbs and EstimateSum share it, so the
-// estimate refuses exactly when the call would.
+// accumulators of width = digitLimbs(L) + 1 limbs, admitted physically as one
+// allocation of 2·width limbs.
 func sumScratch(envelope uint64, op string) (width uint64, count int, err error) {
-	width = 1 + (envelope-1)/9 + 1
+	width = digitLimbs(envelope) + 1
 	count, err = arithmeticPhysicalLimbCount(2*width, op)
 	return width, count, err
 }
 
 // sumStackLimbs bounds the accumulators and result kept on the stack, so
-// a sum of up to about 280 digits allocates only its published holder.
+// a sum of up to ~550 digits allocates only its published slice.
 const sumStackLimbs = 32
-
-func sumNormalize(acc []uint64) {
-	var carry uint64
-	for j := range acc {
-		v := acc[j] + carry
-		acc[j] = v % decimalLimbBase
-		carry = v / decimalLimbBase
-	}
-}
 
 func sumLimbsLess(a, b []uint64) bool {
 	for j, v := range slices.Backward(a) {

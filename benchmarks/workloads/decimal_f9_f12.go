@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/core/fixed"
 )
 
 // ------------------------------------------------------------------ F9 Transcendentals
@@ -954,22 +955,31 @@ type F12Row struct {
 	Bench   func(b *testing.B)
 }
 
-// DecimalF12Rows constructs all F12 GC mark/scan and batch Sum rows.
+// DecimalF12Rows constructs all F12 GC mark/scan and batch Sum rows, including
+// pointer-free noscan core/fixed.Dec64 and core/fixed.Dec128 comparisons.
 func DecimalF12Rows() []F12Row {
 	sameInputs := F12SameScaleInputs()
 	sameVals := make([]decimal.Decimal, len(sameInputs))
+	sameFixed64 := make([]fixed.Dec64, len(sameInputs))
+	sameFixed128 := make([]fixed.Dec128, len(sameInputs))
 	sameOracle := new(big.Rat)
 	for i, s := range sameInputs {
 		sameVals[i] = decimal.MustParse(s)
+		sameFixed64[i] = fixed.MustParse64(s)
+		sameFixed128[i] = sameFixed64[i].To128()
 		sameOracle.Add(sameOracle, MustRat(s))
 	}
 
 	mixedInputs := PortfolioF2Inputs
 	mixedVals := make([]decimal.Decimal, len(mixedInputs))
+	mixedFixed64 := make([]fixed.Dec64, len(mixedInputs))
+	mixedFixed128 := make([]fixed.Dec128, len(mixedInputs))
 	mixedOracle := new(big.Rat)
 	mixedScale := 0
 	for i, s := range mixedInputs {
 		mixedVals[i] = decimal.MustParse(s)
+		mixedFixed64[i] = fixed.MustParse64(s)
+		mixedFixed128[i] = mixedFixed64[i].To128()
 		mixedOracle.Add(mixedOracle, MustRat(s))
 		if dot := strings.IndexByte(s, '.'); dot >= 0 {
 			mixedScale = max(mixedScale, len(s)-dot-1)
@@ -1000,6 +1010,48 @@ func DecimalF12Rows() []F12Row {
 			},
 		},
 		{
+			Variant: "gc-slice-fixed128-1m",
+			Check: func() error {
+				d := fixed.New64(1234567, -2).To128()
+				return SameValue(d.String(), MustRat("12345.67"))
+			},
+			Bench: func(b *testing.B) {
+				slice := make([]fixed.Dec128, F12GCSliceLen)
+				for i := range slice {
+					slice[i] = fixed.New64(int64(i+1), -2).To128()
+				}
+				runtime.GC()
+				b.ResetTimer()
+				for b.Loop() {
+					runtime.GC()
+				}
+				b.StopTimer()
+				SinkDec128 = slice[len(slice)-1]
+				runtime.KeepAlive(slice)
+			},
+		},
+		{
+			Variant: "gc-slice-fixed64-1m",
+			Check: func() error {
+				d := fixed.New64(1234567, -2)
+				return SameValue(d.String(), MustRat("12345.67"))
+			},
+			Bench: func(b *testing.B) {
+				slice := make([]fixed.Dec64, F12GCSliceLen)
+				for i := range slice {
+					slice[i] = fixed.New64(int64(i+1), -2)
+				}
+				runtime.GC()
+				b.ResetTimer()
+				for b.Loop() {
+					runtime.GC()
+				}
+				b.StopTimer()
+				SinkDec64 = slice[len(slice)-1]
+				runtime.KeepAlive(slice)
+			},
+		},
+		{
 			Variant: "sum-samescale-1k",
 			Check: func() error {
 				got, err := decimal.Sum(sameVals...)
@@ -1022,6 +1074,50 @@ func DecimalF12Rows() []F12Row {
 			},
 		},
 		{
+			Variant: "sum-samescale-fixed64-1k",
+			Check: func() error {
+				got, err := fixed.SumDec64(sameFixed64)
+				if err != nil {
+					return err
+				}
+				if got.Exponent() != -2 {
+					return fmt.Errorf("exponent %d, want -2", got.Exponent())
+				}
+				return SameValue(got.String(), sameOracle)
+			},
+			Bench: func(b *testing.B) {
+				for b.Loop() {
+					var err error
+					SinkDec64, err = fixed.SumDec64(sameFixed64)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			Variant: "sum-samescale-fixed128-1k",
+			Check: func() error {
+				got, err := fixed.SumDec128(sameFixed128)
+				if err != nil {
+					return err
+				}
+				if got.Exponent() != -2 {
+					return fmt.Errorf("exponent %d, want -2", got.Exponent())
+				}
+				return SameValue(got.String(), sameOracle)
+			},
+			Bench: func(b *testing.B) {
+				for b.Loop() {
+					var err error
+					SinkDec128, err = fixed.SumDec128(sameFixed128)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			},
+		},
+		{
 			Variant: "sum-mixedscale-1k",
 			Check: func() error {
 				got, err := decimal.Sum(mixedVals...)
@@ -1037,6 +1133,50 @@ func DecimalF12Rows() []F12Row {
 				for b.Loop() {
 					var err error
 					SinkDecimal, err = decimal.Sum(mixedVals...)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			Variant: "sum-mixedscale-fixed64-1k",
+			Check: func() error {
+				got, err := fixed.SumDec64(mixedFixed64)
+				if err != nil {
+					return err
+				}
+				if int(-got.Exponent()) != mixedScale {
+					return fmt.Errorf("exponent %d, want %d", got.Exponent(), -mixedScale)
+				}
+				return SameValue(got.String(), mixedOracle)
+			},
+			Bench: func(b *testing.B) {
+				for b.Loop() {
+					var err error
+					SinkDec64, err = fixed.SumDec64(mixedFixed64)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			},
+		},
+		{
+			Variant: "sum-mixedscale-fixed128-1k",
+			Check: func() error {
+				got, err := fixed.SumDec128(mixedFixed128)
+				if err != nil {
+					return err
+				}
+				if int(-got.Exponent()) != mixedScale {
+					return fmt.Errorf("exponent %d, want %d", got.Exponent(), -mixedScale)
+				}
+				return SameValue(got.String(), mixedOracle)
+			},
+			Bench: func(b *testing.B) {
+				for b.Loop() {
+					var err error
+					SinkDec128, err = fixed.SumDec128(mixedFixed128)
 					if err != nil {
 						b.Fatal(err)
 					}

@@ -284,10 +284,10 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 	copyValue := value
 	integralGrowth := MustParse(strings.Repeat("739182645", 5) + "E+1")
 	copyGrowth := integralGrowth
-	if value.slow == nil || len(value.slow.limbs) == 0 || integralGrowth.slow == nil || len(integralGrowth.slow.limbs) == 0 {
+	if value.slow == nil || len(value.slowLimbs()) == 0 || integralGrowth.slow == nil || len(integralGrowth.slowLimbs()) == 0 {
 		t.Fatal("ownership fixture must use a slow holder")
 	}
-	before, beforeGrowth := slices.Clone(value.slow.limbs), slices.Clone(integralGrowth.slow.limbs)
+	before, beforeGrowth := slices.Clone(value.slowLimbs()), slices.Clone(integralGrowth.slowLimbs())
 	ctx := quantizeTestContext(t, 0, TiesToEven, nil, 0)
 	for _, tc := range []struct {
 		name   string
@@ -317,7 +317,7 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, conditions, err := tc.call()
 			quantizeAssertOracle(t, tc.input, tc.target, TiesToEven, got, conditions, err)
-			if got.slow == nil || got.slow == tc.input.slow || len(got.slow.limbs) == 0 || &got.slow.limbs[0] == &tc.input.slow.limbs[0] {
+			if got.slow == nil || got.slow == tc.input.slow || len(got.slowLimbs()) == 0 || &got.slowLimbs()[0] == &tc.input.slowLimbs()[0] {
 				t.Fatal("changed slow result reuses source coefficient storage")
 			}
 		})
@@ -343,10 +343,10 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 			}
 		})
 	}
-	if value.slow != copyValue.slow || !slices.Equal(value.slow.limbs, before) || !slices.Equal(copyValue.slow.limbs, before) {
+	if value.slow != copyValue.slow || !slices.Equal(value.slowLimbs(), before) || !slices.Equal(copyValue.slowLimbs(), before) {
 		t.Fatal("direct or budgeted target operation changed source or shallow copy")
 	}
-	if integralGrowth.slow != copyGrowth.slow || !slices.Equal(integralGrowth.slow.limbs, beforeGrowth) || !slices.Equal(copyGrowth.slow.limbs, beforeGrowth) {
+	if integralGrowth.slow != copyGrowth.slow || !slices.Equal(integralGrowth.slowLimbs(), beforeGrowth) || !slices.Equal(copyGrowth.slowLimbs(), beforeGrowth) {
 		t.Fatal("integral growth changed source or shallow copy")
 	}
 }
@@ -760,7 +760,7 @@ func TestQuantizeSharedOwnership(t *testing.T) {
 	t.Parallel()
 	value := MustParse(strings.Repeat("739182645", 112))
 	copyValue := value
-	before := slices.Clone(value.slow.limbs)
+	before := slices.Clone(value.slowLimbs())
 	for _, tc := range []struct {
 		target int32
 		call   func() (Decimal, Conditions, error)
@@ -779,7 +779,7 @@ func TestQuantizeSharedOwnership(t *testing.T) {
 	}
 	got, conditions, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Quantize(copyValue, -1)
 	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
-	if value.slow != copyValue.slow || !slices.Equal(value.slow.limbs, before) || !slices.Equal(copyValue.slow.limbs, before) {
+	if value.slow != copyValue.slow || !slices.Equal(value.slowLimbs(), before) || !slices.Equal(copyValue.slowLimbs(), before) {
 		t.Fatal("Quantize changed a source slow holder or shallow copy")
 	}
 }
@@ -881,7 +881,13 @@ func TestQuantizePrecedenceAndOneBuffer(t *testing.T) {
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("oversize physical count: %v", err)
 	}
-	_, err = quantizePhysicalCount(near, "Context.Quantize")
+	// The 29-bit slowLen field caps representable limbs at decimalSlowLenMax
+	// (~9.66B digits) on 64-bit, while 32-bit is further capped by MaxInt32/8.
+	_, err = quantizePhysicalCount(quantizeCount{lo: (decimalSlowLenMax + 1) * decimalLimbDigits}, "Context.Quantize")
+	if !errors.Is(err, ErrInsufficientStorage) {
+		t.Fatalf("above slowLen physical count: %v", err)
+	}
+	_, err = quantizePhysicalCount(quantizeCount{lo: decimalSlowLenMax * decimalLimbDigits}, "Context.Quantize")
 	if strconv.IntSize == 32 && !errors.Is(err, ErrInsufficientStorage) || strconv.IntSize == 64 && err != nil {
 		t.Fatalf("architecture physical count: %v", err)
 	}
@@ -975,9 +981,9 @@ func TestQuantizeCarrierBoundaryGrowthShrink(t *testing.T) {
 		for _, sign := range []string{"", "-"} {
 			input := MustParse(sign + "1" + strings.Repeat("0", width-1))
 			copyInput := input
-			var before []uint32
+			var before []uint64
 			if input.slow != nil {
-				before = slices.Clone(input.slow.limbs)
+				before = slices.Clone(input.slowLimbs())
 			}
 			for _, tc := range []struct {
 				name, coefficient string
@@ -1019,7 +1025,7 @@ func TestQuantizeCarrierBoundaryGrowthShrink(t *testing.T) {
 			if input.slow != copyInput.slow || input.coefficientDigits() != copyInput.coefficientDigits() || input.negative() != copyInput.negative() || input.exponent() != copyInput.exponent() {
 				t.Fatal("boundary call changed input or shallow copy")
 			}
-			if input.slow != nil && !slices.Equal(input.slow.limbs, before) {
+			if input.slow != nil && !slices.Equal(input.slowLimbs(), before) {
 				t.Fatal("boundary call changed source limbs")
 			}
 		}
@@ -1165,7 +1171,7 @@ func TestQuantizeConcurrentReaders(t *testing.T) {
 	copyValue := value
 	ctx := quantizeTestContext(t, 0, TiesToEven, nil, Inexact|Rounded)
 	budget := Budget{MaxDigits: 46, MaxWork: 100}
-	before, ctxBefore := slices.Clone(value.slow.limbs), ctx
+	before, ctxBefore := slices.Clone(value.slowLimbs()), ctx
 	type operation struct {
 		name, method        string
 		target              int32
@@ -1227,7 +1233,7 @@ func TestQuantizeConcurrentReaders(t *testing.T) {
 	}
 	close(start)
 	group.Wait()
-	if value.slow != copyValue.slow || !slices.Equal(value.slow.limbs, before) || ctx != ctxBefore {
+	if value.slow != copyValue.slow || !slices.Equal(value.slowLimbs(), before) || ctx != ctxBefore {
 		t.Fatal("concurrent Quantize changed source or context")
 	}
 }

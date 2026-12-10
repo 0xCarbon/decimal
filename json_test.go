@@ -529,7 +529,7 @@ func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFast
 	got, gotErr := parseJSONWithBudget([]byte(raw), budgetText(budget), "Context.ParseJSON")
 	general, generalErr := parseJSONGeneral([]byte(raw), budgetText(budget), "Context.ParseJSON")
 	if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
-		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
+		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slowLimbs(), general.slowLimbs()) {
 		t.Fatalf("%q under %+v: (%+v %#x, %v) differs from the general path (%+v %#x, %v)", raw, budget,
 			got.words, uint64(got.meta), gotErr, general.words, uint64(general.meta), generalErr)
 	}

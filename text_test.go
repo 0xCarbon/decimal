@@ -81,15 +81,15 @@ func TestTextBudget(t *testing.T) {
 
 func TestTextSlowCoefficient(t *testing.T) {
 	t.Parallel()
-	limbs := []uint32{123456789, 0, 999999999, 1, 1000}
-	before := append([]uint32(nil), limbs...)
-	v := slowDecimal(&slowCoefficient{limbs: limbs}, -2, false)
+	limbs := []uint64{123456789_000000000, 999999999_000000001, 1000}
+	before := append([]uint64(nil), limbs...)
+	v := makeSlowDecimal(limbs, -2, false)
 	// Build the coefficient with math/big only in this independent test.
 	oracle := new(big.Int)
-	base := big.NewInt(1_000_000_000)
+	base := new(big.Int).SetUint64(decimalLimbBase)
 	for _, limb := range slices.Backward(limbs) {
 		oracle.Mul(oracle, base)
-		oracle.Add(oracle, new(big.Int).SetUint64(uint64(limb)))
+		oracle.Add(oracle, new(big.Int).SetUint64(limb))
 	}
 	digits := oracle.String()
 	want := digits[:len(digits)-2] + "." + digits[len(digits)-2:]
@@ -99,7 +99,7 @@ func TestTextSlowCoefficient(t *testing.T) {
 	if !reflect.DeepEqual(limbs, before) {
 		t.Fatal("Text mutated a published slow coefficient")
 	}
-	forced := slowDecimal(&slowCoefficient{limbs: []uint32{1200}}, -3, false)
+	forced := makeSlowDecimal([]uint64{1200}, -3, false)
 	if got, err := forced.Text(); err != nil || got != "1.200" {
 		t.Fatalf("forced slow cohort Text(0) = %q, %v; want 1.200", got, err)
 	}
@@ -113,8 +113,8 @@ func TestTextDigitCountAddressability(t *testing.T) {
 	if got, ok := checkedDigitCount(1, 0); !ok || got != 1 {
 		t.Fatalf("zero digit count = %d, %v; want 1", got, ok)
 	}
-	if got, ok := checkedDigitCount(5, 999); !ok || got != 39 {
-		t.Fatalf("five-limb digit count = %d, %v; want 39", got, ok)
+	if got, ok := checkedDigitCount(3, 999); !ok || got != 39 {
+		t.Fatalf("three-limb digit count = %d, %v; want 39", got, ok)
 	}
 	// No allocation is needed to simulate a coefficient whose decimal
 	// length would cross Go's string addressability boundary.
@@ -709,7 +709,7 @@ func referenceText(d Decimal, maxBytes, addressLimit uint64) (string, error) {
 		writeDigit(digit)
 	}
 	for i := v.count - 1; i > 0; i-- {
-		for _, digit := range fmt.Appendf(nil, "%09d", v.limb(i-1)) {
+		for _, digit := range fmt.Appendf(nil, "%018d", v.limb(i-1)) {
 			writeDigit(digit)
 		}
 	}
@@ -765,13 +765,13 @@ func decimalOfBig(coefficient *big.Int, e int32, negative bool) Decimal {
 		hi := new(big.Int).Rsh(coefficient, 64).Uint64()
 		return inlineDecimal(uint128{lo: lo, hi: hi}, e, negative && coefficient.Sign() != 0)
 	}
-	var limbs []uint32
-	base := big.NewInt(int64(decimalLimbBase))
+	var limbs []uint64
+	base := new(big.Int).SetUint64(decimalLimbBase)
 	for q, r := new(big.Int).Set(coefficient), new(big.Int); q.Sign() != 0; {
 		q.QuoRem(q, base, r)
-		limbs = append(limbs, uint32(r.Uint64()))
+		limbs = append(limbs, r.Uint64())
 	}
-	return slowDecimal(&slowCoefficient{limbs: limbs}, e, negative)
+	return makeSlowDecimal(limbs, e, negative)
 }
 
 // TestEmitEightExhaustive checks the branch-free eight-digit SWAR
