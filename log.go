@@ -3,43 +3,24 @@
 package decimal
 
 const (
-	lnRemedy    = "non-terminating logarithm: supply a finite-precision context (LnWithContext)"
-	log10Remedy = "non-terminating logarithm: supply a finite-precision context (Log10WithContext)"
+	lnRemedy    = "non-terminating logarithm: supply a finite-precision context (Context.Ln)"
+	log10Remedy = "non-terminating logarithm: supply a finite-precision context (Context.Log10)"
 )
 
-// Ln returns the natural logarithm of d exactly: Ln(1) is 0. Every other
-// positive d has an irrational logarithm and returns a *Error with
-// Condition Inexact and a remedy naming LnWithContext. A negative d returns
-// ErrInvalidOperation and zero returns ErrDivisionByZero, since the finite
-// value space has no infinite pole.
-func (d Decimal) Ln() (Decimal, error) {
-	result, _, err := d.ln(Context{}, Budget{}, false, "Ln")
-	return result, err
+// Ln rounds ln d once to c's precision in c's mode, with guards and traps.
+// Ln(1) is exactly 0E0; every other positive input is inexact, so ExactContext
+// and Exact mode refuse it. Negative d returns ErrInvalidOperation and zero
+// returns ErrDivisionByZero.
+func (c Context) Ln(d Decimal) (Decimal, Conditions, error) {
+	return d.ln(c, c.Budget(), false, "Context.Ln")
 }
 
-// LnWithContext rounds ln d once to the context precision in the context's
-// mode, with guards and traps. Ln(1) is exactly 0E0; every other result is
-// inexact, so the Exact mode refuses it. Context{} behaves as Ln.
-func (d Decimal) LnWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.ln(ctx, ctx.Budget(), false, "LnWithContext")
-}
-
-// Log10 returns the base-ten logarithm of d exactly. For a power of ten
-// 10^k it is the integer k at exponent 0; every other positive d has an
-// irrational logarithm and returns a *Error with Condition Inexact
-// and a remedy naming Log10WithContext. A negative d returns
-// ErrInvalidOperation and zero returns ErrDivisionByZero.
-func (d Decimal) Log10() (Decimal, error) {
-	result, _, err := d.ln(Context{}, Budget{}, true, "Log10")
-	return result, err
-}
-
-// Log10WithContext rounds log10 d once to the context precision in the
-// context's mode, with guards and traps. The exact integer of a power of
-// ten keeps exponent 0 when it fits the precision and otherwise loses only
-// zeros (Rounded) or rounds as any other value.
-func (d Decimal) Log10WithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.ln(ctx, ctx.Budget(), true, "Log10WithContext")
+// Log10 rounds log10 d once to c's precision in c's mode, with guards and
+// traps. For a power of ten 10^k it is the exact integer k at exponent 0 (or
+// rounded to c's precision); every other positive d is inexact. Negative d
+// returns ErrInvalidOperation and zero returns ErrDivisionByZero.
+func (c Context) Log10(d Decimal) (Decimal, Conditions, error) {
+	return d.ln(c, c.Budget(), true, "Context.Log10")
 }
 
 func (d Decimal) ln(ctx Context, budget Budget, ten bool, op string) (Decimal, Conditions, error) {

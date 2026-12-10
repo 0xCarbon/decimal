@@ -33,8 +33,8 @@ func TestOracleDifferential(t *testing.T) {
 // operand cut below the guard digit, swapped direction bits, a one-unit
 // boundary error) must be reported for every operation it applies to.
 func TestOracleFaultInjection(t *testing.T) {
-	noOperandTarget := map[string]bool{"PowWithContext": true, "FromRatToExponent": true, "FromRatWithContext": true,
-		"FromFloat64ToExponent": true, "FromFloat64WithContext": true}
+	noOperandTarget := map[string]bool{"Context.Pow": true, "Context.FromRatToExponent": true, "Context.FromRat": true,
+		"Context.FromFloat64ToExponent": true, "Context.FromFloat64": true}
 	for _, fl := range []fault{faultTieSwap, faultTruncate, faultSticky, faultDirection, faultULP} {
 		t.Run(faultNames[fl], func(t *testing.T) {
 			for _, op := range ops {
@@ -191,7 +191,7 @@ func TestVerifyReportsEachLeg(t *testing.T) {
 func TestOracleFMAWitnesses(t *testing.T) {
 	var fma opSpec
 	for _, op := range ops {
-		if op.name == "FMAWithContext" {
+		if op.name == "Context.FMA" {
 			fma = op
 		}
 	}

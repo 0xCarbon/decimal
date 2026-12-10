@@ -214,7 +214,7 @@ func TestFloat64AgainstRationalOracle(t *testing.T) {
 		checkFloat64(t, fmt.Sprintf("Float64(%s)", d), got, conditions, oracleFloat64(exact, TiesToEven))
 		mode := allDivModes[rng.IntN(len(allDivModes))]
 		want := oracleFloat64(exact, mode)
-		got, conditions, err := d.Float64Rounded(mode)
+		got, conditions, err := (Context{rounding: mode}).Float64(d)
 		if mode == Exact && want.conditions&Inexact != 0 {
 			var ce *Error
 			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || got != 0 {
@@ -253,15 +253,15 @@ func TestFloat64EnclosureEveryExponentField(t *testing.T) {
 			exactF := mustDecimalFromRat(new(big.Rat).SetFloat64(f))
 			for _, d := range []Decimal{exactF, m, above, below, m.Neg(), above.Neg()} {
 				exact := decimalRat(t, d)
-				lo, lc, _ := d.Float64Rounded(TowardNegativeInfinity)
-				hi, hc, _ := d.Float64Rounded(TowardPositiveInfinity)
+				lo, lc, _ := (Context{rounding: TowardNegativeInfinity}).Float64(d)
+				hi, hc, _ := (Context{rounding: TowardPositiveInfinity}).Float64(d)
 				checkFloat64(t, fmt.Sprintf("floor %s", d), lo, lc, oracleFloat64(exact, TowardNegativeInfinity))
 				checkFloat64(t, fmt.Sprintf("ceil %s", d), hi, hc, oracleFloat64(exact, TowardPositiveInfinity))
 				if float64Rat(lo).Cmp(exact) > 0 || float64Rat(hi).Cmp(exact) < 0 || lo != hi && math.Nextafter(lo, math.Inf(1)) != hi || lc&Increased != 0 || hc&Decreased != 0 {
 					t.Fatalf("%s: enclosure (%v %v, %v %v)", d, lo, lc, hi, hc)
 				}
 				for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero} {
-					got, c, _ := d.Float64Rounded(mode)
+					got, c, _ := (Context{rounding: mode}).Float64(d)
 					checkFloat64(t, fmt.Sprintf("%s %v", d, mode), got, c, oracleFloat64(exact, mode))
 				}
 			}
@@ -318,7 +318,7 @@ func TestFloat64BoundaryVectors(t *testing.T) {
 		{"zero", MustParse("0E-7"), TiesToEven, 0, 0},
 		{"1E-400 away", MustParse("1E-400"), AwayFromZero, minSub, Inexact | Rounded | Increased | Subnormal | Underflow},
 	} {
-		got, conditions, err := tc.d.Float64Rounded(tc.mode)
+		got, conditions, err := (Context{rounding: tc.mode}).Float64(tc.d)
 		if err != nil || math.Float64bits(got) != math.Float64bits(tc.value) || conditions != tc.cond {
 			t.Fatalf("%s: (%v, %v, %v), want (%v, %v)", tc.name, got, conditions, err, tc.value, tc.cond)
 		}
@@ -327,7 +327,7 @@ func TestFloat64BoundaryVectors(t *testing.T) {
 	if f, c := MustParse("0.1").Float64(); f != 0.1 || c != Inexact|Rounded|Increased {
 		t.Fatalf("Float64(0.1) = (%v, %v)", f, c)
 	}
-	if _, _, err := MustParse("1").Float64Rounded(RoundingMode(99)); !errors.Is(err, ErrInvalidContext) {
+	if _, _, err := (Context{rounding: RoundingMode(99)}).Float64(MustParse("1")); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("invalid mode: %v", err)
 	}
 }
@@ -355,10 +355,10 @@ func TestFloat64LongCoefficientSticky(t *testing.T) {
 		for _, d := range []Decimal{m, addExact(m, tail), addExact(m, tail.Neg())} {
 			exact := decimalRat(t, d)
 			for _, mode := range allDivModes[:7] {
-				got, c, _ := d.Float64Rounded(mode)
+				got, c, _ := (Context{rounding: mode}).Float64(d)
 				checkFloat64(t, fmt.Sprintf("%g mid %d digits %v", f, d.CoefficientDigits(), mode), got, c, oracleFloat64(exact, mode))
 			}
-			cmp, _ := d.CompareFloat64(next)
+			cmp, _ := CompareFloat64(d, next)
 			if cmp != -1 {
 				t.Fatalf("%g: long midpoint must be below the next double", f)
 			}
@@ -378,7 +378,7 @@ func TestFloat64LongExactValue(t *testing.T) {
 	if f, c := padded.Float64(); f != math.Float64frombits(1<<52-1) || c != Subnormal {
 		t.Fatalf("padded longest value: (%v, %v)", f, c)
 	}
-	if cmp, _ := padded.CompareFloat64(math.Float64frombits(1<<52 - 1)); cmp != 0 {
+	if cmp, _ := CompareFloat64(padded, math.Float64frombits(1<<52-1)); cmp != 0 {
 		t.Fatalf("padded longest value compares %d", cmp)
 	}
 	// The longest midpoint (768 digits) padded to every limb alignment, one
@@ -396,7 +396,7 @@ func TestFloat64LongExactValue(t *testing.T) {
 		for _, d := range []Decimal{p, addExact(p, New(1, p.Exponent())), addExact(p, New(-1, p.Exponent()))} {
 			exact := decimalRat(t, d)
 			for _, mode := range []RoundingMode{TiesToEven, TiesTowardZero, TowardZero} {
-				got, c, _ := d.Float64Rounded(mode)
+				got, c, _ := (Context{rounding: mode}).Float64(d)
 				checkFloat64(t, fmt.Sprintf("pad %d %v", pad, mode), got, c, oracleFloat64(exact, mode))
 			}
 		}
@@ -460,7 +460,7 @@ func TestCompareFloat64AgainstRationalOracle(t *testing.T) {
 				f = 0
 			}
 		}
-		got, err := d.CompareFloat64(f)
+		got, err := CompareFloat64(d, f)
 		if want := decimalRat(t, d).Cmp(float64Rat(f)); err != nil || got != want {
 			t.Fatalf("CompareFloat64(%s, %v) = (%d, %v), want %d", d, f, got, err, want)
 		}
@@ -475,12 +475,12 @@ func TestCompareFloat64AgainstRationalOracle(t *testing.T) {
 		{"1E+400", math.Inf(1), -1}, {"-1E+400", math.Inf(-1), 1}, {"0", 5e-324, -1}, {"-0.0", -5e-324, 1},
 		{"12345678901234567890123456789012345678E-38", 0.12345678901234568, 1}, // Fraction oracle: the decimal is above the double
 	} {
-		got, err := MustParse(tc.d).CompareFloat64(tc.f)
+		got, err := CompareFloat64(MustParse(tc.d), tc.f)
 		if err != nil || got != tc.want {
 			t.Fatalf("CompareFloat64(%s, %v) = (%d, %v), want %d", tc.d, tc.f, got, err, tc.want)
 		}
 	}
-	if _, err := MustParse("1").CompareFloat64(math.NaN()); !errors.Is(err, ErrInvalidOperation) {
+	if _, err := CompareFloat64(MustParse("1"), math.NaN()); !errors.Is(err, ErrInvalidOperation) {
 		t.Fatalf("NaN: %v", err)
 	}
 	for scale := int32(0); scale <= 38; scale++ { // 38-digit coefficients at scales 0..38
@@ -490,7 +490,7 @@ func TestCompareFloat64AgainstRationalOracle(t *testing.T) {
 		d = inlineDecimal(d.words, -scale, false)
 		f, _ := d.Float64()
 		for _, g := range []float64{f, math.Nextafter(f, 0), math.Nextafter(f, math.Inf(1))} {
-			got, _ := d.CompareFloat64(g)
+			got, _ := CompareFloat64(d, g)
 			if want := decimalRat(t, d).Cmp(float64Rat(g)); got != want {
 				t.Fatalf("scale %d vs %v: %d, want %d", scale, g, got, want)
 			}
@@ -559,9 +559,9 @@ func TestFromFloat64Regimes(t *testing.T) {
 		for name, call := range map[string]func() error{
 			"FromFloat64":           func() error { _, err := FromFloat64(f); return err },
 			"FromFloat64Exact":      func() error { _, err := FromFloat64Exact(f); return err },
-			"FromFloat64ToExponent": func() error { _, _, err := FromFloat64ToExponent(f, 0, TiesToEven); return err },
-			"FromFloat64WithContext": func() error {
-				_, _, err := FromFloat64WithContext(f, Decimal64Context())
+			"FromFloat64ToExponent": func() error { _, _, err := (Context{rounding: TiesToEven}).FromFloat64ToExponent(f, 0); return err },
+			"Context.FromFloat64": func() error {
+				_, _, err := Decimal64().FromFloat64(f)
 				return err
 			},
 		} {
@@ -576,7 +576,7 @@ func TestFromFloat64Regimes(t *testing.T) {
 		}
 	}
 	// Refusal order: an unknown mode precedes the non-finite source.
-	if _, _, err := FromFloat64ToExponent(math.NaN(), 0, RoundingMode(99)); !errors.Is(err, ErrInvalidContext) {
+	if _, _, err := (Context{rounding: RoundingMode(99)}).FromFloat64ToExponent(math.NaN(), 0); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("NaN with unknown mode: %v", err)
 	}
 }
@@ -603,10 +603,10 @@ func TestFromFloat64RoundedAgainstRationalOracle(t *testing.T) {
 		if rng.IntN(2) == 0 { // near the value's own scale
 			target = int64(math.Floor(math.Log10(math.Abs(f)))) - int64(rng.IntN(40))
 		}
-		got, conditions, err := FromFloat64ToExponent(f, int32(target), mode)
+		got, conditions, err := (Context{rounding: mode}).FromFloat64ToExponent(f, int32(target))
 		label := fmt.Sprintf("%v t=%d %v", f, target, mode)
 		checkDivOutcome(t, label, got, conditions, err, oracleToExponent(r, 0, target, mode), f < 0)
-		rg, rc, re := FromRatToExponent(r, int32(target), mode)
+		rg, rc, re := (Context{rounding: mode}).FromRatToExponent(r, int32(target))
 		if (err == nil) != (re == nil) || err == nil && (!got.Equal(rg) || got.Exponent() != rg.Exponent() || conditions != rc) {
 			t.Fatalf("%s: FromRat differential (%v, %v, %v)", label, rg, rc, re)
 		}
@@ -614,17 +614,17 @@ func TestFromFloat64RoundedAgainstRationalOracle(t *testing.T) {
 		var ctx Context
 		var want divExpect
 		if rng.IntN(2) == 0 {
-			ctx, _ = NewContext(uint32(p), mode, nil, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: nil, Traps: 0})
 			want = oracleContext(r, 0, p, mode)
 		} else {
 			emin := int64(rng.IntN(700) - 400)
 			emax := emin + int64(rng.IntN(700))
-			ctx, _ = NewContext(uint32(p), mode, &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, Traps: 0})
 			want = oracleGuarded(r, 0, p, emin, emax, mode)
 		}
-		got, conditions, err = FromFloat64WithContext(f, ctx)
+		got, conditions, err = ctx.FromFloat64(f)
 		checkDivOutcome(t, fmt.Sprintf("%v p=%d %v", f, p, mode), got, conditions, err, want, f < 0)
-		rg, rc, re = FromRatWithContext(r, ctx)
+		rg, rc, re = ctx.FromRat(r)
 		if (err == nil) != (re == nil) || err == nil && (!got.Equal(rg) || got.Exponent() != rg.Exponent() || conditions != rc) {
 			t.Fatalf("%v p=%d: FromRat differential (%v, %v, %v)", f, p, rg, rc, re)
 		}
@@ -639,7 +639,7 @@ func TestFromFloat64RoundedAgainstRationalOracle(t *testing.T) {
 		{1e-300, -2, TiesToEven, "0.00"}, {1e-300, -2, TowardPositiveInfinity, "0.01"}, {-1e-300, -2, TowardNegativeInfinity, "-0.01"},
 		{math.Ldexp(1, -183), -55, TiesToEven, "1E-55"},
 	} {
-		got, _, err := FromFloat64ToExponent(tc.f, tc.target, tc.mode)
+		got, _, err := (Context{rounding: tc.mode}).FromFloat64ToExponent(tc.f, tc.target)
 		if err != nil || got.String() != tc.want {
 			t.Fatalf("FromFloat64ToExponent(%v, %d, %v) = (%v, %v), want %s", tc.f, tc.target, tc.mode, got, err, tc.want)
 		}
@@ -656,12 +656,12 @@ func TestFromFloat64ContextWorkIndependentOfPrecision(t *testing.T) {
 			if guards != nil {
 				precision = uint32(int64(guards.Emin) - math.MinInt32 + 1)
 			}
-			ctx, err := NewContext(precision, TiesToEven, guards, 0)
+			ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: TiesToEven, Guards: guards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, conditions, err := FromFloat64WithContext(f, ctx)
-			bytes := coldAllocatedWithin(func() { _, _, _ = FromFloat64WithContext(f, ctx) }, 8<<10)
+			got, conditions, err := ctx.FromFloat64(f)
+			bytes := coldAllocatedWithin(func() { _, _, _ = ctx.FromFloat64(f) }, 8<<10)
 			want, _ := FromFloat64Exact(f)
 			if err != nil || conditions != 0 || !got.Equal(want) || got.Exponent() != want.Exponent() {
 				t.Fatalf("%v: (%v, %v, %v), want %v", f, got, conditions, err, want)
@@ -691,36 +691,36 @@ func TestFromFloat64ToExponentTariff(t *testing.T) {
 		{0.5, -1, 87, 1},                 // e = −1: one pass (−e ≡ 1 mod 13)
 		{3.0517578125e-05, -20, 175, 16}, // 2^−15: 2 passes, pad 5
 	} {
-		full, _, err := FromFloat64ToExponent(tc.f, tc.target, TiesToEven)
+		full, _, err := (Context{rounding: TiesToEven}).FromFloat64ToExponent(tc.f, tc.target)
 		if err != nil || full.CoefficientDigits() != tc.digits {
 			t.Fatalf("%v at %d: (%v, %v), want %d digits", tc.f, tc.target, full, err, tc.digits)
 		}
 		w := tc.charge + 2*tc.digits + 1
+		_, _, isInline := float64ToExponentInline(tc.f, tc.target, TiesToEven)
 		for _, b := range []Budget{{MaxWork: tc.charge - 1}, {MaxWork: w - 1}, {MaxDigits: tc.digits - 1}} {
-			if b == (Budget{}) { // a zero quota means no limit
+			if b == (Budget{}) || isInline && b.MaxDigits == 0 {
 				continue
 			}
-			if _, _, err := FromFloat64ToExponentWithBudget(tc.f, tc.target, TiesToEven, b); !errors.Is(err, ErrInsufficientStorage) {
+			bctx := (Context{rounding: TiesToEven}).WithBudget(b)
+			if _, _, err := bctx.FromFloat64ToExponent(tc.f, tc.target); !errors.Is(err, ErrInsufficientStorage) {
 				t.Fatalf("%v at %d under %+v: %v", tc.f, tc.target, b, err)
 			}
-			// B−1 and N−1 refuse before any allocation but the error, and so
-			// does W−1 when padding (its digit count is final).
 			if b.MaxWork != w-1 || int64(tc.target) < min(binary64Exponent(tc.f), 0) {
-				if allocs := testing.AllocsPerRun(5, func() { _, _, _ = FromFloat64ToExponentWithBudget(tc.f, tc.target, TiesToEven, b) }); allocs > 1 {
+				if allocs := testing.AllocsPerRun(5, func() { _, _, _ = bctx.FromFloat64ToExponent(tc.f, tc.target) }); allocs > 1 {
 					t.Fatalf("%v at %d under %+v allocated %v times", tc.f, tc.target, b, allocs)
 				}
 			}
 		}
-		got, _, err := FromFloat64ToExponentWithBudget(tc.f, tc.target, TiesToEven, Budget{MaxWork: w, MaxDigits: tc.digits})
+		got, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: w, MaxDigits: tc.digits}).FromFloat64ToExponent(tc.f, tc.target)
 		if err != nil || !got.Equal(full) {
 			t.Fatalf("%v at %d at W: (%v, %v)", tc.f, tc.target, got, err)
 		}
 	}
-	zero, _, err := FromFloat64ToExponentWithBudget(0, -2, TiesToEven, Budget{MaxWork: 4})
+	zero, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: 4}).FromFloat64ToExponent(0, -2)
 	if err != nil || zero.String() != "0.00" {
 		t.Fatalf("zero at W = 4: (%v, %v)", zero, err)
 	}
-	if _, _, err := FromFloat64ToExponentWithBudget(0, -2, TiesToEven, Budget{MaxWork: 3}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: 3}).FromFloat64ToExponent(0, -2); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("zero at 3: %v", err)
 	}
 }
@@ -737,22 +737,22 @@ func binary64Exponent(f float64) int64 {
 func TestBinary64Allocations(t *testing.T) {
 	inline := MustParse("12345678901234567890.123456789")
 	slow := MustParse(strings.Repeat("7", 2000) + "E-1900")
-	ctx := Decimal64Context()
+	ctx := Decimal64()
 	for name, f := range map[string]func(){
-		"Float64 inline":         func() { _, _ = inline.Float64() },
-		"Float64 slow":           func() { _, _ = slow.Float64() },
-		"Float64Rounded floor":   func() { _, _, _ = inline.Float64Rounded(TowardNegativeInfinity) },
-		"CompareFloat64 inline":  func() { _, _ = inline.CompareFloat64(1.2345678901234567e19) },
-		"CompareFloat64 slow":    func() { _, _ = slow.CompareFloat64(7.7e99) },
-		"FromFloat64":            func() { _, _ = FromFloat64(0.1) },
-		"FromFloat64Exact 0.5":   func() { _, _ = FromFloat64Exact(0.5) },
-		"FromFloat64ToExponent":  func() { _, _, _ = FromFloat64ToExponent(2.675, -2, TiesToEven) },
-		"FromFloat64WithContext": func() { _, _, _ = FromFloat64WithContext(0.1, ctx) },
-		"pad 7 at -2":            func() { _, _, _ = FromFloat64ToExponent(7, -2, TiesToEven) },
-		"pad 1.5 at -2":          func() { _, _, _ = FromFloat64ToExponent(1.5, -2, TiesToEven) },
-		"pad 100 at -2":          func() { _, _, _ = FromFloat64ToExponent(100, -2, TiesToEven) },
-		"pad 2.5 at -4":          func() { _, _, _ = FromFloat64ToExponent(2.5, -4, TiesToEven) },
-		"pad 0.5 at -3":          func() { _, _, _ = FromFloat64ToExponent(0.5, -3, TiesToEven) },
+		"Float64 inline":        func() { _, _ = inline.Float64() },
+		"Float64 slow":          func() { _, _ = slow.Float64() },
+		"Float64Rounded floor":  func() { _, _, _ = (Context{rounding: TowardNegativeInfinity}).Float64(inline) },
+		"CompareFloat64 inline": func() { _, _ = CompareFloat64(inline, 1.2345678901234567e19) },
+		"CompareFloat64 slow":   func() { _, _ = CompareFloat64(slow, 7.7e99) },
+		"FromFloat64":           func() { _, _ = FromFloat64(0.1) },
+		"FromFloat64Exact 0.5":  func() { _, _ = FromFloat64Exact(0.5) },
+		"FromFloat64ToExponent": func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(2.675, -2) },
+		"Context.FromFloat64":   func() { _, _, _ = ctx.FromFloat64(0.1) },
+		"pad 7 at -2":           func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(7, -2) },
+		"pad 1.5 at -2":         func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(1.5, -2) },
+		"pad 100 at -2":         func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(100, -2) },
+		"pad 2.5 at -4":         func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(2.5, -4) },
+		"pad 0.5 at -3":         func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(0.5, -3) },
 	} {
 		if allocs := testing.AllocsPerRun(50, f); allocs != 0 {
 			t.Fatalf("%s allocated %v times", name, allocs)
@@ -760,7 +760,7 @@ func TestBinary64Allocations(t *testing.T) {
 	}
 	// A 100-digit pad is built in the stack expansion buffer: only the
 	// published holder and its limbs are allocated.
-	if allocs := testing.AllocsPerRun(50, func() { _, _, _ = FromFloat64ToExponent(1, -99, TiesToEven) }); allocs != 2 {
+	if allocs := testing.AllocsPerRun(50, func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(1, -99) }); allocs != 2 {
 		t.Fatalf("100-digit pad allocated %v times, want 2", allocs)
 	}
 }
@@ -776,12 +776,12 @@ func BenchmarkBinary64(b *testing.B) {
 	}{
 		{"Float64-money", func() { _, _ = money.Float64() }},
 		{"Float64-subnormal767", func() { _, _ = long.Float64() }},
-		{"Float64Rounded-floor-money", func() { _, _, _ = money.Float64Rounded(TowardNegativeInfinity) }},
-		{"CompareFloat64-money", func() { _, _ = money.CompareFloat64(12345.67) }},
+		{"Float64Rounded-floor-money", func() { _, _, _ = (Context{rounding: TowardNegativeInfinity}).Float64(money) }},
+		{"CompareFloat64-money", func() { _, _ = CompareFloat64(money, 12345.67) }},
 		{"FromFloat64-0.1", func() { _, _ = FromFloat64(0.1) }},
 		{"FromFloat64Exact-0.1", func() { _, _ = FromFloat64Exact(0.1) }},
-		{"FromFloat64ToExponent-cast", func() { _, _, _ = FromFloat64ToExponent(2.675, -2, TiesToEven) }},
-		{"FromFloat64WithContext-d64", func() { _, _, _ = FromFloat64WithContext(0.1, Decimal64Context()) }},
+		{"FromFloat64ToExponent-cast", func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(2.675, -2) }},
+		{"FromFloat64WithContext-d64", func() { _, _, _ = Decimal64().FromFloat64(0.1) }},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -817,7 +817,7 @@ func TestBinary64AnchorBoundaryCorpus(t *testing.T) {
 			decade := int64(math.Floor(math.Log10(f)))
 			for _, target := range []int64{decade - 17, decade - 1, decade + 1} {
 				for _, mode := range []RoundingMode{TiesToEven, TowardNegativeInfinity, AwayFromZero} {
-					got, conditions, err := FromFloat64ToExponent(f, int32(target), mode)
+					got, conditions, err := (Context{rounding: mode}).FromFloat64ToExponent(f, int32(target))
 					checkDivOutcome(t, fmt.Sprintf("%v t=%d %v", f, target, mode), got, conditions, err, oracleToExponent(r, 0, target, mode), false)
 				}
 			}
@@ -826,7 +826,7 @@ func TestBinary64AnchorBoundaryCorpus(t *testing.T) {
 			mid.Quo(mid, big.NewRat(2, 1))
 			m := mustDecimalFromRat(mid)
 			for _, mode := range allDivModes[:7] {
-				got, c, _ := m.Float64Rounded(mode)
+				got, c, _ := (Context{rounding: mode}).Float64(m)
 				checkFloat64(t, fmt.Sprintf("mid %v %v", f, mode), got, c, oracleFloat64(mid, mode))
 			}
 		}
@@ -1215,7 +1215,7 @@ func TestBinary64PlaceSmallMatchesGeneral(t *testing.T) {
 			t.Fatalf("%v: Float64 (%v, %v), float64Rounded (%v, %v)", d, f, cond, wf, wcond)
 		}
 		for _, x := range []float64{f, math.Nextafter(f, math.Inf(1)), math.Nextafter(f, math.Inf(-1)), -f, f * 3, f / 3, float64(rng.Int64N(1000)) / 100} {
-			gotCmp, err := d.CompareFloat64(x)
+			gotCmp, err := CompareFloat64(d, x)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1309,8 +1309,8 @@ func TestFromFloat64InlineMatchesGeneral(t *testing.T) {
 			target = int32(rng.IntN(50) - 30)
 		}
 		mode := RoundingMode(rng.IntN(8))
-		got, gc, gerr := FromFloat64ToExponent(f, target, mode)
-		want, wc, werr := fromFloat64ToExponent(f, target, mode, limits{}, "FromFloat64ToExponent")
+		got, gc, gerr := (Context{rounding: mode}).FromFloat64ToExponent(f, target)
+		want, wc, werr := fromFloat64ToExponent(f, target, mode, limits{}, "Context.FromFloat64ToExponent")
 		requireSameOutcome(t, "FromFloat64ToExponent", strconv.FormatFloat(f, 'g', -1, 64), got, gc, gerr, want, wc, werr)
 		if _, _, ok := float64ToExponentInline(f, target, mode); ok {
 			taken++

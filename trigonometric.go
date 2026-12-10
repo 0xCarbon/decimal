@@ -680,141 +680,80 @@ func (ev *evaluator) atan2Enclose(st *evalStage, lo, hi []uint32, pr *evalProble
 	return evalOdd(ev.round(lo, tlo, L, false), ev.round(hi, thi, L, true), pr.yNeg)
 }
 
-// Sin returns sin d (radians) exactly: Sin(0) is 0; every other finite d has
-// a transcendental sine and returns a *Error with Condition Inexact
-// and a remedy naming SinWithContext.
-func (d Decimal) Sin() (Decimal, error) {
-	result, _, err := d.elementary(evalSin, Decimal{}, Context{}, Budget{}, "Sin")
-	return result, err
+// Sin rounds sin d (radians) once to c's precision in c's mode, with guards
+// and traps; Sin(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Sin(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalSin, Decimal{}, c, c.Budget(), "Context.Sin")
 }
 
-// SinWithContext rounds sin d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Sin.
-func (d Decimal) SinWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalSin, Decimal{}, ctx, ctx.Budget(), "SinWithContext")
+// Cos rounds cos d (radians) once to c's precision in c's mode, with guards
+// and traps; Cos(0) is exact 1E0 and every other finite d is inexact.
+func (c Context) Cos(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalCos, Decimal{}, c, c.Budget(), "Context.Cos")
 }
 
-// Cos returns cos d (radians) exactly: Cos(0) is 1; every other finite d
-// returns a *Error with Condition Inexact and a remedy naming
-// CosWithContext.
-func (d Decimal) Cos() (Decimal, error) {
-	result, _, err := d.elementary(evalCos, Decimal{}, Context{}, Budget{}, "Cos")
-	return result, err
+// Tan rounds tan d (radians) once to c's precision in c's mode, with guards
+// and traps; Tan(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Tan(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalTan, Decimal{}, c, c.Budget(), "Context.Tan")
 }
 
-// CosWithContext rounds cos d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Cos.
-func (d Decimal) CosWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalCos, Decimal{}, ctx, ctx.Budget(), "CosWithContext")
+// Asin rounds arcsin d in [−π/2, π/2] once to c's precision in c's mode, with
+// guards and traps; Asin(0) is exact 0E0 and |d| > 1 returns
+// ErrInvalidOperation.
+func (c Context) Asin(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAsin, Decimal{}, c, c.Budget(), "Context.Asin")
 }
 
-// Tan returns tan d (radians) exactly: Tan(0) is 0; every other finite d
-// returns a *Error with Condition Inexact and a remedy naming
-// TanWithContext. No finite decimal is a pole.
-func (d Decimal) Tan() (Decimal, error) {
-	result, _, err := d.elementary(evalTan, Decimal{}, Context{}, Budget{}, "Tan")
-	return result, err
+// Acos rounds arccos d in [0, π] once to c's precision in c's mode, with
+// guards and traps; Acos(1) is exact 0E0 and |d| > 1 returns
+// ErrInvalidOperation.
+func (c Context) Acos(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAcos, Decimal{}, c, c.Budget(), "Context.Acos")
 }
 
-// TanWithContext rounds tan d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Tan.
-func (d Decimal) TanWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalTan, Decimal{}, ctx, ctx.Budget(), "TanWithContext")
+// Atan rounds arctan d in (−π/2, π/2) once to c's precision in c's mode, with
+// guards and traps; Atan(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Atan(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAtan, Decimal{}, c, c.Budget(), "Context.Atan")
 }
 
-// Asin returns arcsin d in [−π/2, π/2] exactly: Asin(0) is 0, other d in
-// [−1, 1] return a *Error with Condition Inexact and a remedy naming
-// AsinWithContext, and |d| > 1 returns ErrInvalidOperation.
-func (d Decimal) Asin() (Decimal, error) {
-	result, _, err := d.elementary(evalAsin, Decimal{}, Context{}, Budget{}, "Asin")
-	return result, err
-}
-
-// AsinWithContext rounds asin d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Asin.
-func (d Decimal) AsinWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAsin, Decimal{}, ctx, ctx.Budget(), "AsinWithContext")
-}
-
-// Acos returns arccos d in [0, π] exactly: Acos(1) is 0, other d in [−1, 1]
-// return a *Error with Condition Inexact and a remedy naming
-// AcosWithContext, and |d| > 1 returns ErrInvalidOperation.
-func (d Decimal) Acos() (Decimal, error) {
-	result, _, err := d.elementary(evalAcos, Decimal{}, Context{}, Budget{}, "Acos")
-	return result, err
-}
-
-// AcosWithContext rounds acos d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Acos.
-func (d Decimal) AcosWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAcos, Decimal{}, ctx, ctx.Budget(), "AcosWithContext")
-}
-
-// Atan returns arctan d in (−π/2, π/2) exactly: Atan(0) is 0; every other
-// finite d returns a *Error with Condition Inexact and a remedy
-// naming AtanWithContext.
-func (d Decimal) Atan() (Decimal, error) {
-	result, _, err := d.elementary(evalAtan, Decimal{}, Context{}, Budget{}, "Atan")
-	return result, err
-}
-
-// AtanWithContext rounds atan d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Atan.
-func (d Decimal) AtanWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAtan, Decimal{}, ctx, ctx.Budget(), "AtanWithContext")
-}
-
-// Atan2 returns the angle of the point (x, d) in (−π, π], with the receiver
-// d first as in math.Atan2(d, x). Atan2(0, x > 0) is 0; every other point
-// but the origin returns a *Error with Condition Inexact and a remedy
-// naming Atan2WithContext; the origin returns ErrInvalidOperation. There is
-// one unsigned zero, so the negative x-axis gives +π.
-func (d Decimal) Atan2(x Decimal) (Decimal, error) {
-	result, _, err := d.elementary(evalAtan2, x, Context{}, Budget{}, "Atan2")
-	return result, err
-}
-
-// Atan2WithContext rounds atan2(d, x) once to the context precision in the
-// context's mode, with guards and traps. Context{} behaves as Atan2.
-func (d Decimal) Atan2WithContext(x Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAtan2, x, ctx, ctx.Budget(), "Atan2WithContext")
+// Atan2 rounds atan2(y, x) in (−π, π] once to c's precision in c's mode, with
+// guards and traps (y first, matching math.Atan2(y, x)). Atan2(0, x > 0) is
+// exact 0E0; (0, 0) returns ErrInvalidOperation.
+func (c Context) Atan2(y, x Decimal) (Decimal, Conditions, error) {
+	return y.elementary(evalAtan2, x, c, c.Budget(), "Context.Atan2")
 }
 
 // elementaryRemedy is each function's constant exact-context remedy.
 func elementaryRemedy(kind evalKind) string {
 	switch kind {
 	case evalSin:
-		return "non-terminating sine: supply a finite-precision context (SinWithContext)"
+		return "non-terminating sine: supply a finite-precision context (Context.Sin)"
 	case evalCos:
-		return "non-terminating cosine: supply a finite-precision context (CosWithContext)"
+		return "non-terminating cosine: supply a finite-precision context (Context.Cos)"
 	case evalTan:
-		return "non-terminating tangent: supply a finite-precision context (TanWithContext)"
+		return "non-terminating tangent: supply a finite-precision context (Context.Tan)"
 	case evalAsin:
-		return "non-terminating arcsine: supply a finite-precision context (AsinWithContext)"
+		return "non-terminating arcsine: supply a finite-precision context (Context.Asin)"
 	case evalAcos:
-		return "non-terminating arccosine: supply a finite-precision context (AcosWithContext)"
+		return "non-terminating arccosine: supply a finite-precision context (Context.Acos)"
 	case evalAtan:
-		return "non-terminating arctangent: supply a finite-precision context (AtanWithContext)"
+		return "non-terminating arctangent: supply a finite-precision context (Context.Atan)"
 	case evalAtan2:
-		return "non-terminating arctangent: supply a finite-precision context (Atan2WithContext)"
+		return "non-terminating arctangent: supply a finite-precision context (Context.Atan2)"
 	case evalSinh:
-		return "non-terminating hyperbolic sine: supply a finite-precision context (SinhWithContext)"
+		return "non-terminating hyperbolic sine: supply a finite-precision context (Context.Sinh)"
 	case evalCosh:
-		return "non-terminating hyperbolic cosine: supply a finite-precision context (CoshWithContext)"
+		return "non-terminating hyperbolic cosine: supply a finite-precision context (Context.Cosh)"
 	case evalTanh:
-		return "non-terminating hyperbolic tangent: supply a finite-precision context (TanhWithContext)"
+		return "non-terminating hyperbolic tangent: supply a finite-precision context (Context.Tanh)"
 	case evalAsinh:
-		return "non-terminating inverse hyperbolic sine: supply a finite-precision context (AsinhWithContext)"
+		return "non-terminating inverse hyperbolic sine: supply a finite-precision context (Context.Asinh)"
 	case evalAcosh:
-		return "non-terminating inverse hyperbolic cosine: supply a finite-precision context (AcoshWithContext)"
+		return "non-terminating inverse hyperbolic cosine: supply a finite-precision context (Context.Acosh)"
 	case evalAtanh:
-		return "non-terminating inverse hyperbolic tangent: supply a finite-precision context (AtanhWithContext)"
+		return "non-terminating inverse hyperbolic tangent: supply a finite-precision context (Context.Atanh)"
 	}
 	return ""
 }

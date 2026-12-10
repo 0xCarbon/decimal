@@ -5,7 +5,6 @@ package tariff
 import (
 	"math"
 	"math/bits"
-	"runtime"
 )
 
 const (
@@ -102,37 +101,6 @@ type Target struct {
 	MaxObjectBytes  uint64
 }
 
-// RuntimeLimits returns the Go runtime's object and addressability ceilings
-// for (goos, goarch, wordBits). On 32-bit targets, combined plans are further
-// bounded by MaxInt. Unknown word sizes fail closed.
-func RuntimeLimits(goos, goarch string, wordBits uint64) (maxObject, maxAddress uint64, ok bool) {
-	var heapBits uint
-	switch wordBits {
-	case 32:
-		heapBits = 32
-		if goarch == "mips" || goarch == "mipsle" {
-			heapBits = 31
-		}
-	case 64:
-		heapBits = 48
-		if goarch == "wasm" {
-			heapBits = 32
-		} else if goos == "ios" && goarch == "arm64" {
-			heapBits = 40
-		}
-	default:
-		return 0, 0, false
-	}
-	addressSpace := uint64(1) << heapBits
-	maxObject = addressSpace
-	maxAddress = addressSpace - 1
-	if wordBits == 32 {
-		maxObject--
-		maxAddress = 1<<31 - 1
-	}
-	return maxObject, maxAddress, true
-}
-
 // PortableLimits returns portable addressability ceilings derived solely from
 // wordBits (32 or 64) without GOOS/GOARCH-specific heapAddrBits constants.
 func PortableLimits(wordBits uint64) (maxObject, maxAddress uint64, ok bool) {
@@ -148,10 +116,10 @@ func PortableLimits(wordBits uint64) (maxObject, maxAddress uint64, ok bool) {
 	}
 }
 
-// TargetFor constructs the physical addressability Target for (goos, goarch, wordBits).
+// TargetFor constructs the portable physical addressability Target for wordBits.
 // An unknown word size yields a zero Target that fails closed.
-func TargetFor(goos, goarch string, wordBits uint64) Target {
-	maxObject, maxAddress, ok := RuntimeLimits(goos, goarch, wordBits)
+func TargetFor(wordBits uint64) Target {
+	maxObject, maxAddress, ok := PortableLimits(wordBits)
 	if !ok {
 		return Target{}
 	}
@@ -163,7 +131,7 @@ func TargetFor(goos, goarch string, wordBits uint64) Target {
 	}
 }
 
-var runtimeTarget = TargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+var runtimeTarget = TargetFor(uint64(bits.UintSize))
 
 // RuntimeTarget returns the physical Target of the running Go build.
 func RuntimeTarget() Target { return runtimeTarget }

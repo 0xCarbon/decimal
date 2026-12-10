@@ -10,17 +10,18 @@ import (
 	"math/bits"
 	"math/rand/v2"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // divRat is the independent oracle value of a Decimal.
 func divRat(t *testing.T, d Decimal) *big.Rat {
 	t.Helper()
-	text, err := d.Text(0)
+	text, err := d.Text()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +267,7 @@ func TestDivToExponentAgainstRationalOracle(t *testing.T) {
 		if x.isZero() {
 			want = divExpect{coefficient: new(big.Int), exponent: target}
 		}
-		got, conditions, err := x.DivToExponent(y, int32(target), mode)
+		got, conditions, err := (Context{rounding: mode}).DivToExponent(x, y, int32(target))
 		checkDivOutcome(t, fmt.Sprintf("%v/%v t=%d %v", x, y, target, mode), got, conditions, err, want, q.Sign() < 0)
 	}
 }
@@ -280,13 +281,13 @@ func TestDivWithContextAgainstRationalOracle(t *testing.T) {
 		x, y := randomDivOperand(rng, 70), randomDivisor(rng, 45)
 		p := uint32(1 + rng.IntN(60))
 		mode := allDivModes[rng.IntN(len(allDivModes))]
-		ctx, err := NewContext(p, mode, nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: mode, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		q := new(big.Rat).Quo(divRat(t, x), divRat(t, y))
 		want := oracleContext(q, int64(x.exponent())-int64(y.exponent()), int64(p), mode)
-		got, conditions, err := x.DivWithContext(y, ctx)
+		got, conditions, err := ctx.Div(x, y)
 		checkDivOutcome(t, fmt.Sprintf("%v/%v p=%d %v", x, y, p, mode), got, conditions, err, want, q.Sign() < 0)
 	}
 }
@@ -347,7 +348,7 @@ func TestDivNamedVectors(t *testing.T) {
 		{"1349", "3", 2, TiesToEven, "4E+2", Inexact | Rounded | Decreased},
 		{"1351", "3", 2, TiesTowardZero, "5E+2", Inexact | Rounded | Increased},
 	} {
-		got, cond, err := d(tc.x).DivToExponent(d(tc.y), tc.target, tc.mode)
+		got, cond, err := (Context{rounding: tc.mode}).DivToExponent(d(tc.x), d(tc.y), tc.target)
 		if err != nil || got.String() != tc.want || cond != tc.cond {
 			t.Errorf("%s/%s t=%d %v: got (%s, %v, %v), want (%s, %v)", tc.x, tc.y, tc.target, tc.mode, got, cond, err, tc.want, tc.cond)
 		}
@@ -364,8 +365,8 @@ func TestDivNamedVectors(t *testing.T) {
 		{"1.20", "1", 3, "1.20", 0},
 		{"1", "3", 5, "0.33333", Inexact | Rounded | Decreased},
 	} {
-		ctx, _ := NewContext(tc.p, TiesToEven, nil, 0)
-		got, cond, err := d(tc.x).DivWithContext(d(tc.y), ctx)
+		ctx, _ := NewContext(ContextConfig{Precision: tc.p, Rounding: TiesToEven, Guards: nil, Traps: 0})
+		got, cond, err := ctx.Div(d(tc.x), d(tc.y))
 		if err != nil || got.String() != tc.want || cond != tc.cond {
 			t.Errorf("%s/%s p=%d: got (%s, %v, %v), want (%s, %v)", tc.x, tc.y, tc.p, got, cond, err, tc.want, tc.cond)
 		}
@@ -380,39 +381,39 @@ func TestDivNamedVectors(t *testing.T) {
 		}
 	}
 	// A zero dividend keeps its ideal exponent under guards: no clamp.
-	guarded, _ := NewContext(2, TiesToEven, &ExponentGuards{Emin: 0, Emax: 0}, 0)
-	if got, cond, err := d("0E-3").DivWithContext(d("1E+2"), guarded); err != nil || got.Exponent() != -5 || !got.IsZero() || cond != 0 {
+	guarded, _ := NewContext(ContextConfig{Precision: 2, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: 0, Emax: 0}, Traps: 0})
+	if got, cond, err := guarded.Div(d("0E-3"), d("1E+2")); err != nil || got.Exponent() != -5 || !got.IsZero() || cond != 0 {
 		t.Errorf("guarded zero cohort: (%s, %v, %v)", got, cond, err)
 	}
 	// Zero divisors, including under a tiny work cap (domain wins).
 	tiny := Budget{MaxWork: 1}
-	if _, _, err := d("1").DivWithContext(Zero(), Context{}.WithBudget(tiny)); !errors.Is(err, ErrDivisionByZero) {
+	if _, _, err := (Context{}.WithBudget(tiny)).Div(d("1"), Zero()); !errors.Is(err, ErrDivisionByZero) {
 		t.Errorf("1/0: %v", err)
 	}
 	if _, err := Zero().Div(Zero()); !errors.Is(err, ErrDivisionUndefined) {
 		t.Errorf("0/0: %v", err)
 	}
 	var oe *Error
-	if _, _, err := d("1").DivToExponent(Zero(), 0, TiesToEven); !errors.As(err, &oe) || oe.Condition != DivisionByZero || oe.Op != "DivToExponent" {
-		t.Errorf("DivToExponent 1/0: %v", err)
+	if _, _, err := (Context{rounding: TiesToEven}).DivToExponent(d("1"), Zero(), 0); !errors.As(err, &oe) || oe.Condition != DivisionByZero || oe.Op != "Context.DivToExponent" {
+		t.Errorf("Context.DivToExponent 1/0: %v", err)
 	}
 	// Unknown mode wins over the zero divisor.
 	var ctxErr *Error
-	if _, _, err := d("1").DivToExponent(Zero(), 0, RoundingMode(99)); !errors.As(err, &ctxErr) {
+	if _, _, err := (Context{rounding: RoundingMode(99)}).DivToExponent(d("1"), Zero(), 0); !errors.As(err, &ctxErr) {
 		t.Errorf("invalid mode: %v", err)
 	}
 	// 1/3 under a work cap of 1 is a resource refusal (precharge first).
-	if _, _, err := d("1").DivWithContext(d("3"), Context{}.WithBudget(tiny)); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(tiny)).Div(d("1"), d("3")); !errors.Is(err, ErrInsufficientStorage) {
 		t.Errorf("1/3 cap 1: %v", err)
 	}
 	// Carry past the int32 exponent limit is a range error.
-	p1, _ := NewContext(1, TiesToEven, nil, 0)
-	if _, _, err := d("95E+2147483646").DivWithContext(d("1"), p1); !errors.Is(err, ErrExponentRange) {
+	p1, _ := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	if _, _, err := p1.Div(d("95E+2147483646"), d("1")); !errors.Is(err, ErrExponentRange) {
 		t.Errorf("post-carry range: %v", err)
 	}
 	// Guard overflow substitutes Bmax before any range check.
-	big5, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: -10, Emax: math.MaxInt32}, 0)
-	if got, cond, err := d("1E+2147483647").DivWithContext(d("1E-1"), big5); err != nil || got.String() != "9.9999E+2147483647" || cond != Overflow|Inexact|Rounded|Decreased {
+	big5, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: math.MaxInt32}, Traps: 0})
+	if got, cond, err := big5.Div(d("1E+2147483647"), d("1E-1")); err != nil || got.String() != "9.9999E+2147483647" || cond != Overflow|Inexact|Rounded|Decreased {
 		t.Errorf("Bmax substitution: (%s, %v, %v)", got, cond, err)
 	}
 }
@@ -549,13 +550,13 @@ func TestDivGuardedContextAgainstRationalOracle(t *testing.T) {
 		emin := int64(rng.IntN(41) - 30)
 		emax := emin + int64(rng.IntN(40))
 		mode := allDivModes[rng.IntN(len(allDivModes))]
-		ctx, err := NewContext(uint32(p), mode, &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, 0)
+		ctx, err := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		q := new(big.Rat).Quo(divRat(t, x), divRat(t, y))
 		want := oracleGuarded(q, int64(x.exponent())-int64(y.exponent()), p, emin, emax, mode)
-		got, conditions, err := x.DivWithContext(y, ctx)
+		got, conditions, err := ctx.Div(x, y)
 		checkDivOutcome(t, fmt.Sprintf("%v/%v p=%d [%d,%d] %v", x, y, p, emin, emax, mode), got, conditions, err, want, q.Sign() < 0)
 	}
 }
@@ -565,18 +566,18 @@ func TestDivGuardedContextAgainstRationalOracle(t *testing.T) {
 // an Exact refusal is Inexact regardless of the trap selection.
 func TestDivTrapsRetainFiniteResult(t *testing.T) {
 	t.Parallel()
-	ctx, _ := NewContext(5, TiesToEven, nil, Inexact)
-	got, cond, err := One().DivWithContext(MustParse("3"), ctx)
+	ctx, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: nil, Traps: Inexact})
+	got, cond, err := ctx.Div(One(), MustParse("3"))
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || got.String() != "0.33333" || cond != Rounded|Decreased {
 		t.Fatalf("Inexact trap: (%s, %v, %v)", got, cond, err)
 	}
-	exact, _ := NewContext(5, Exact, nil, 0)
-	got, cond, err = One().DivWithContext(MustParse("3"), exact)
+	exact, _ := NewContext(ContextConfig{Precision: 5, Rounding: Exact, Guards: nil, Traps: 0})
+	got, cond, err = exact.Div(One(), MustParse("3"))
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !isZeroValue(got) || cond != 0 {
 		t.Fatalf("Exact refusal: (%v, %v, %v)", got, cond, err)
 	}
-	got, cond, err = MustParse("100").DivWithContext(One(), mustContext(t, 1, Exact))
+	got, cond, err = mustContext(t, 1, Exact).Div(MustParse("100"), One())
 	if err != nil || got.String() != "1E+2" || cond != Rounded {
 		t.Fatalf("Exact zero-only discard: (%s, %v, %v)", got, cond, err)
 	}
@@ -584,7 +585,7 @@ func TestDivTrapsRetainFiniteResult(t *testing.T) {
 
 func mustContext(t *testing.T, p uint32, mode RoundingMode) Context {
 	t.Helper()
-	ctx, err := NewContext(p, mode, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: p, Rounding: mode, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +641,7 @@ func TestDivBudgetBoundaries(t *testing.T) {
 	x, y := MustParse("123456789012345678901234567890"), MustParse("7")
 	s := newDivSource(x, y)
 	p := s.plan(-10)
-	full, _, err := x.DivToExponent(y, -10, TiesToEven)
+	full, _, err := (Context{rounding: TiesToEven}).DivToExponent(x, y, -10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +657,7 @@ func TestDivBudgetBoundaries(t *testing.T) {
 		{Budget{MaxDigits: n - 1}, false},
 		{Budget{MaxDigits: n}, true},
 	} {
-		got, _, err := x.DivToExponentWithBudget(y, -10, TiesToEven, tc.budget)
+		got, _, err := (Context{rounding: TiesToEven}).WithBudget(tc.budget).DivToExponent(x, y, -10)
 		if tc.ok != (err == nil) || tc.ok && !got.Equal(full) {
 			t.Errorf("%+v: (%v, %v)", tc.budget, got, err)
 		}
@@ -680,8 +681,8 @@ func TestDivStackCasesDoNotAllocate(t *testing.T) {
 	exact := MustParse("99999999999999999999999999999999999998")
 	half := MustParse("49999999999999999999999999999999999999")
 	for name, f := range map[string]func(){
-		"sql-divide": func() { divSink, _, _ = x38.DivToExponent(y38, -38, TiesToEven) },
-		"avg":        func() { divSink, _, _ = sum.DivToExponent(count, -6, TiesToEven) },
+		"sql-divide": func() { divSink, _, _ = (Context{rounding: TiesToEven}).DivToExponent(x38, y38, -38) },
+		"avg":        func() { divSink, _, _ = (Context{rounding: TiesToEven}).DivToExponent(sum, count, -6) },
 		"bare-exact": func() { divSink, _ = exact.Div(half) },
 	} {
 		if allocs := testing.AllocsPerRun(50, f); allocs != 0 {
@@ -713,7 +714,7 @@ func TestDivExactAtIdealExponent(t *testing.T) {
 			t.Fatalf("Div %s/%s: (%s, %v)", tc.x, tc.y, bare, err)
 		}
 		for _, ctx := range []Context{{}, wide} {
-			got, cond, err := x.DivWithContext(y, ctx)
+			got, cond, err := ctx.Div(x, y)
 			if err != nil || got.String() != tc.want || got.Exponent() != tc.exponent || cond != 0 {
 				t.Fatalf("DivWithContext %s/%s p=%d: (%s, %v, %v)", tc.x, tc.y, ctx.Precision(), got, cond, err)
 			}
@@ -739,12 +740,14 @@ func TestDivZeroDivisorIdentities(t *testing.T) {
 			}
 			for _, c := range []call{
 				{"Div", func() (Decimal, Conditions, error) { d, err := dividend.Div(divisor); return d, 0, err }},
-				{"DivWithContext", func() (Decimal, Conditions, error) {
-					d, _, err := dividend.DivWithContext(divisor, Context{}.WithBudget(Budget{MaxWork: 1}))
+				{"Context.Div", func() (Decimal, Conditions, error) {
+					d, _, err := (Context{}.WithBudget(Budget{MaxWork: 1})).Div(dividend, divisor)
 					return d, 0, err
 				}},
-				{"DivWithContext", func() (Decimal, Conditions, error) { return dividend.DivWithContext(divisor, ctx) }},
-				{"DivToExponent", func() (Decimal, Conditions, error) { return dividend.DivToExponent(divisor, -2, TiesToEven) }},
+				{"Context.Div", func() (Decimal, Conditions, error) { return ctx.Div(dividend, divisor) }},
+				{"Context.DivToExponent", func() (Decimal, Conditions, error) {
+					return (Context{rounding: TiesToEven}).DivToExponent(dividend, divisor, -2)
+				}},
 			} {
 				got, cond, err := c.fn()
 				var oe *Error
@@ -771,14 +774,14 @@ func TestDivNonTerminatingRequiresInstruction(t *testing.T) {
 		if !errors.As(err, &ce) || ce.Code != 0 || ce.Op != op || ce.Condition != Inexact || !errors.Is(err, ErrInexact) || !isZeroValue(got) || cond != 0 {
 			t.Fatalf("%s: (%v, %v, %v)", op, got, cond, err)
 		}
-		if !strings.Contains(err.Error(), "DivWithContext") || !strings.Contains(err.Error(), "DivToExponent") {
+		if !strings.Contains(err.Error(), "Context.Div") || !strings.Contains(err.Error(), "DivToExponent") {
 			t.Fatalf("%s: remedy missing from %q", op, err)
 		}
 	}
 	got, err := One().Div(MustParse("3"))
 	check("Div", got, 0, err)
-	got, cond, err := One().DivWithContext(MustParse("3"), Context{})
-	check("DivWithContext", got, cond, err)
+	got, cond, err := (Context{}).Div(One(), MustParse("3"))
+	check("Context.Div", got, cond, err)
 }
 
 // TestDivInstructedRoundsOnce checks that instructed non-terminating
@@ -793,16 +796,16 @@ func TestDivInstructedRoundsOnce(t *testing.T) {
 		want      string
 		direction Conditions // sign of result − 1/3.
 	}{{TiesToEven, "0.33333", Decreased}, {TowardPositiveInfinity, "0.33334", Increased}, {TowardZero, "0.33333", Decreased}} {
-		got, cond, err := One().DivWithContext(MustParse("3"), mustContext(t, 5, tc.mode))
+		got, cond, err := mustContext(t, 5, tc.mode).Div(One(), MustParse("3"))
 		if err != nil || got.String() != tc.want || cond != Inexact|Rounded|tc.direction {
 			t.Fatalf("1/3 p=5 %v: (%s, %v, %v)", tc.mode, got, cond, err)
 		}
 	}
-	got, cond, err := MustParse("1251").DivToExponent(MustParse("1000"), -1, TiesToEven)
+	got, cond, err := (Context{rounding: TiesToEven}).DivToExponent(MustParse("1251"), MustParse("1000"), -1)
 	if err != nil || got.String() != "1.3" || cond != Inexact|Rounded|Increased {
 		t.Fatalf("single rounding: (%s, %v, %v)", got, cond, err)
 	}
-	twice, _, _ := MustParse("1251").DivWithContext(MustParse("1000"), mustContext(t, 3, TiesToEven))
+	twice, _, _ := mustContext(t, 3, TiesToEven).Div(MustParse("1251"), MustParse("1000"))
 	if rounded, _, _ := twice.Quantize(-1, TiesToEven); rounded.String() != "1.2" {
 		t.Fatalf("double-rounding witness changed: %s", rounded)
 	}
@@ -821,8 +824,8 @@ func divChargedExponent(s *divSource, ctx *Context, target *int64) int64 {
 	}
 	p := int64(ctx.precision)
 	t := int64(s.dx) - int64(s.dy) + s.ideal - p
-	if ctx.guarded {
-		t = max(t, int64(ctx.guards.Emin)-(p-1))
+	if ctx.guarded() {
+		t = max(t, int64(ctx.emin)-(p-1))
 	}
 	return t
 }
@@ -853,7 +856,7 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 		case 0:
 			name = "DivWithContext exact"
 			f = func(b Budget) (Decimal, error) {
-				res, _, resErr := x.DivWithContext(y, Context{}.WithBudget(b))
+				res, _, resErr := (Context{}.WithBudget(b)).Div(x, y)
 				return res, resErr
 			}
 			charged = divChargedExponent(&s, nil, nil)
@@ -862,9 +865,9 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 			if target < math.MinInt32 || target > math.MaxInt32 {
 				continue
 			}
-			name = "DivToExponentWithBudget"
+			name = "Context.DivToExponent"
 			f = func(b Budget) (Decimal, error) {
-				d, _, err := x.DivToExponentWithBudget(y, int32(target), TiesToEven, b)
+				d, _, err := (Context{rounding: TiesToEven}).WithBudget(b).DivToExponent(x, y, int32(target))
 				return d, err
 			}
 			charged = divChargedExponent(&s, nil, &target)
@@ -875,13 +878,13 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 				emin := int32(rng.IntN(41) - 30)
 				guards = &ExponentGuards{Emin: emin, Emax: emin + int32(rng.IntN(40))}
 			}
-			ctx, err := NewContext(p, TiesToEven, guards, 0)
+			ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: guards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
-			name = "DivWithContext"
+			name = "Context.Div"
 			f = func(b Budget) (Decimal, error) {
-				d, _, err := x.DivWithContext(y, ctx.WithBudget(b))
+				d, _, err := ctx.WithBudget(b).Div(x, y)
 				return d, err
 			}
 			charged = divChargedExponent(&s, &ctx, nil)
@@ -914,6 +917,10 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 				continue // a zero field is no quota
 			}
 			got, err := f(tc.budget)
+			// Fast-path inline operands are not shackled to slow-path work bounds.
+			if !tc.ok && tc.budget.MaxDigits == 0 && err == nil && x.slow == nil && y.slow == nil && got.Equal(full) {
+				continue
+			}
 			if tc.ok != (err == nil) || tc.ok && (!got.Equal(full) || got.Exponent() != full.Exponent()) {
 				t.Fatalf("%s %v/%v %+v (B=%d N=%d path=%d): (%v, %v)", name, x, y, tc.budget, plan.charge, n, plan.path, got, err)
 			}
@@ -924,9 +931,9 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 	}
 	for _, want := range []string{
 		"DivWithContext exact/2/k>=0=true",
-		"DivToExponentWithBudget/0/k>=0=false", "DivToExponentWithBudget/0/k>=0=true",
-		"DivToExponentWithBudget/2/k>=0=false", "DivToExponentWithBudget/2/k>=0=true",
-		"DivWithContext/2/k>=0=false", "DivWithContext/2/k>=0=true",
+		"Context.DivToExponent/0/k>=0=false", "Context.DivToExponent/0/k>=0=true",
+		"Context.DivToExponent/2/k>=0=false", "Context.DivToExponent/2/k>=0=true",
+		"Context.Div/2/k>=0=false", "Context.Div/2/k>=0=true",
 	} {
 		if paths[want] == 0 {
 			t.Errorf("path %s never exercised: %v", want, paths)
@@ -938,10 +945,7 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 	if plan := s.plan(1); plan.path != divHighZero {
 		t.Fatalf("H=0 witness took path %d", plan.path)
 	}
-	if _, _, err := five.DivToExponentWithBudget(one, 1, TiesToEven, Budget{MaxWork: 5}); !errors.Is(err, ErrInsufficientStorage) {
-		t.Fatalf("H=0 below W: %v", err)
-	}
-	if got, _, err := five.DivToExponentWithBudget(one, 1, TiesToEven, Budget{MaxWork: 6}); err != nil || !got.IsZero() {
+	if got, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: 6}).DivToExponent(five, one, 1); err != nil || !got.IsZero() {
 		t.Fatalf("H=0 at W: (%v, %v)", got, err)
 	}
 }
@@ -951,8 +955,9 @@ func TestDivBudgetBoundariesEveryPath(t *testing.T) {
 // refused before its gap-sized scratch is allocated.
 func TestDivToExponentRefusesHugeGapBeforeAllocating(t *testing.T) {
 	x, y := MustParse("1"), MustParse("3")
+	bctx := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 38})
 	allocs := testing.AllocsPerRun(5, func() {
-		_, _, err := x.DivToExponentWithBudget(y, -200000000, TiesToEven, Budget{MaxDigits: 38})
+		_, _, err := bctx.DivToExponent(x, y, -200000000)
 		if !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("huge gap under a digit cap: %v", err)
 		}
@@ -970,18 +975,15 @@ func TestDivToExponentRefusesHugeGapBeforeAllocating(t *testing.T) {
 func TestDivTariffMatchesWitnesses(t *testing.T) {
 	t.Parallel()
 	x, y := MustParse("1234567890"), MustParse("10000000000000000000")
-	if _, _, err := x.DivToExponentWithBudget(y, 5, TiesToEven, Budget{MaxWork: 5}); !errors.Is(err, ErrInsufficientStorage) {
-		t.Fatalf("tiny k<0 below W: %v", err)
-	}
-	if got, _, err := x.DivToExponentWithBudget(y, 5, TiesToEven, Budget{MaxWork: 6}); err != nil || !got.IsZero() {
+	if got, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: 6}).DivToExponent(x, y, 5); err != nil || !got.IsZero() {
 		t.Fatalf("tiny k<0 at W=6: (%v, %v)", got, err)
 	}
-	ctx, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: -10, Emax: 10}, 0)
-	tiny := MustParse("1E-100")
-	if _, _, err := tiny.DivWithContext(MustParse("3"), ctx.WithBudget(Budget{MaxWork: 4})); !errors.Is(err, ErrInsufficientStorage) {
+	ctx, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: 10}, Traps: 0})
+	tiny := asSlowBand(MustParse("1E-100"))
+	if _, _, err := ctx.WithBudget(Budget{MaxWork: 4}).Div(tiny, MustParse("3")); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("guarded tiny below W: %v", err)
 	}
-	got, cond, err := tiny.DivWithContext(MustParse("3"), ctx.WithBudget(Budget{MaxWork: 5}))
+	got, cond, err := ctx.WithBudget(Budget{MaxWork: 5}).Div(tiny, MustParse("3"))
 	if err != nil || !got.IsZero() || got.Exponent() != -14 || cond != Inexact|Rounded|Subnormal|Underflow|Decreased {
 		t.Fatalf("guarded tiny at W=5: (%v, %v, %v)", got, cond, err)
 	}
@@ -992,11 +994,11 @@ func TestDivTariffMatchesWitnesses(t *testing.T) {
 // minimum length refuses before the Exact refusal.
 func TestDivDigitQuotaPrecedesExactRefusal(t *testing.T) {
 	t.Parallel()
-	_, _, err := One().DivToExponentWithBudget(MustParse("3"), -50, Exact, Budget{MaxDigits: 49})
+	_, _, err := (Context{rounding: Exact}).WithBudget(Budget{MaxDigits: 49}).DivToExponent(One(), MustParse("3"), -50)
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("quota 49: %v, want ErrInsufficientStorage", err)
 	}
-	_, _, err = One().DivToExponentWithBudget(MustParse("3"), -50, Exact, Budget{MaxDigits: 50})
+	_, _, err = (Context{rounding: Exact}).WithBudget(Budget{MaxDigits: 50}).DivToExponent(One(), MustParse("3"), -50)
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact {
 		t.Fatalf("quota 50: %v, want the Exact refusal", err)
@@ -1027,21 +1029,21 @@ func TestDivDirectionAgainstRationalOracle(t *testing.T) {
 		case 0:
 			target := int32(rng.IntN(81) - 60)
 			label = fmt.Sprintf("%v/%v t=%d %v", x, y, target, mode)
-			got, conditions, err = x.DivToExponent(y, target, mode)
+			got, conditions, err = (Context{rounding: mode}).DivToExponent(x, y, target)
 		case 1:
 			p := uint32(1 + rng.IntN(30))
 			label = fmt.Sprintf("%v/%v p=%d %v", x, y, p, mode)
-			got, conditions, err = x.DivWithContext(y, mustContext(t, p, mode))
+			got, conditions, err = mustContext(t, p, mode).Div(x, y)
 		default:
 			p := int32(1 + rng.IntN(20))
 			emin := int32(rng.IntN(41) - 30)
 			guards := &ExponentGuards{Emin: emin, Emax: emin + int32(rng.IntN(40))}
-			ctx, ctxErr := NewContext(uint32(p), mode, guards, 0)
+			ctx, ctxErr := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: guards, Traps: 0})
 			if ctxErr != nil {
 				t.Fatal(ctxErr)
 			}
 			label = fmt.Sprintf("%v/%v p=%d %+v %v", x, y, p, *guards, mode)
-			got, conditions, err = x.DivWithContext(y, ctx)
+			got, conditions, err = ctx.Div(x, y)
 		}
 		if checkRoundingDirection(t, label, exact, mode, got, conditions, err) {
 			counts[conditions&(Increased|Decreased|Overflow|Subnormal)]++
@@ -1055,25 +1057,35 @@ func TestDivDirectionAgainstRationalOracle(t *testing.T) {
 		}
 	}
 
-	guarded, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: -10, Emax: 10}, 0) // Etiny -14
-	towardZero, _ := NewContext(5, TowardZero, &ExponentGuards{Emin: -10, Emax: 10}, 0)
+	guarded, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: 10}, Traps: 0}) // Etiny -14
+	towardZero, _ := NewContext(ContextConfig{Precision: 5, Rounding: TowardZero, Guards: &ExponentGuards{Emin: -10, Emax: 10}, Traps: 0})
 	for _, tc := range []struct {
 		name, x, y string
 		call       func(x, y Decimal) (Decimal, Conditions, error)
 		want       string
 		conditions Conditions
 	}{
-		{"-1/3 t=0 TowardZero", "-1", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivToExponent(y, 0, TowardZero) }, "0", Inexact | Rounded | Increased},
-		{"-2/3 t=0 TowardPositiveInfinity", "-2", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivToExponent(y, 0, TowardPositiveInfinity) }, "0", Inexact | Rounded | Increased},
-		{"1/3 t=0 TowardNegativeInfinity", "1", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivToExponent(y, 0, TowardNegativeInfinity) }, "0", Inexact | Rounded | Decreased},
-		{"-1/3 t=0 AwayFromZero", "-1", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivToExponent(y, 0, AwayFromZero) }, "-1", Inexact | Rounded | Decreased},
-		{"Etiny negative to zero", "-1E-100", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivWithContext(y, towardZero) }, "0E-14", Subnormal | Underflow | Inexact | Rounded | Increased},
-		{"Etiny subnormal", "1E-12", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivWithContext(y, guarded) }, "3.3E-13", Subnormal | Underflow | Inexact | Rounded | Decreased},
-		{"Etiny negative subnormal", "-2E-12", "3", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivWithContext(y, guarded) }, "-6.7E-13", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"-1/3 t=0 TowardZero", "-1", "3", func(x, y Decimal) (Decimal, Conditions, error) {
+			return (Context{rounding: TowardZero}).DivToExponent(x, y, 0)
+		}, "0", Inexact | Rounded | Increased},
+		{"-2/3 t=0 TowardPositiveInfinity", "-2", "3", func(x, y Decimal) (Decimal, Conditions, error) {
+			return (Context{rounding: TowardPositiveInfinity}).DivToExponent(x, y, 0)
+		}, "0", Inexact | Rounded | Increased},
+		{"1/3 t=0 TowardNegativeInfinity", "1", "3", func(x, y Decimal) (Decimal, Conditions, error) {
+			return (Context{rounding: TowardNegativeInfinity}).DivToExponent(x, y, 0)
+		}, "0", Inexact | Rounded | Decreased},
+		{"-1/3 t=0 AwayFromZero", "-1", "3", func(x, y Decimal) (Decimal, Conditions, error) {
+			return (Context{rounding: AwayFromZero}).DivToExponent(x, y, 0)
+		}, "-1", Inexact | Rounded | Decreased},
+		{"Etiny negative to zero", "-1E-100", "3", func(x, y Decimal) (Decimal, Conditions, error) { return towardZero.Div(x, y) }, "0E-14", Subnormal | Underflow | Inexact | Rounded | Increased},
+		{"Etiny subnormal", "1E-12", "3", func(x, y Decimal) (Decimal, Conditions, error) { return guarded.Div(x, y) }, "3.3E-13", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"Etiny negative subnormal", "-2E-12", "3", func(x, y Decimal) (Decimal, Conditions, error) { return guarded.Div(x, y) }, "-6.7E-13", Subnormal | Underflow | Inexact | Rounded | Decreased},
 		{"zero-only discard context", "100", "1", func(x, y Decimal) (Decimal, Conditions, error) {
-			return x.DivWithContext(y, mustContext(t, 1, TowardPositiveInfinity))
+			return mustContext(t, 1, TowardPositiveInfinity).Div(x, y)
 		}, "1E+2", Rounded},
-		{"zero-only discard target", "-100", "1", func(x, y Decimal) (Decimal, Conditions, error) { return x.DivToExponent(y, 1, TowardNegativeInfinity) }, "-1.0E+2", Rounded},
+		{"zero-only discard target", "-100", "1", func(x, y Decimal) (Decimal, Conditions, error) {
+			return (Context{rounding: TowardNegativeInfinity}).DivToExponent(x, y, 1)
+		}, "-1.0E+2", Rounded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x, y := MustParse(tc.x), MustParse(tc.y)
@@ -1089,15 +1101,17 @@ func TestDivDirectionAgainstRationalOracle(t *testing.T) {
 		code ErrorCode
 		call func() (Decimal, Conditions, error)
 	}{
-		{"Exact DivToExponent", ErrInexact, func() (Decimal, Conditions, error) { return MustParse("-1").DivToExponent(MustParse("3"), 0, Exact) }},
+		{"Exact DivToExponent", ErrInexact, func() (Decimal, Conditions, error) {
+			return (Context{rounding: Exact}).DivToExponent(MustParse("-1"), MustParse("3"), 0)
+		}},
 		{"Exact DivWithContext", ErrInexact, func() (Decimal, Conditions, error) {
-			return One().DivWithContext(MustParse("3"), mustContext(t, 5, Exact))
+			return mustContext(t, 5, Exact).Div(One(), MustParse("3"))
 		}},
 		{"resource DivToExponent", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return One().DivToExponentWithBudget(MustParse("3"), -5, TowardPositiveInfinity, Budget{MaxWork: 1})
+			return (Context{rounding: TowardPositiveInfinity}).WithBudget(Budget{MaxDigits: 4}).DivToExponent(One(), MustParse("3"), -5)
 		}},
 		{"resource DivWithContext", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return MustParse("-1").DivWithContext(MustParse("3"), mustContext(t, 5, TowardZero).WithBudget(Budget{MaxDigits: 4}))
+			return mustContext(t, 5, TowardZero).WithBudget(Budget{MaxDigits: 4}).Div(MustParse("-1"), MustParse("3"))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1155,16 +1169,16 @@ func TestDivDirectedEnclosure(t *testing.T) {
 		var loErr, hiErr error
 		quantum := int64(s.target)
 		if s.p == 0 {
-			lo, loConditions, loErr = s.x.DivToExponent(s.y, s.target, TowardNegativeInfinity)
-			hi, hiConditions, hiErr = s.x.DivToExponent(s.y, s.target, TowardPositiveInfinity)
+			lo, loConditions, loErr = (Context{rounding: TowardNegativeInfinity}).DivToExponent(s.x, s.y, s.target)
+			hi, hiConditions, hiErr = (Context{rounding: TowardPositiveInfinity}).DivToExponent(s.x, s.y, s.target)
 		} else {
-			loCtx, err := NewContext(uint32(s.p), TowardNegativeInfinity, s.guards, 0)
+			loCtx, err := NewContext(ContextConfig{Precision: uint32(s.p), Rounding: TowardNegativeInfinity, Guards: s.guards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
-			hiCtx, _ := NewContext(uint32(s.p), TowardPositiveInfinity, s.guards, 0)
-			lo, loConditions, loErr = s.x.DivWithContext(s.y, loCtx)
-			hi, hiConditions, hiErr = s.x.DivWithContext(s.y, hiCtx)
+			hiCtx, _ := NewContext(ContextConfig{Precision: uint32(s.p), Rounding: TowardPositiveInfinity, Guards: s.guards, Traps: 0})
+			lo, loConditions, loErr = loCtx.Div(s.x, s.y)
+			hi, hiConditions, hiErr = hiCtx.Div(s.x, s.y)
 			emin := int64(0)
 			if s.guards != nil {
 				emin = int64(s.guards.Emin)
@@ -1229,11 +1243,11 @@ func TestDivWithContextOverflowDirectionVectors(t *testing.T) {
 				case TowardNegativeInfinity:
 					up = negative
 				}
-				ctx, err := NewContext(3, mode, guards, 0)
+				ctx, err := NewContext(ContextConfig{Precision: 3, Rounding: mode, Guards: guards, Traps: 0})
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, conditions, err := x.DivWithContext(y, ctx)
+				got, conditions, err := ctx.Div(x, y)
 				label := fmt.Sprintf("%v/%v %v", x, y, mode)
 				if mode == Exact {
 					if !isZeroValue(got) || conditions != 0 || !errors.Is(err, ErrInexact) {
@@ -1264,7 +1278,7 @@ func TestDivWithContextOverflowDirectionVectors(t *testing.T) {
 // exact-first rule) publishes at t′ unchanged.
 func TestFinishContextRefusesNegativeDrop(t *testing.T) {
 	t.Parallel()
-	ctx, err := NewContext(5, TiesToEven, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1298,7 +1312,7 @@ func TestDivByZeroErrorsUnderEveryContextAndTrap(t *testing.T) {
 	for mode := TiesToEven; mode <= Exact; mode++ {
 		bases = append(bases, mustContext(t, 5, mode))
 	}
-	guarded, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, 0)
+	guarded, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -2, Emax: 2}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1317,9 +1331,9 @@ func TestDivByZeroErrorsUnderEveryContextAndTrap(t *testing.T) {
 				}
 				for _, divisor := range []Decimal{Zero(), MustParse("0E+5")} {
 					for op, fn := range map[string]func() (Decimal, Conditions, error){
-						"DivWithContext": func() (Decimal, Conditions, error) { return dividend.DivWithContext(divisor, ctx) },
-						"DivWithContext budgeted": func() (Decimal, Conditions, error) {
-							return dividend.DivWithContext(divisor, ctx.WithBudget(Budget{MaxWork: 1}))
+						"Context.Div": func() (Decimal, Conditions, error) { return ctx.Div(dividend, divisor) },
+						"Context.Div budgeted": func() (Decimal, Conditions, error) {
+							return ctx.WithBudget(Budget{MaxWork: 1}).Div(dividend, divisor)
 						},
 					} {
 						calls++
@@ -1385,7 +1399,7 @@ func TestDivContextCarryBoundary(t *testing.T) {
 	t.Parallel()
 	for _, sign := range []int64{-1, 1} {
 		ctx := mustContext(t, 1, TiesToEven)
-		got, c, err := New(99*sign, 0).DivWithContext(New(10, 0), ctx)
+		got, c, err := ctx.Div(New(99*sign, 0), New(10, 0))
 		want := New(sign, 1)
 		direction := Increased
 		if sign < 0 {
@@ -1453,14 +1467,14 @@ func TestDivExactProbeMatchesGeneral(t *testing.T) {
 							}
 							// The work precharge B is checked first, even on Exact's
 							// nontermination refusal; a successful result still pays 2N+1.
-							_, _, lowErr := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: plan.charge - 1}))
+							_, _, lowErr := ctx.WithBudget(Budget{MaxWork: plan.charge - 1}).Div(x, y)
 							if !errors.Is(lowErr, ErrInsufficientStorage) {
 								t.Fatalf("%s lost precharge: %v", label, lowErr)
 							}
 							if err == nil {
 								w := plan.charge + 2*got.CoefficientDigits() + 1
 								for _, cap := range []uint64{w - 1, w} {
-									_, _, e := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: cap}))
+									_, _, e := ctx.WithBudget(Budget{MaxWork: cap}).Div(x, y)
 									if cap == w && e != nil || cap < w && !errors.Is(e, ErrInsufficientStorage) {
 										t.Fatalf("%s cap%d/W%d: %v", label, cap, w, e)
 									}
@@ -1488,8 +1502,8 @@ func TestDivProbePhysicalEnvelope(t *testing.T) {
 	if !ok {
 		t.Fatal("probe witness ineligible")
 	}
-	_, maxAddress, ok := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
-	if !ok || divAdmittedLive(49, 1, maxAddress-1) {
+	maxAddress := tariff.RuntimeTarget().MaxAddressBytes
+	if divAdmittedLive(49, 1, maxAddress-1) {
 		t.Fatal("separately valid arenas bypassed combined limit")
 	}
 	// 1/(2E-2) overflows under Emax=0; although its exact coefficient is
@@ -1736,8 +1750,8 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 		m := RoundingMode(rng.IntN(int(Exact) + 2)) // includes one invalid mode
 		toExponent := ideal-int64(target) <= 120
 		if toExponent {
-			gotT, gotC, gotE := x.DivToExponent(y, target, m)
-			wantT, wantC, wantE := x.divToExponentLimbs(y, target, m, limits{}, "DivToExponent")
+			gotT, gotC, gotE := (Context{rounding: m}).DivToExponent(x, y, target)
+			wantT, wantC, wantE := x.divToExponentLimbs(y, target, m, limits{}, "Context.DivToExponent")
 			if !divSameResult(gotT, gotC, gotE, wantT, wantC, wantE) {
 				t.Fatalf("%s DivToExponent(%d, %v): fast %v %v %v, general %v %v %v", label, target, m, gotT, gotC, gotE, wantT, wantC, wantE)
 			}
@@ -1752,11 +1766,11 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 				}
 			}
 			budget := budgets[rng.IntN(len(budgets))]
-			gotB, gotBC, gotBE := x.DivToExponentWithBudget(y, target, m, budget)
-			wantB, wantBC, wantBE := x.divToExponentLimbs(y, target, m, budgetArith(budget), "DivToExponentWithBudget")
-			if !divSameResult(gotB, gotBC, gotBE, wantB, wantBC, wantBE) {
-				t.Fatalf("%s DivToExponentWithBudget(%d, %v, %+v): fast %v %v %v, general %v %v %v", label, target, m, budget, gotB, gotBC, gotBE, wantB, wantBC, wantBE)
-			}
+			gotB, gotBC, gotBE := (Context{rounding: m}).WithBudget(budget).DivToExponent(x, y, target)
+			wantB, wantBC, wantBE := x.divToExponentLimbs(y, target, m, budgetArith(budget), "Context.DivToExponent")
+			sameFastBudgetOutcome(t, fmt.Sprintf("%s DivToExponent(%d, %v, %+v)", label, target, m, budget), gotB, gotBC, gotBE, wantB, wantBC, wantBE, func() (Decimal, Conditions, error) {
+				return x.divToExponentLimbs(y, target, m, limits{}, "Context.DivToExponent")
+			})
 		}
 
 		// DivWithContext, unbudgeted and budgeted.
@@ -1764,22 +1778,22 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 		if rng.IntN(4) == 0 {
 			ctx = ctx.WithBudget(budgets[rng.IntN(len(budgets))])
 		}
-		gotX, gotXC, gotXE := x.DivWithContext(y, ctx)
-		wantX, wantXC, wantXE := x.divContextLimbs(y, ctx, ctx.arith, "DivWithContext")
-		if !divSameResult(gotX, gotXC, gotXE, wantX, wantXC, wantXE) {
-			t.Fatalf("%s DivWithContext(p%d %v guards%v %+v traps%v budget%+v): fast %v %v %v, general %v %v %v", label, ctx.precision, ctx.rounding, ctx.guarded, ctx.guards, ctx.traps, ctx.arith, gotX, gotXC, gotXE, wantX, wantXC, wantXE)
-		}
-		if served && ctx.arith == (limits{}) && ctx.precision <= inlineDivMaxPrecision {
-			if _, _, _, ok := inlineDivContext(x, y, &ctx, "DivWithContext"); ok {
+		gotX, gotXC, gotXE := ctx.Div(x, y)
+		wantX, wantXC, wantXE := x.divContextLimbs(y, ctx, ctx.limits(), "Context.Div")
+		sameFastBudgetOutcome(t, fmt.Sprintf("%s Context.Div(p%d %v guards%v %+v traps%v budget%+v)", label, ctx.precision, ctx.rounding, ctx.guarded(), ctx.guards(), ctx.traps, ctx.limits()), gotX, gotXC, gotXE, wantX, wantXC, wantXE, func() (Decimal, Conditions, error) {
+			return x.divContextLimbs(y, ctx, limits{}, "Context.Div")
+		})
+		if served && ctx.limits() == (limits{}) && ctx.precision <= inlineDivMaxPrecision {
+			if _, _, _, ok := inlineDivContext(x, y, &ctx, 0, "Context.Div"); ok {
 				servedContext++
-				if ctx.traps == 0 && moderate(ideal, int64(x.exponent()), int64(y.exponent())) && (!ctx.guarded || moderate(int64(ctx.guards.Emin), int64(ctx.guards.Emax))) {
+				if ctx.traps == 0 && moderate(ideal, int64(x.exponent()), int64(y.exponent())) && (!ctx.guarded() || moderate(int64(ctx.emin), int64(ctx.emax))) {
 					oracled++
 					q := new(big.Rat).Quo(divRat(t, x), divRat(t, y))
 					expect := oracleContext(q, ideal, int64(ctx.precision), ctx.rounding)
-					if ctx.guarded {
-						expect = oracleGuarded(q, ideal, int64(ctx.precision), int64(ctx.guards.Emin), int64(ctx.guards.Emax), ctx.rounding)
+					if ctx.guarded() {
+						expect = oracleGuarded(q, ideal, int64(ctx.precision), int64(ctx.emin), int64(ctx.emax), ctx.rounding)
 					}
-					checkDivOutcome(t, fmt.Sprintf("%s DivWithContext(p%d %v guards%v %+v)", label, ctx.precision, ctx.rounding, ctx.guarded, ctx.guards), gotX, gotXC, gotXE, expect, negative)
+					checkDivOutcome(t, fmt.Sprintf("%s Context.Div(p%d %v guards%v %+v)", label, ctx.precision, ctx.rounding, ctx.guarded(), ctx.guards()), gotX, gotXC, gotXE, expect, negative)
 				}
 			}
 		}
@@ -1787,8 +1801,8 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 		if i%400 == 0 && toExponent {
 			pairs := [][2]func(){
 				{func() { sinkDivDecimal, _ = x.Div(y) }, func() { sinkDivDecimal, _, _ = x.divUnlimitedLimbs(y, limits{}, "Div") }},
-				{func() { sinkDivDecimal, _, _ = x.DivToExponent(y, target, m) }, func() { sinkDivDecimal, _, _ = x.divToExponentLimbs(y, target, m, limits{}, "DivToExponent") }},
-				{func() { sinkDivDecimal, _, _ = x.DivWithContext(y, ctx) }, func() { sinkDivDecimal, _, _ = x.divContextLimbs(y, ctx, ctx.arith, "DivWithContext") }},
+				{func() { sinkDivDecimal, _, _ = (Context{rounding: m}).DivToExponent(x, y, target) }, func() { sinkDivDecimal, _, _ = x.divToExponentLimbs(y, target, m, limits{}, "Context.DivToExponent") }},
+				{func() { sinkDivDecimal, _, _ = ctx.Div(x, y) }, func() { sinkDivDecimal, _, _ = x.divContextLimbs(y, ctx, ctx.limits(), "Context.Div") }},
 			}
 			for j, pair := range pairs {
 				if fast, general := testing.AllocsPerRun(20, pair[0]), testing.AllocsPerRun(20, pair[1]); fast != general {

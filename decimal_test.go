@@ -132,7 +132,7 @@ func TestParseAcceptedLiberalForms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", tc.input, err)
 		}
-		text, err := got.Text(0)
+		text, err := got.Text()
 		if err != nil || text != tc.canonical {
 			t.Fatalf("Parse(%q).Text(0) = %q, %v; want %q", tc.input, text, err, tc.canonical)
 		}
@@ -148,7 +148,7 @@ func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", tc.input, err)
 		}
-		text, err := got.Text(0)
+		text, err := got.Text()
 		if err != nil || text != tc.canonical || got.negative() {
 			t.Fatalf("Parse(%q) = %q, negative %v, error %v; want %q unsigned", tc.input, text, got.negative(), err, tc.canonical)
 		}
@@ -160,13 +160,13 @@ func TestParseAndParseWithZeroBudgetEquivalent(t *testing.T) {
 	inputs := []string{"", "1.2300", "+5", "-0.00", "1E+2147483648", "NaN", "1e999999999", "1234567890123456789012345678901234567890"}
 	for _, input := range inputs {
 		plain, plainErr := Parse(input)
-		budgeted, _, budgetErr := ParseWithContext(input, Context{})
+		budgeted, _, budgetErr := ParseContext(Context{}, input)
 		if (plainErr == nil) != (budgetErr == nil) {
 			t.Fatalf("%q: Parse error %v, zero-budget error %v", input, plainErr, budgetErr)
 		}
 		if plainErr != nil {
 			var left, right *Error
-			if !errors.As(plainErr, &left) || !errors.As(budgetErr, &right) || left.Condition != right.Condition || left.Input != right.Input || left.Op != "Parse" || right.Op != "ParseWithContext" {
+			if !errors.As(plainErr, &left) || !errors.As(budgetErr, &right) || left.Condition != right.Condition || left.Input != right.Input || left.Op != "Parse" || right.Op != "ParseContext" {
 				t.Fatalf("%q: mismatched Error pair: %v / %v", input, plainErr, budgetErr)
 			}
 			for _, code := range []ErrorCode{ErrConversionSyntax, ErrExponentRange, ErrInsufficientStorage} {
@@ -194,7 +194,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 		values = append(values, New(coefficient, int32(rng.Intn(41)-20)))
 	}
 	for _, original := range values {
-		text, err := original.Text(0)
+		text, err := original.Text()
 		if err != nil {
 			t.Fatalf("Text(%+v): %v", original, err)
 		}
@@ -202,7 +202,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(Text(%+v)=%q): %v", original, text, err)
 		}
-		again, err := parsed.Text(0)
+		again, err := parsed.Text()
 		if err != nil || again != text || parsed.negative() != original.negative() || parsed.exponent() != original.exponent() || parsed.coefficientDigits() != original.coefficientDigits() {
 			t.Fatalf("round-trip changed cohort: %q -> %q; before %+v, after %+v, error %v", text, again, original, parsed, err)
 		}
@@ -327,7 +327,7 @@ func TestSharedDecimalConcurrentUse(t *testing.T) {
 					return
 				}
 				copyOfShared := shared
-				text, err := copyOfShared.Text(0)
+				text, err := copyOfShared.Text()
 				if err != nil || text != literal || copyOfShared.String() != literal {
 					t.Errorf("worker %d iteration %d: shared text %q, error %v", worker, j, text, err)
 					return
@@ -422,17 +422,17 @@ func TestPublishersCanonicalAndUnaliased(t *testing.T) {
 func TestBandInvisibleObservers(t *testing.T) {
 	t.Parallel()
 	seed := maphash.MakeSeed()
-	ctx := Decimal64Context()
+	ctx := Decimal64()
 	observe := func(d, other Decimal) string {
 		var b strings.Builder
 		w := func(v ...any) { b.WriteString(fmt.Sprintln(v...)) }
-		text, err := d.Text(0)
+		text, err := d.Text()
 		w(d.String(), text, err, d.Exponent(), d.Sign(), d.IsZero(), d.CoefficientDigits())
-		w(d.CoefficientInt128())
+		w(CoefficientInt128(d))
 		w(d.Float64())
 		w(d.Int64())
 		w(d.Reduce().String(), d.Abs().String(), d.Neg().String())
-		w(d.Scientific(0))
+		w(d.Scientific(0, TiesToEven))
 		w(d.Engineering())
 		w(d.Equal(other), d.Compare(other), other.Compare(d))
 		var h maphash.Hash
@@ -443,16 +443,16 @@ func TestBandInvisibleObservers(t *testing.T) {
 		w(sum.String(), err)
 		product, err := d.Mul(other)
 		w(product.String(), err)
-		rounded, conditions, err := d.AddWithContext(other, ctx)
+		rounded, conditions, err := ctx.Add(d, other)
 		w(rounded.String(), conditions, err)
-		rounded, conditions, err = d.MulWithContext(other, ctx)
+		rounded, conditions, err = ctx.Mul(d, other)
 		w(rounded.String(), conditions, err)
 		rounded, conditions, err = d.Quantize(d.exponent()+3, TiesToEven)
 		w(rounded.String(), conditions, err)
 		if !other.IsZero() {
-			rounded, conditions, err = d.DivToExponent(other, d.exponent(), TiesToEven)
+			rounded, conditions, err = (Context{rounding: TiesToEven}).DivToExponent(d, other, d.exponent())
 			w(rounded.String(), conditions, err)
-			rounded, conditions, err = d.DivWithContext(other, ctx)
+			rounded, conditions, err = ctx.Div(d, other)
 			w(rounded.String(), conditions, err)
 		}
 		return b.String()
@@ -552,7 +552,7 @@ func TestNoInlineWidthWall(t *testing.T) {
 func TestCohortStatesSurviveConstructionAndBands(t *testing.T) {
 	t.Parallel()
 	x := MustParse("1.4700")
-	if hi, lo, ok := x.CoefficientInt128(); !ok || hi != 0 || lo != 14700 || x.Exponent() != -4 || x.CoefficientDigits() != 5 || x.String() != "1.4700" {
+	if hi, lo, ok := CoefficientInt128(x); !ok || hi != 0 || lo != 14700 || x.Exponent() != -4 || x.CoefficientDigits() != 5 || x.String() != "1.4700" {
 		t.Fatalf("1.4700 = (%d,%d,%v) e%d digits %d text %s; want 14700 e-4, 5 digits", hi, lo, ok, x.Exponent(), x.CoefficientDigits(), x)
 	}
 	one1, one2 := MustParse("1.0"), MustParse("1.00")

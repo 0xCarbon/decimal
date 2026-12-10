@@ -67,9 +67,27 @@ func (d *Decimal) scanDefault(src any) error {
 	return d.scan(src, Budget{}, "Scan")
 }
 
-// ScanWithBudget is Scan with a Budget, for direct calls.
-func (d *Decimal) ScanWithBudget(src any, budget Budget) error {
-	return d.scan(src, budget, "ScanWithBudget")
+// Scan converts a database/sql source value to a Decimal under c's Budget.
+// SQL NULL (src == nil) is refused with ErrInvalidOperation; use ScanNull for
+// nullable columns.
+func (c Context) Scan(src any) (Decimal, error) {
+	if src == nil {
+		return Decimal{}, newError("Context.Scan", ErrInvalidOperation)
+	}
+	return scanValue(src, c.Budget(), "Context.Scan")
+}
+
+// ScanNull converts a database/sql source value (including nil for SQL NULL)
+// to a NullDecimal under c's Budget.
+func (c Context) ScanNull(src any) (NullDecimal, error) {
+	if src == nil {
+		return NullDecimal{}, nil
+	}
+	v, err := scanValue(src, c.Budget(), "Context.ScanNull")
+	if err != nil {
+		return NullDecimal{}, err
+	}
+	return NullOf(v), nil
 }
 
 func (d *Decimal) scan(src any, budget Budget, op string) error {
@@ -97,6 +115,11 @@ type NullDecimal struct {
 	Decimal Decimal
 	// Valid is false for SQL NULL.
 	Valid bool
+}
+
+// NullOf wraps d as a valid (non-NULL) NullDecimal.
+func NullOf(d Decimal) NullDecimal {
+	return NullDecimal{Decimal: d, Valid: true}
 }
 
 // Scan implements sql.Scanner with Decimal.Scan's source rules, plus SQL
@@ -131,11 +154,6 @@ func (n *NullDecimal) Scan(src any) error {
 //go:noinline
 func (n *NullDecimal) scanDefault(src any) error {
 	return n.scan(src, Budget{}, "Scan")
-}
-
-// ScanWithBudget is Scan with a Budget, for direct calls.
-func (n *NullDecimal) ScanWithBudget(src any, budget Budget) error {
-	return n.scan(src, budget, "ScanWithBudget")
 }
 
 func (n *NullDecimal) scan(src any, budget Budget, op string) error {
@@ -216,18 +234,17 @@ func scanValue(src any, budget Budget, op string) (Decimal, error) {
 	}
 }
 
-// scanText charges the byte and work caps before scanning: a refusal keeps
-// a string as its Input, which is immutable, and leaves Input empty for a
-// []byte instead of copying it.
+// scanText charges the byte and work caps before scanning with DoS-safe error
+// truncation.
 func scanText[T Literal](s T, budget Budget, op string) (Decimal, error) {
 	n := uint64(len(s))
-	if budget.MaxInputBytes != 0 && n > budget.MaxInputBytes || budget.MaxWork != 0 && n > budget.MaxWork {
-		if text, ok := any(s).(string); ok {
-			return Decimal{}, &Error{Op: op, Input: text, Code: ErrInsufficientStorage, Condition: InsufficientStorage}
-		}
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if budget.MaxInputBytes != 0 && n > budget.MaxInputBytes {
+		return Decimal{}, parseBudgetError(s, op, AxisInputBytes, budget.MaxInputBytes)
 	}
-	return parseWithBudget(s, textLimits{MaxDigits: budget.MaxDigits}, op)
+	if budget.MaxWork != 0 && n > budget.MaxWork {
+		return Decimal{}, parseBudgetError(s, op, AxisWork, budget.MaxWork)
+	}
+	return parseWithBudget(s, textLimits{MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes}, op)
 }
 
 // integerSource returns the sign and magnitude of a source of any Go
@@ -270,8 +287,11 @@ func int64Magnitude(v int64) uint64 {
 }
 
 func scanInteger(negative bool, magnitude uint64, budget Budget, op string) (Decimal, error) {
-	if !admitted(budget.MaxDigits, uint64(wordDigits(magnitude)), true) || !admitted(budget.MaxWork, 1, true) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if budget.MaxDigits != 0 && uint64(wordDigits(magnitude)) > budget.MaxDigits {
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+	}
+	if budget.MaxWork != 0 && 1 > budget.MaxWork {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	return inlineDecimal(uint128{lo: magnitude}, 0, negative), nil
 }
@@ -287,15 +307,15 @@ func scanFloat64(f float64, budget Budget, op string) (Decimal, error) {
 	if m == 0 {
 		return Decimal{}, nil
 	}
-	if !admitted(budget.MaxWork, binary64Passes(e)*binary64Limbs, true) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if budget.MaxWork != 0 && binary64Passes(e)*binary64Limbs > budget.MaxWork {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	var buf [binary64Limbs]uint32
 	limbs, exponent, _ := expandDyadicPoint(&buf, m, e)
-	if !admitted(budget.MaxDigits, limbsDigits(limbs), true) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if budget.MaxDigits != 0 && limbsDigits(limbs) > budget.MaxDigits {
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
 	}
-	return divPublish(divOutcome{r: limbs, exponent: exponent}, negative, 0, limits{}, op)
+	return divPublish(divOutcome{r: limbs, exponent: exponent}, negative, 0, limits{MaxAllocBytes: budget.MaxAllocBytes}, op)
 }
 
 // scanDecomposer refuses a nil-pointer source before calling it, then
@@ -310,11 +330,11 @@ func scanDecomposer(s decimalDecomposer, budget Budget, op string) (Decimal, err
 	if form != 0 {
 		return Decimal{}, newError(op, ErrConversionSyntax)
 	}
-	if !admitted(budget.MaxInputBytes, uint64(len(coefficient)), true) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if budget.MaxInputBytes != 0 && uint64(len(coefficient)) > budget.MaxInputBytes {
+		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
 	}
 	var v Decimal
-	limit := Budget{MaxInputDigits: budget.MaxDigits, MaxDigits: budget.MaxDigits, MaxWork: budget.MaxWork}
+	limit := Budget{MaxInputDigits: budget.MaxDigits, MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes, MaxWork: budget.MaxWork}
 	if err := v.compose(form, negative, coefficient, exponent, limit, op); err != nil {
 		return Decimal{}, err
 	}
@@ -322,8 +342,8 @@ func scanDecomposer(s decimalDecomposer, budget Budget, op string) (Decimal, err
 }
 
 // Binary floating-point conversion stays an explicit caller choice.
-const scanBigFloatRemedy = "big.Float is binary floating point, not a decimal: read the column as decimal text (the driver's string mode; for gosnowflake, query without WithHigherPrecision), or scan into an any and convert the big.Float explicitly, for example with r, _ := f.Rat(nil); FromRatToExponent(r, -scale, mode)"
-const scanRatRemedy = "non-terminating rational: Scan converts only exact values; scan into a *big.Rat variable (var r *big.Rat; rows.Scan(&r)) or an any, and round it with FromRatWithContext or FromRatToExponent"
+const scanBigFloatRemedy = "big.Float is binary floating point, not a decimal: read the column as decimal text (the driver's string mode; for gosnowflake, query without WithHigherPrecision), or scan into an any and convert the big.Float explicitly, for example with r, _ := f.Rat(nil); ctx.FromRatToExponent(r, -scale)"
+const scanRatRemedy = "non-terminating rational: Scan converts only exact values; scan into a *big.Rat variable (var r *big.Rat; rows.Scan(&r)) or an any, and round it with Context.FromRat or Context.FromRatToExponent"
 
 func scanBigFloatRefusal(op string, pointer bool) (Decimal, error) {
 	text := "unsupported source big.Float: " + scanBigFloatRemedy
@@ -378,9 +398,9 @@ func scanBigInt(x *big.Int, budget Budget, op string) (Decimal, error) {
 		return Decimal{}, newError(op, code)
 	}
 	if !admitted(budget.MaxInputBytes, (n+7)/8, true) {
-		return arithmeticFailure(op, ErrInsufficientStorage)
+		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
 	}
-	return fromBigInt(x, Budget{MaxInputDigits: budget.MaxDigits, MaxDigits: budget.MaxDigits, MaxWork: budget.MaxWork}, op)
+	return fromBigInt(x, Budget{MaxInputDigits: budget.MaxDigits, MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes, MaxWork: budget.MaxWork}, op)
 }
 
 func scanBigRat(r *big.Rat, budget Budget, op string) (Decimal, error) {
@@ -389,9 +409,9 @@ func scanBigRat(r *big.Rat, budget Budget, op string) (Decimal, error) {
 		return Decimal{}, newError(op, code)
 	}
 	if !admitted(budget.MaxInputBytes, (bn+7)/8+(bd+7)/8, true) {
-		return arithmeticFailure(op, ErrInsufficientStorage)
+		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
 	}
-	ab := limits{MaxDigits: budget.MaxDigits, MaxWork: budget.MaxWork}
+	ab := limits{MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes, MaxWork: budget.MaxWork}
 	v, _, err := fromRatContext(r, Context{}, ab, op) // precision 0: the exact quotient
 	if e, ok := err.(*Error); ok && e.Code == 0 && e.Condition == Inexact {
 		e.Remedy = scanRatRemedy

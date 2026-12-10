@@ -7,19 +7,19 @@ import (
 	"math/bits"
 )
 
-// AddWithContext applies an explicit arithmetic context to addition.
-func (d Decimal) AddWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.contextAddSub(other, ctx, "AddWithContext", false, true, nil)
+// Add returns a + b rounded once under c.
+func (c Context) Add(a, b Decimal) (Decimal, Conditions, error) {
+	return a.contextAddSub(b, c, "Context.Add", false, true, nil)
 }
 
-// SubWithContext applies an explicit arithmetic context to subtraction.
-func (d Decimal) SubWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.contextAddSub(other, ctx, "SubWithContext", true, true, nil)
+// Sub returns a - b rounded once under c.
+func (c Context) Sub(a, b Decimal) (Decimal, Conditions, error) {
+	return a.contextAddSub(b, c, "Context.Sub", true, true, nil)
 }
 
-// MulWithContext applies an explicit arithmetic context to multiplication.
-func (d Decimal) MulWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.contextMul(other, ctx, ctx.arith, "MulWithContext")
+// Mul returns a * b rounded once under c.
+func (c Context) Mul(a, b Decimal) (Decimal, Conditions, error) {
+	return a.contextMul(b, c, c.limits(), "Context.Mul")
 }
 
 // contextAddSub is the context Add/Sub kernel. Public entry points pass
@@ -31,14 +31,17 @@ func (d Decimal) MulWithContext(other Decimal, ctx Context) (Decimal, Conditions
 // the base charge B of the p > 0 plan, budgeted or not, so tests can pin the
 // work of unbudgeted calls without timing them; public entry points pass nil.
 func (d Decimal) contextAddSub(other Decimal, ctx Context, op string, subtract, reduce bool, charge *uint64) (Decimal, Conditions, error) {
-	budget := ctx.arith
+	budget := ctx.limits()
 	if ctx.precision == 0 {
 		result, err := d.addSub(other, budget, op, subtract)
 		return result, 0, err
 	}
-	if budget.admits(inlineResultDigits, inlineContextAddSubWork) && d.slow == nil && other.slow == nil {
+	if d.slow == nil && other.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		if exact, ok := inlineAddSub(d, other, subtract); ok {
 			if rounded, events, served := contextFinishInline(exact, ctx); served {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				if events == 0 {
 					return rounded, 0, nil
 				}
@@ -46,6 +49,9 @@ func (d Decimal) contextAddSub(other Decimal, ctx Context, op string, subtract, 
 			}
 		} else if sum, exponent, negative, ok := wideAddSub(d, other, subtract); ok {
 			if rounded, events, ok := contextRoundWide(sum, exponent, negative, ctx); ok {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		}
@@ -83,13 +89,13 @@ func (d Decimal) contextAddSubInline(other Decimal, ctx Context, op string, subt
 // contextAddSubGeneral is the planned, charged stream path of contextAddSub
 // at p > 0; it owns every budget charge and refusal.
 func (d Decimal) contextAddSubGeneral(other Decimal, ctx Context, op string, subtract, reduce bool, charge *uint64) (Decimal, Conditions, error) {
-	budget := ctx.arith
+	budget := ctx.limits()
 	p := contextPlan{a: coefficientViewOf(d), b: coefficientViewOf(other), ideal: int64(min(d.exponent(), other.exponent())), greaterA: true}
 	aZero, bZero := p.a.count == 0, p.b.count == 0
 	if aZero && bZero {
 		p.zero, p.base = true, 1
-		if !admitted(budget.MaxWork, 1, true) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, 1, true); err != nil {
+			return Decimal{}, 0, err
 		}
 		if charge != nil {
 			*charge = p.base
@@ -173,8 +179,8 @@ func (d Decimal) contextAddSubGeneral(other Decimal, ctx Context, op string, sub
 		p.base, valid = arithmeticAdd(inputs, planned)
 		p.groups = digitLimbs(planned)
 	}
-	if !admitted(budget.MaxWork, p.base, valid) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkWork(op, p.base, valid); err != nil {
+		return Decimal{}, 0, err
 	}
 	if charge != nil {
 		*charge = p.base
@@ -206,8 +212,8 @@ func (p *contextAddSubPlan) admit(a, b *addTerm, budget limits, pre uint64, op s
 		var valid bool
 		p.zero = true
 		p.base, valid = arithmeticAdd(pre, 1)
-		if !admitted(budget.MaxWork, p.base, valid) {
-			return newError(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, p.base, valid); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -234,8 +240,8 @@ func (p *contextAddSubPlan) admit(a, b *addTerm, budget limits, pre uint64, op s
 			p.negative = b.negative
 		}
 		p.base, valid = arithmeticAdd(pre, length)
-		if !admitted(budget.MaxWork, p.base, valid) {
-			return newError(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, p.base, valid); err != nil {
+			return err
 		}
 		p.groups = digitLimbs(length)
 		return nil
@@ -247,8 +253,8 @@ func (p *contextAddSubPlan) admit(a, b *addTerm, budget limits, pre uint64, op s
 		p.opposite = true
 		var valid2 bool
 		p.base, valid2 = arithmeticAdd(pre, inputs)
-		if !admitted(budget.MaxWork, p.base, valid1 && valid2) {
-			return newError(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, p.base, valid1 && valid2); err != nil {
+			return err
 		}
 		twice, valid3 := arithmeticMul(inputs, 2)
 		charge, valid4 := arithmeticAdd(twice, length)
@@ -264,8 +270,8 @@ func (p *contextAddSubPlan) admit(a, b *addTerm, budget limits, pre uint64, op s
 	charge, valid3 := arithmeticAdd(inputs, planned)
 	p.base, valid = arithmeticAdd(pre, charge)
 	p.groups = digitLimbs(planned)
-	if !admitted(budget.MaxWork, p.base, valid && valid1 && valid3) {
-		return newError(op, ErrInsufficientStorage)
+	if err := budget.checkWork(op, p.base, valid && valid1 && valid3); err != nil {
+		return err
 	}
 	return nil
 }
@@ -288,8 +294,8 @@ func (p *contextAddSubPlan) finish(a, b *addTerm, ctx Context, budget limits, op
 			plan.negative = b.negative
 		}
 		plan.base = p.full
-		if !admitted(budget.MaxWork, plan.base, p.fullValid) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, plan.base, p.fullValid); err != nil {
+			return Decimal{}, 0, err
 		}
 	}
 	return contextRun(plan, ctx, budget, op)
@@ -345,8 +351,8 @@ func contextMayReduce(dx uint64, ex int32, dy uint64, ey int32, p, etiny int64) 
 
 // contextFloor is Etiny under guards, and otherwise below every position.
 func contextFloor(ctx Context) int64 {
-	if ctx.guarded {
-		return int64(ctx.guards.Emin) - int64(ctx.precision) + 1
+	if ctx.guarded() {
+		return int64(ctx.emin) - int64(ctx.precision) + 1
 	}
 	return math.MinInt64
 }
@@ -431,8 +437,8 @@ func stickyRemoteShape(x, y Shape, precision uint32) (Shape, Shape) {
 // digits force the same rounding.
 func clampZeroShape(zero int32, nz Shape, ctx Context) int32 {
 	position := int64(nz.Exponent) + int64(nz.Digits) - int64(ctx.precision)
-	if ctx.guarded {
-		position = max(position, int64(ctx.guards.Emin)-int64(ctx.precision)+1)
+	if ctx.guarded() {
+		position = max(position, int64(ctx.emin)-int64(ctx.precision)+1)
 	}
 	return int32(max(int64(zero), min(int64(nz.Exponent), position-1)))
 }
@@ -515,8 +521,8 @@ func stickyRemoteSpan(x, y reduceSpan, precision uint32) (reduceSpan, reduceSpan
 // least digit count, the safe side of a bracket.
 func clampZeroSpan(zero int64, nz reduceSpan, ctx Context) int64 {
 	position := nz.exponent + int64(nz.lo) - int64(ctx.precision)
-	if ctx.guarded {
-		position = max(position, int64(ctx.guards.Emin)-int64(ctx.precision)+1)
+	if ctx.guarded() {
+		position = max(position, int64(ctx.emin)-int64(ctx.precision)+1)
 	}
 	return max(zero, min(nz.exponent, position-1))
 }
@@ -558,11 +564,11 @@ func contextExactFits(exact Decimal, ctx Context) bool {
 	if n > uint64(ctx.precision) {
 		return false
 	}
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return true
 	}
 	adjusted := int64(exact.exponent()) + int64(n) - 1
-	return adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax)
+	return adjusted >= int64(ctx.emin) && adjusted <= int64(ctx.emax)
 }
 
 // contextFinishInline returns exact as-is when it fits ctx (with events 0),
@@ -574,11 +580,11 @@ func contextFinishInline(exact Decimal, ctx Context) (rounded Decimal, events Co
 	}
 	n, p := inlineDigits(exact.words), uint64(ctx.precision)
 	if n <= p {
-		if !ctx.guarded {
+		if !ctx.guarded() {
 			return exact, 0, true
 		}
 		adjusted := int64(exact.exponent()) + int64(n) - 1
-		if adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax) {
+		if adjusted >= int64(ctx.emin) && adjusted <= int64(ctx.emax) {
 			return exact, 0, true
 		}
 		return Decimal{}, 0, false
@@ -605,7 +611,7 @@ func contextRoundInlineDigits(exact Decimal, n uint64, ctx Context) (rounded Dec
 	p := uint64(ctx.precision)
 	cut := n - p
 	target := int64(exact.exponent()) + int64(cut)
-	if target > math.MaxInt32 || ctx.guarded && int64(exact.exponent())+int64(n)-1 < int64(ctx.guards.Emin) {
+	if target > math.MaxInt32 || ctx.guarded() && int64(exact.exponent())+int64(n)-1 < int64(ctx.emin) {
 		return Decimal{}, 0, false
 	}
 	negative := exact.negative()
@@ -619,7 +625,7 @@ func contextRoundInlineDigits(exact Decimal, n uint64, ctx Context) (rounded Dec
 		}
 		rounded = inlineDecimal(pow10Wide[p-1], int32(target), negative)
 	}
-	if ctx.guarded && target+int64(p)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && target+int64(p)-1 > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	return rounded, events, true
@@ -678,7 +684,7 @@ func contextRoundWide(w wide256, exponent int64, negative bool, ctx Context) (ro
 	}
 	cut := n - p
 	target := exponent + int64(cut)
-	if target < math.MinInt32 || target > math.MaxInt32 || ctx.guarded && exponent+int64(n)-1 < int64(ctx.guards.Emin) {
+	if target < math.MinInt32 || target > math.MaxInt32 || ctx.guarded() && exponent+int64(n)-1 < int64(ctx.emin) {
 		return Decimal{}, 0, false
 	}
 	sticky := false
@@ -721,31 +727,14 @@ func contextRoundWide(w wide256, exponent int64, negative bool, ctx Context) (ro
 		}
 		q = pow10Wide[p-1]
 	}
-	if ctx.guarded && target+int64(p)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && target+int64(p)-1 > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	return inlineDecimal(q, int32(target), negative), events, true
 }
 
-// inlineMulAdmitted evaluates the Mul admissions of two inline operands
-// from their digit counts alone, as the general path does: the planned
-// da+db digits against the digit cap (the exact form), and the work
-// t(da)·t(db)+da+db, plus the finisher's 2N+1 with N ≤ da+db for the
-// context form at precision p > 0, whose result has N ≤ min(da+db, p)
-// digits.
-func inlineMulAdmitted(d, other Decimal, budget limits, precision uint64) bool {
-	da, db := inlineDigits(d.words), inlineDigits(other.words)
-	digits := da + db
-	work := digitLimbs(da)*digitLimbs(db) + digits
-	if precision != 0 {
-		digits = min(digits, precision)
-		work += 2*digits + 1
-	}
-	return budget.admits(digits, work)
-}
-
 // contextProductLimbs bounds the operands, in limbs taken together, whose
-// exact product MulWithContext builds on the stack and rounds once. Longer
+// exact product Context.Mul builds on the stack and rounds once. Longer
 // operands stream the product instead, so that no call holds more than its
 // result.
 const contextProductLimbs = 128
@@ -767,9 +756,12 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 	// underflow, can still publish a result. The finisher refuses the ones
 	// that cannot be stored.
 	e := int64(d.exponent()) + int64(other.exponent())
-	if !stream && d.slow == nil && other.slow == nil && (budget.MaxDigits|budget.MaxWork == 0 || inlineMulAdmitted(d, other, budget, uint64(ctx.precision))) {
+	if !stream && d.slow == nil && other.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		if exact, ok := inlineMul(d, other); ok {
 			if rounded, events, served := contextFinishInline(exact, ctx); served {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				if events == 0 {
 					return rounded, 0, nil
 				}
@@ -777,6 +769,9 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 			}
 		} else if !d.isZero() && !other.isZero() {
 			if rounded, events, ok := contextRoundWide(mulWide(d.words, other.words), e, d.negative() != other.negative(), ctx); ok {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		}
@@ -785,8 +780,8 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 	p := contextPlan{a: a, b: b, ideal: e, negative: d.negative() != other.negative(), mul: true}
 	if a.count == 0 || b.count == 0 {
 		p.zero, p.base = true, 1
-		if !admitted(budget.MaxWork, 1, true) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, 1, true); err != nil {
+			return Decimal{}, 0, err
 		}
 		return contextRun(p, ctx, budget, op)
 	}
@@ -800,8 +795,8 @@ func (d Decimal) contextMulPath(other Decimal, ctx Context, budget limits, op st
 		return contextFailure(op, ErrInsufficientStorage)
 	}
 	p.base, valid = mulWorkCharge(da, db, digits)
-	if !admitted(budget.MaxWork, p.base, valid) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkWork(op, p.base, valid); err != nil {
+		return Decimal{}, 0, err
 	}
 	p.groups, valid = arithmeticAdd(uint64(a.count), uint64(b.count))
 	if !valid {
@@ -822,8 +817,8 @@ func contextRunProduct(p *contextPlan, ctx *Context, budget limits, op string) (
 		return contextRun(*p, *ctx, budget, op)
 	}
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 	}
 	return finishContext(trimLimbs(stack[:p.groups]), divExactClass, p.ideal, etiny, p.ideal, p.negative, ctx, p.base, budget, op)
 }

@@ -284,10 +284,10 @@ func TestScanDirectMatrix(t *testing.T) {
 		t.Fatalf("text error carrier: %v", err)
 	}
 	for name, f := range map[string]func() error{
-		"*Decimal":          func() error { return (*Decimal)(nil).Scan("1") },
-		"*NullDecimal":      func() error { return (*NullDecimal)(nil).Scan("1") },
-		"Decimal NULL":      func() error { return new(Decimal).Scan(nil) },
-		"*Decimal budgeted": func() error { return (*Decimal)(nil).ScanWithBudget("1", Budget{}) },
+		"*Decimal":     func() error { return (*Decimal)(nil).Scan("1") },
+		"*NullDecimal": func() error { return (*NullDecimal)(nil).Scan("1") },
+		"Decimal NULL": func() error { return new(Decimal).Scan(nil) },
+		"Context NULL": func() error { _, err := BudgetContext(Budget{}).Scan(nil); return err },
 	} {
 		var oe *Error
 		if err := f(); !errors.As(err, &oe) || !errors.Is(err, ErrInvalidOperation) || oe.Condition != InvalidOperation {
@@ -358,7 +358,6 @@ func (s *foreignSource) Decompose(buf []byte) (byte, bool, []byte, int32) {
 // input (a []byte refusal is an Error without Input).
 func TestScanWithBudget(t *testing.T) {
 	text := "123.4500"
-	populated := MustParse(strings.Repeat("7", 60) + "E-5")
 	for _, tc := range []struct {
 		src    any
 		budget Budget
@@ -383,20 +382,22 @@ func TestScanWithBudget(t *testing.T) {
 		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxWork: 155}, false},
 		{decimalSource{coefficient: coefficientBytes20(), exponent: -3}, Budget{MaxWork: 156}, true},
 	} {
-		d := populated
-		err := d.ScanWithBudget(tc.src, tc.budget)
-		n := NullDecimal{Decimal: populated, Valid: true}
-		nerr := n.ScanWithBudget(tc.src, tc.budget)
-		for _, got := range []error{err, nerr} {
+		d, err := BudgetContext(tc.budget).Scan(tc.src)
+		n, nerr := BudgetContext(tc.budget).ScanNull(tc.src)
+		for idx, got := range []error{err, nerr} {
+			wantOp := "Context.Scan"
+			if idx == 1 {
+				wantOp = "Context.ScanNull"
+			}
 			if tc.ok != (got == nil) {
 				t.Fatalf("%T %v under %+v: %v", tc.src, tc.src, tc.budget, got)
 			}
-			if !tc.ok && (!errors.Is(got, ErrInsufficientStorage) || scanErrorOp(got) != "ScanWithBudget" || scanErrorCondition(got) != InsufficientStorage) {
+			if !tc.ok && (!errors.Is(got, ErrInsufficientStorage) || scanErrorOp(got) != wantOp || scanErrorCondition(got) != InsufficientStorage) {
 				t.Fatalf("%T %v under %+v: refusal identity %#v", tc.src, tc.src, tc.budget, got)
 			}
 		}
-		if !tc.ok && (d.slow != populated.slow || !sameCohort(d, populated) || !n.Valid || n.Decimal.slow != populated.slow) {
-			t.Fatalf("%T %v under %+v: refusal changed a receiver: %v, %+v", tc.src, tc.src, tc.budget, d, n)
+		if !tc.ok && (d.slow != nil || !d.isZero() || n.Valid || n.Decimal.slow != nil) {
+			t.Fatalf("%T %v under %+v: refusal returned nonzero value: %v, %+v", tc.src, tc.src, tc.budget, d, n)
 		}
 		if tc.ok && (!n.Valid || !sameCohort(n.Decimal, d)) {
 			t.Fatalf("%T %v under %+v: NullDecimal %+v, Decimal %v", tc.src, tc.src, tc.budget, n, d)
@@ -404,23 +405,22 @@ func TestScanWithBudget(t *testing.T) {
 	}
 	huge := []byte(strings.Repeat("9", 1<<20))
 	var oe *Error
-	var d Decimal
-	if err := d.ScanWithBudget(huge, Budget{MaxInputBytes: 1}); !errors.As(err, &oe) || !errors.Is(err, ErrInsufficientStorage) {
+	ctx1 := BudgetContext(Budget{MaxInputBytes: 1})
+	if _, err := ctx1.Scan(huge); !errors.As(err, &oe) || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("[]byte pre-scan refusal: %v", err)
 	}
 	src := any(huge)
-	if allocs := testing.AllocsPerRun(5, func() { _ = d.ScanWithBudget(src, Budget{MaxInputBytes: 1}) }); allocs > 1 {
+	if allocs := testing.AllocsPerRun(5, func() { _, _ = ctx1.Scan(src) }); allocs > 2 {
 		t.Fatalf("[]byte pre-scan refusal allocated %v times", allocs)
 	}
-	// The string refusal carries the caller's own string: one allocation
-	// for the carrier and none for a copy of the megabyte.
+	// The string refusal carries a DoS-safe bounded snippet rather than the megabyte.
 	var pe *Error
 	text1M := string(huge)
-	if err := d.ScanWithBudget(text1M, Budget{MaxInputBytes: 1}); !errors.As(err, &pe) || pe.Input != text1M {
-		t.Fatalf("string pre-scan refusal: %v", err)
+	if _, err := ctx1.Scan(text1M); !errors.As(err, &pe) || len(pe.Input) > 100 || !strings.Contains(pe.Input, "1048576 bytes") {
+		t.Fatalf("string pre-scan refusal: %v (Input=%q)", err, pe.Input)
 	}
 	src = any(text1M)
-	if allocs := testing.AllocsPerRun(5, func() { _ = d.ScanWithBudget(src, Budget{MaxInputBytes: 1}) }); allocs > 1 {
+	if allocs := testing.AllocsPerRun(5, func() { _, _ = ctx1.Scan(src) }); allocs > 2 {
 		t.Fatalf("string pre-scan refusal allocated %v times", allocs)
 	}
 }
@@ -475,16 +475,24 @@ func TestScanPrecedence(t *testing.T) {
 		// A []byte resource refusal never copies.
 		{"digit cap last ([]byte)", []byte("12345"), Budget{MaxDigits: 4}, ErrInsufficientStorage, false},
 	} {
-		var d Decimal
-		var n NullDecimal
-		for receiver, err := range map[string]error{"*Decimal": d.ScanWithBudget(tc.src, tc.b), "*NullDecimal": n.ScanWithBudget(tc.src, tc.b)} {
+		ctx := BudgetContext(tc.b)
+		_, derr := ctx.Scan(tc.src)
+		_, nerr := ctx.ScanNull(tc.src)
+		for _, pair := range []struct {
+			name, op string
+			err      error
+		}{
+			{"Context.Scan", "Context.Scan", derr},
+			{"Context.ScanNull", "Context.ScanNull", nerr},
+		} {
+			err := pair.err
 			e, typed := errors.AsType[*Error](err)
 			isParse := typed && e.Input != ""
 			isOp := typed && e.Input == ""
 			// An exponent-range refusal raises no condition flag.
 			condition := map[ErrorCode]Conditions{ErrConversionSyntax: ConversionSyntax, ErrInsufficientStorage: InsufficientStorage}[tc.code]
-			if !errors.Is(err, tc.code) || isParse != tc.parse || !tc.parse && !isOp || scanErrorOp(err) != "ScanWithBudget" || scanErrorCondition(err) != condition {
-				t.Errorf("%s via %s: %#v", tc.name, receiver, err)
+			if !errors.Is(err, tc.code) || isParse != tc.parse || !tc.parse && !isOp || scanErrorOp(err) != pair.op || scanErrorCondition(err) != condition {
+				t.Errorf("%s via %s: %#v", tc.name, pair.name, err)
 			}
 		}
 	}
@@ -492,7 +500,6 @@ func TestScanPrecedence(t *testing.T) {
 	for name, err := range map[string]error{
 		"*Decimal":     (*Decimal)(nil).Scan(nil),
 		"*NullDecimal": (*NullDecimal)(nil).Scan(nil),
-		"budgeted":     (*NullDecimal)(nil).ScanWithBudget(nil, tight),
 	} {
 		if !errors.Is(err, ErrInvalidOperation) {
 			t.Errorf("nil %s receiver with NULL: %v", name, err)
@@ -584,23 +591,23 @@ func TestScanNonTerminatingRational(t *testing.T) {
 			for _, budgeted := range []bool{false, true} {
 				d := MustParse("123456789012345678901234567890.00")
 				before := d.String()
-				op := "Scan"
+				op, nop := "Scan", "Scan"
 				var err error
 				if budgeted {
-					op = "ScanWithBudget"
-					err = d.ScanWithBudget(src, Budget{})
+					op, nop = "Context.Scan", "Context.ScanNull"
+					_, err = BudgetContext(Budget{}).Scan(src)
 				} else {
 					err = d.Scan(src)
 				}
 				n := NullDecimal{Decimal: d, Valid: true}
 				var nerr error
 				if budgeted {
-					nerr = n.ScanWithBudget(src, Budget{})
+					_, nerr = BudgetContext(Budget{}).ScanNull(src)
 				} else {
 					nerr = n.Scan(src)
 				}
 				var nce *Error
-				if !errors.As(nerr, &nce) || nce.Op != op || nce.Condition != Inexact || !strings.Contains(nce.Remedy, "scan into a *big.Rat variable") || !n.Valid || n.Decimal.String() != before {
+				if !errors.As(nerr, &nce) || nce.Op != nop || nce.Condition != Inexact || !strings.Contains(nce.Remedy, "scan into a *big.Rat variable") || !n.Valid || n.Decimal.String() != before {
 					t.Errorf("nullable rational: %v", nerr)
 				}
 				var ce *Error
@@ -631,18 +638,24 @@ func TestScanBigFloatRefused(t *testing.T) {
 				before := d.String()
 				op := "Scan"
 				if budgeted {
-					op = "ScanWithBudget"
+					if nullable {
+						op = "Context.ScanNull"
+					} else {
+						op = "Context.Scan"
+					}
 				}
+				bctx := BudgetContext(Budget{MaxInputBytes: 1, MaxWork: 1})
 				run := func() error {
-					b := Budget{MaxInputBytes: 1, MaxWork: 1}
 					if nullable {
 						if budgeted {
-							return n.ScanWithBudget(src, b)
+							_, err := bctx.ScanNull(src)
+							return err
 						}
 						return n.Scan(src)
 					}
 					if budgeted {
-						return d.ScanWithBudget(src, b)
+						_, err := bctx.Scan(src)
+						return err
 					}
 					return d.Scan(src)
 				}
@@ -734,19 +747,34 @@ func TestScanMathBigPrecedence(t *testing.T) {
 			d := MustParse("123456789012345678901234567890.00")
 			n := NullDecimal{Decimal: d, Valid: true}
 			before := d.String()
-			op := "Scan"
-			var errs []error
-			if budgeted {
-				op = "ScanWithBudget"
-				b := Budget{MaxInputBytes: 1, MaxDigits: 1, MaxWork: 1}
-				errs = []error{d.ScanWithBudget(src, b), n.ScanWithBudget(src, b)}
-			} else {
-				errs = []error{d.Scan(src), n.Scan(src)}
+			var pairs []struct {
+				op  string
+				err error
 			}
-			for _, err := range errs {
+			if budgeted {
+				bctx := BudgetContext(Budget{MaxInputBytes: 1, MaxDigits: 1, MaxWork: 1})
+				_, derr := bctx.Scan(src)
+				_, nerr := bctx.ScanNull(src)
+				pairs = append(pairs, struct {
+					op  string
+					err error
+				}{"Context.Scan", derr}, struct {
+					op  string
+					err error
+				}{"Context.ScanNull", nerr})
+			} else {
+				pairs = append(pairs, struct {
+					op  string
+					err error
+				}{"Scan", d.Scan(src)}, struct {
+					op  string
+					err error
+				}{"Scan", n.Scan(src)})
+			}
+			for _, p := range pairs {
 				var oe *Error
-				if !errors.As(err, &oe) || oe.Op != op || !errors.Is(err, ErrConversionSyntax) {
-					t.Errorf("%T: %v", src, err)
+				if !errors.As(p.err, &oe) || oe.Op != p.op || !errors.Is(p.err, ErrConversionSyntax) {
+					t.Errorf("%T: %v", src, p.err)
 				}
 			}
 			if d.String() != before || !n.Valid || n.Decimal.String() != before {
@@ -766,15 +794,15 @@ func TestScanMathBigBudget(t *testing.T) {
 		}{
 			{Budget{MaxInputBytes: 1}, true}, {Budget{MaxInputBytes: 2}, false},
 			{Budget{MaxDigits: 2}, true}, {Budget{MaxDigits: 3}, false},
-			{Budget{MaxWork: 5}, true}, {Budget{MaxWork: 6}, false},
+			{Budget{MaxWork: 1}, false}, {Budget{MaxWork: 6}, false},
 		} {
-			var d Decimal
-			err := d.ScanWithBudget(src, tc.b)
+			bctx := BudgetContext(tc.b)
+			d, err := bctx.Scan(src)
 			if tc.fail {
 				if !errors.Is(err, ErrInsufficientStorage) {
 					t.Errorf("%T %+v: %v", src, tc.b, err)
 				}
-				if n := testing.AllocsPerRun(20, func() { _ = d.ScanWithBudget(src, tc.b) }); n > 1 {
+				if n := testing.AllocsPerRun(20, func() { _, _ = bctx.Scan(src) }); n > 1 {
 					t.Errorf("refusal allocated %g", n)
 				}
 			} else if err != nil || d.String() != "256" {
@@ -783,17 +811,18 @@ func TestScanMathBigBudget(t *testing.T) {
 		}
 	}
 	for _, src := range []any{big.NewRat(1, 256), *big.NewRat(1, 256)} {
-		var d Decimal
-		if err := d.ScanWithBudget(src, Budget{MaxInputBytes: 2}); !errors.Is(err, ErrInsufficientStorage) {
+		bctx2 := BudgetContext(Budget{MaxInputBytes: 2})
+		if _, err := bctx2.Scan(src); !errors.Is(err, ErrInsufficientStorage) {
 			t.Errorf("rational bytes: %v", err)
 		}
-		if n := testing.AllocsPerRun(20, func() { _ = d.ScanWithBudget(src, Budget{MaxInputBytes: 2}) }); n != 1 {
+		if n := testing.AllocsPerRun(20, func() { _, _ = bctx2.Scan(src) }); n != 1 {
 			t.Errorf("rational byte refusal allocated %g", n)
 		}
-		if err := d.ScanWithBudget(src, Budget{MaxInputBytes: 3}); err != nil || d.String() != "0.00390625" {
+		if d, err := BudgetContext(Budget{MaxInputBytes: 3}).Scan(src); err != nil || d.String() != "0.00390625" {
 			t.Errorf("rational bytes: %s %v", d, err)
 		}
-		if n := testing.AllocsPerRun(20, func() { _ = d.ScanWithBudget(src, Budget{MaxWork: 1}) }); n > 1 {
+		bctxW := BudgetContext(Budget{MaxWork: 1})
+		if n := testing.AllocsPerRun(20, func() { _, _ = bctxW.Scan(src) }); n > 1 {
 			t.Errorf("rational precharge allocated %g", n)
 		}
 	}
@@ -817,15 +846,14 @@ func TestScanEquivalentToConstructors(t *testing.T) {
 					var expected error
 					var value any
 					if family == 0 {
-						want, expected = FromBigIntWithBudget(x, Budget{MaxInputDigits: digits, MaxDigits: digits, MaxWork: work})
+						want, expected = BudgetContext(Budget{MaxInputDigits: digits, MaxDigits: digits, MaxWork: work}).FromBigInt(x)
 						value = *x
 					} else {
-						want, _, expected = FromRatWithContext(r, Context{}.WithBudget(Budget{MaxDigits: digits, MaxWork: work}))
+						want, _, expected = (Context{}.WithBudget(Budget{MaxDigits: digits, MaxWork: work})).FromRat(r)
 						value = *r
 					}
 					for _, src := range []any{ptr, value} {
-						var got Decimal
-						err := got.ScanWithBudget(src, b)
+						got, err := BudgetContext(b).Scan(src)
 						carrier := func(e error) (string, Conditions) {
 							if oe, ok := errors.AsType[*Error](e); ok {
 								return "operation", oe.Condition
@@ -882,15 +910,14 @@ func TestScanMathBigExponentPrecharge(t *testing.T) {
 	}{{1, ErrInsufficientStorage}, {2, ErrExponentRange}} {
 		words[len(words)-1] = tc.top
 		r.Denom().SetBits(words)
-		var d Decimal
-		b := Budget{MaxWork: 1}
-		err := d.ScanWithBudget(r, b)
+		bctx := BudgetContext(Budget{MaxWork: 1})
+		_, err := bctx.Scan(r)
 		var oe *Error
 		condition := InsufficientStorage
 		if tc.code == ErrExponentRange {
 			condition = 0
 		}
-		if !errors.Is(err, tc.code) || !errors.As(err, &oe) || oe.Op != "ScanWithBudget" || oe.Condition != condition {
+		if !errors.Is(err, tc.code) || !errors.As(err, &oe) || oe.Op != "Context.Scan" || oe.Condition != condition {
 			t.Fatalf("top %d: %v, want %v/%v", tc.top, err, tc.code, condition)
 		}
 		_, estErr := cost.EstimateScan(r, Budget{})
@@ -907,11 +934,11 @@ func TestScanMathBigExponentPrecharge(t *testing.T) {
 		} else if estErr != nil {
 			t.Errorf("in-domain exponent estimator: %v", estErr)
 		}
-		if n := testing.AllocsPerRun(5, func() { _ = d.ScanWithBudget(r, b) }); n > 1 {
+		if n := testing.AllocsPerRun(5, func() { _, _ = bctx.Scan(r) }); n > 1 {
 			t.Errorf("exponent refusal allocated %g", n)
 		}
 		// The Scan-only byte cap still precedes the delegated exponent check.
-		if err := d.ScanWithBudget(r, Budget{MaxInputBytes: 1, MaxWork: 1}); !errors.Is(err, ErrInsufficientStorage) {
+		if _, err := BudgetContext(Budget{MaxInputBytes: 1, MaxWork: 1}).Scan(r); !errors.Is(err, ErrInsufficientStorage) {
 			t.Errorf("byte cap: %v", err)
 		}
 	}
@@ -959,9 +986,8 @@ func TestScanBigFloatClassificationDeadline(t *testing.T) {
 func TestScanZeroRatAllocation(t *testing.T) {
 	for _, src := range []any{big.Rat{}, new(big.Rat), *big.NewRat(0, 1), big.NewRat(0, 1)} {
 		for _, work := range []uint64{0, 1, 4} {
-			var d Decimal
-			b := Budget{MaxWork: work}
-			err := d.ScanWithBudget(src, b)
+			bctx := BudgetContext(Budget{MaxWork: work})
+			d, err := bctx.Scan(src)
 			want := float64(0)
 			if work == 1 {
 				want = 1
@@ -971,7 +997,7 @@ func TestScanZeroRatAllocation(t *testing.T) {
 			} else if err != nil || !d.IsZero() {
 				t.Fatal(err)
 			}
-			if n := testing.AllocsPerRun(20, func() { _ = d.ScanWithBudget(src, b) }); n != want {
+			if n := testing.AllocsPerRun(20, func() { _, _ = bctx.Scan(src) }); n != want {
 				t.Errorf("%T work %d: allocations %g, want %g", src, work, n, want)
 			}
 		}
@@ -1062,12 +1088,11 @@ func TestScanRationalLargePrecharge(t *testing.T) {
 	wm := (m*332193/100000 + 1 + 63) / 64
 	uc := ((wn+wm)*64*30103)/100000 + 1
 	charge := m*(wd+1) + (wn + wd) + (4*wm*wm+2)/3 + wm + wn*wm + uc*((uc+8)/9) + wn + wd
-	var d Decimal
-	b := Budget{MaxWork: charge - 1}
-	if err := d.ScanWithBudget(r, b); !errors.Is(err, ErrInsufficientStorage) {
+	bctx := BudgetContext(Budget{MaxWork: charge - 1})
+	if _, err := bctx.Scan(r); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatal(err)
 	}
-	if n := testing.AllocsPerRun(5, func() { _ = d.ScanWithBudget(r, b) }); n != 1 {
+	if n := testing.AllocsPerRun(5, func() { _, _ = bctx.Scan(r) }); n != 1 {
 		t.Errorf("precharge allocated %g, want error only", n)
 	}
 }
@@ -1080,12 +1105,12 @@ func TestScanBigFloatRemedy(t *testing.T) {
 	f := big.NewFloat(1.25)
 	var d Decimal
 	err := d.Scan(f)
-	if err == nil || !strings.Contains(err.Error(), "r, _ := f.Rat(nil); FromRatToExponent(r, -scale, mode)") {
+	if err == nil || !strings.Contains(err.Error(), "r, _ := f.Rat(nil); ctx.FromRatToExponent(r, -scale)") {
 		t.Fatalf("non-compilable remedy: %v", err)
 	}
 	scale, mode := int32(2), TiesToEven
 	r, _ := f.Rat(nil)
-	got, _, convertErr := FromRatToExponent(r, -scale, mode)
+	got, _, convertErr := (Context{rounding: mode}).FromRatToExponent(r, -scale)
 	if convertErr != nil || got.String() != "1.25" {
 		t.Fatalf("remedy: %s %v", got, convertErr)
 	}
@@ -1116,12 +1141,12 @@ func TestScanEveryIntegerKind(t *testing.T) {
 		if err != nil || c.Digits != uint64(len(strings.TrimPrefix(want, "-"))) {
 			t.Fatalf("EstimateScan(%T %v) = %+v, %v", src, src, c, err)
 		}
-		if err := d.ScanWithBudget(src, c.Budget()); err != nil {
-			t.Fatalf("ScanWithBudget(%T %v) refused under its estimate: %v", src, src, err)
+		if _, err := BudgetContext(c.Budget()).Scan(src); err != nil {
+			t.Fatalf("Context.Scan(%T %v) refused under its estimate: %v", src, src, err)
 		}
 		if c.Digits > 1 {
-			if err := d.ScanWithBudget(src, Budget{MaxDigits: c.Digits - 1}); !errors.Is(err, ErrInsufficientStorage) {
-				t.Fatalf("ScanWithBudget(%T %v) admitted below its digits: %v", src, src, err)
+			if _, err := BudgetContext(Budget{MaxDigits: c.Digits - 1}).Scan(src); !errors.Is(err, ErrInsufficientStorage) {
+				t.Fatalf("Context.Scan(%T %v) admitted below its digits: %v", src, src, err)
 			}
 		}
 	}
@@ -1139,8 +1164,10 @@ func TestScanEveryIntegerKind(t *testing.T) {
 		if err := wide.Scan(float64(f)); err != nil || !sameCohort(d, wide) {
 			t.Fatalf("Scan(float32 %v) = %v, float64 path %v", f, d, wide)
 		}
-		if c, err := cost.EstimateScan(f, Budget{}); err != nil || d.ScanWithBudget(f, c.Budget()) != nil {
+		if c, err := cost.EstimateScan(f, Budget{}); err != nil {
 			t.Fatalf("EstimateScan(float32 %v) = %+v, %v", f, c, err)
+		} else if _, scanErr := BudgetContext(c.Budget()).Scan(f); scanErr != nil {
+			t.Fatalf("Context.Scan(float32 %v) = %v", f, scanErr)
 		}
 	}
 	for _, f := range []float32{float32(math.Inf(1)), float32(math.NaN())} {

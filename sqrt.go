@@ -15,12 +15,12 @@ import (
 // input digits), never from an approximation. The context finisher then rounds
 // once in the context's mode.
 
-const sqrtRemedy = "non-terminating square root: supply a finite-precision context (SqrtWithContext)"
+const sqrtRemedy = "non-terminating square root: supply a finite-precision context (Context.Sqrt)"
 
 // Sqrt returns the exact square root at the ideal exponent ⌊e/2⌋: √4 is 2
 // and √0.25 is 0.5. A root that is not a finite decimal, such as √2,
 // returns a *Error with Condition Inexact and a remedy naming
-// SqrtWithContext, never a silently rounded value. A negative nonzero
+// Context.Sqrt, never a silently rounded value. A negative nonzero
 // operand returns ErrInvalidOperation; zero returns an unsigned zero at
 // ⌊e/2⌋.
 func (d Decimal) Sqrt() (Decimal, error) {
@@ -28,14 +28,14 @@ func (d Decimal) Sqrt() (Decimal, error) {
 	return result, err
 }
 
-// SqrtWithContext rounds the square root once to the context precision in
-// the context's mode, with guards and traps. An exact root keeps the
-// exponent nearest ⌊e/2⌋ that fits the precision; one that needs a higher
-// exponent reports Rounded but not Inexact, which Exact permits: √1E+10 at
-// precision 3 is 1.00E+5. A negative nonzero operand returns
-// ErrInvalidOperation in every mode. Context{} behaves as Sqrt.
-func (d Decimal) SqrtWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.sqrtContext(ctx, ctx.arith, "SqrtWithContext", nil)
+// Sqrt rounds the square root of d once to c's precision in c's mode, with
+// guards and traps. An exact root keeps the exponent nearest ⌊e/2⌋ that fits
+// the precision; one that needs a higher exponent reports Rounded but not
+// Inexact, which Exact permits: √1E+10 at precision 3 is 1.00E+5. A negative
+// nonzero operand returns ErrInvalidOperation in every mode. ExactContext
+// behaves as Decimal.Sqrt.
+func (c Context) Sqrt(d Decimal) (Decimal, Conditions, error) {
+	return d.sqrtContext(c, c.limits(), "Context.Sqrt", nil)
 }
 
 // sqrtCount records work units, the Newton iterations from the float seed
@@ -500,21 +500,12 @@ func (d Decimal) sqrtExactInline(ideal int32, budget limits) (root Decimal, exac
 // p+1-digit root stays below 10^38.
 const sqrtInlineMaxPrecision = 37
 
-// sqrtFinisherAdmitted reports whether budget certainly admits the rest of
-// sqrtContext's charges once its precharge is admitted: the finisher's
-// 2N+1 over the precharge at N = p, the most digits a context result has,
-// and p digits. A budget below that bound may still admit a shorter result.
-func sqrtFinisherAdmitted(budget limits, charge, precision uint64) bool {
-	work, ok := contextFinalCharge(charge, precision)
-	return ok && budget.admits(precision, work)
-}
-
 // sqrtContextInline is sqrtContext for a positive inline operand whose
 // scaled value N = C·10^k (k ≥ 0) has at most 76 digits: the exact integer
 // root of the 256-bit N and its class from the remainder N − r², as
 // sqrtDigits decides them, handed to the word finisher. ok is false for a
 // k < 0 plan and wherever the finisher defers.
-func (d Decimal) sqrtContextInline(ctx *Context, op string) (Decimal, Conditions, error, bool) {
+func (d Decimal) sqrtContextInline(ctx *Context, maxDigits uint64, op string) (Decimal, Conditions, error, bool) {
 	dx := inlineDigits(d.words)
 	tPrime, etiny := sqrtContextTarget(dx, d.exponent(), ctx)
 	k := int64(d.exponent()) - 2*tPrime
@@ -546,7 +537,7 @@ func (d Decimal) sqrtContextInline(ctx *Context, op string) (Decimal, Conditions
 	case rem[2]|rem[3] != 0 || inlineCompare(uint128{rem[0], rem[1]}, root) > 0:
 		class = divAbove
 	}
-	return finishContextInline(root, class, tPrime, etiny, int64(d.exponent()>>1), false, ctx, op)
+	return finishContextInline(root, class, tPrime, etiny, int64(d.exponent()>>1), false, ctx, maxDigits, op)
 }
 
 // sqrtWideRem returns r = ⌊√n⌋ and rem = n − r² for 0 < n < 2^253. The
@@ -663,8 +654,8 @@ func sqrtContextTarget(dx uint64, e int32, ctx *Context) (tPrime, etiny int64) {
 	precision := int64(ctx.precision)
 	sum := int64(dx) + int64(e) - 2*precision - 1
 	tPrime = sum >> 1 // floor division by 2
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 		tPrime = max(tPrime, etiny)
 	}
 	return tPrime, etiny
@@ -679,13 +670,16 @@ func (d Decimal) sqrtContext(ctx Context, budget limits, op string, c *sqrtCount
 	}
 	ideal := int64(d.exponent() >> 1)
 	if d.isZero() {
-		if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(1, 1, budget.MaxWork) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if !contextFinalWork(1, 1, budget.MaxWork) {
+			return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 		}
 		return zeroDecimal(int32(ideal)), 0, nil
 	}
-	if c == nil && budget == (limits{}) && d.slow == nil && ctx.precision <= sqrtInlineMaxPrecision {
-		if result, conditions, err, ok := d.sqrtContextInline(&ctx, op); ok {
+	if c == nil && d.slow == nil && ctx.precision <= sqrtInlineMaxPrecision && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		if result, conditions, err, ok := d.sqrtContextInline(&ctx, budget.MaxDigits, op); ok {
 			return result, conditions, err
 		}
 	}
@@ -693,15 +687,11 @@ func (d Decimal) sqrtContext(ctx Context, budget limits, op string, c *sqrtCount
 	dx, ok := arithmeticDigits(&v)
 	precision := uint64(ctx.precision)
 	charge, ok2 := sqrtCharge(dx, precision+1)
-	if !ok || !admitted(budget.MaxWork, charge, ok2) {
+	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
-	if c == nil && budget != (limits{}) && d.slow == nil && ctx.precision <= sqrtInlineMaxPrecision && ok2 && sqrtFinisherAdmitted(budget, charge, precision) {
-		// A budget that admits this precharge and the finisher at p digits
-		// is never refused below, so the word path serves the call.
-		if result, conditions, err, ok := d.sqrtContextInline(&ctx, op); ok {
-			return result, conditions, err
-		}
+	if err := budget.checkWork(op, charge, ok2); err != nil {
+		return Decimal{}, 0, err
 	}
 	tPrime, etiny := sqrtContextTarget(dx, d.exponent(), &ctx)
 	p := newSqrtPlan(dx, int64(d.exponent())-2*tPrime)
@@ -710,8 +700,14 @@ func (d Decimal) sqrtContext(ctx Context, budget limits, op string, c *sqrtCount
 	if p.s == 0 {
 		scratch = stack[:2] // an empty root and its carry limb
 	} else {
+		layout := newSqrtLayout(p.s, p.r)
+		if total, ok := layout.total(); ok && total > sqrtStackLimbs {
+			if err := budget.checkAlloc(op, total*4); err != nil {
+				return Decimal{}, 0, err
+			}
+		}
 		var admittedPlan bool
-		scratch, admittedPlan = sqrtScratch(&stack, newSqrtLayout(p.s, p.r), precision+1)
+		scratch, admittedPlan = sqrtScratch(&stack, layout, precision+1)
 		if !admittedPlan {
 			return contextFailure(op, ErrInsufficientStorage)
 		}

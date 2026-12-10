@@ -16,12 +16,12 @@ func (d Decimal) Quo(other Decimal) (Decimal, error) {
 	return d.intDivideBare(other, intDivQuo, limits{}, "Quo")
 }
 
-// QuoWithContext is Quo under a context: a finite precision p refuses a
-// quotient of more than p digits with ErrDivisionImpossible, and exponent
-// guards refuse an out-of-range result with ErrInvalidOperation. The
-// integer result never depends on the rounding mode.
-func (d Decimal) QuoWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivQuo, ctx, ctx.arith, "QuoWithContext", nil)
+// Quo returns the truncated integer quotient trunc(a/b) under c: a finite
+// precision p refuses a quotient of more than p digits with
+// ErrDivisionImpossible, and exponent guards refuse an out-of-range result
+// with ErrInvalidOperation.
+func (c Context) Quo(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivQuo, c, c.limits(), "Context.Quo", nil)
 }
 
 // Rem returns the exact remainder x − q·y of the truncated quotient at
@@ -32,11 +32,11 @@ func (d Decimal) Rem(other Decimal) (Decimal, error) {
 	return d.intDivideBare(other, intDivRem, limits{}, "Rem")
 }
 
-// RemWithContext is Rem under a context: a finite precision refuses a
-// truncated quotient of more than p digits with ErrDivisionImpossible, even
-// when the remainder is zero; the remainder itself is never rounded.
-func (d Decimal) RemWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivRem, ctx, ctx.arith, "RemWithContext", nil)
+// Rem returns the exact remainder a − trunc(a/b)·b under c: a finite precision
+// refuses a truncated quotient of more than p digits with ErrDivisionImpossible,
+// even when the remainder is zero; the remainder itself is never rounded.
+func (c Context) Rem(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivRem, c, c.limits(), "Context.Rem", nil)
 }
 
 // RemNear returns the exact x − n·y for the nearest integer n to x/y, a tie
@@ -46,11 +46,11 @@ func (d Decimal) RemNear(other Decimal) (Decimal, error) {
 	return d.intDivideBare(other, intDivRemNear, limits{}, "RemNear")
 }
 
-// RemNearWithContext is RemNear under a context. Its precision limits the
-// truncated quotient q, as for Rem; a nearest n of p+1 digits is not a
-// failure.
-func (d Decimal) RemNearWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivRemNear, ctx, ctx.arith, "RemNearWithContext", nil)
+// RemNear returns the exact a − nearestEven(a/b)·b under c. Its precision
+// limits the truncated quotient q, as for Rem; a nearest n of p+1 digits is
+// not a failure.
+func (c Context) RemNear(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivRemNear, c, c.limits(), "Context.RemNear", nil)
 }
 
 type intDivOp uint8
@@ -278,11 +278,11 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 		return Decimal{}, 0, divZero(d, name)
 	}
 	xZero := d.isZero()
-	if c == nil && d.slow == nil && other.slow == nil && !xZero {
-		// A budget is admitted by the bound of every inline call's charges,
-		// or else by the kernel's own charges for this one.
-		if result, events, ok := inlineIntDivide(d, other, op, &ctx); ok &&
-			(budget.admits(inlineResultDigits, inlineIntDivWork) || intDivInlineAdmitted(d, other, op, result, budget)) {
+	if c == nil && d.slow == nil && other.slow == nil && !xZero && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		if result, events, ok := inlineIntDivide(d, other, op, &ctx); ok {
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, 0, budgetError(name, AxisDigits, budget.MaxDigits)
+			}
 			return contextOutcome(result, events, ctx.traps, name)
 		}
 	}
@@ -293,8 +293,11 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	s.dy, _ = arithmeticDigits(&y)
 	// Stage 2: the classification precharge B, before reading a digit.
 	b, ok := intDivPrecharge(s.dx, s.dy, xZero)
-	if !ok || budget.MaxWork != 0 && b > budget.MaxWork {
+	if !ok {
 		return contextFailure(name, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(name, b, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	qZero, q := true, uint64(1)
 	if !xZero {
@@ -309,7 +312,7 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	if op == intDivQuo {
 		t = 0
 	}
-	if !intDivStoredRange(t, ctx) || ctx.guarded && op == intDivQuo && !qZero && int64(q)-1 > int64(ctx.guards.Emax) {
+	if !intDivStoredRange(t, ctx) || ctx.guarded() && op == intDivQuo && !qZero && int64(q)-1 > int64(ctx.emax) {
 		return contextFailure(name, ErrInvalidOperation)
 	}
 	// Stage 5: the path charge and the physical admission of the arena
@@ -321,16 +324,28 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 		plan = planIntDiv(op, s, qZero, q, c.forced())
 	}
 	bc, okBC := arithmeticAdd(b, plan.c)
-	if !plan.ok || !okBC || budget.MaxWork != 0 && bc > budget.MaxWork {
+	if !plan.ok || !okBC {
 		return contextFailure(name, ErrInsufficientStorage)
 	}
+	if err := budget.checkWork(name, bc, true); err != nil {
+		return Decimal{}, 0, err
+	}
 	if op == intDivQuo {
-		if w, ok := intDivWork(b, plan.c, plan.nEnv); !admitted(budget.MaxDigits, plan.nEnv, true) || !ok || !admitted(budget.MaxWork, w, true) {
-			return contextFailure(name, ErrInsufficientStorage)
+		if err := budget.checkDigits(name, plan.nEnv, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		w, ok := intDivWork(b, plan.c, plan.nEnv)
+		if err := budget.checkWork(name, w, ok); err != nil {
+			return Decimal{}, 0, err
 		}
 	}
 	if !divAdmitted(plan.arena, plan.nEnv) {
 		return contextFailure(name, ErrInsufficientStorage)
+	}
+	if plan.arena > divStackLimbs {
+		if err := budget.checkAlloc(name, plan.arena*4); err != nil {
+			return Decimal{}, 0, err
+		}
 	}
 	if c != nil {
 		c.taken = plan.path
@@ -359,19 +374,23 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 		r = modularResult(arena, op, &x, &y, s, d.negative(), c.pathCounter())
 	}
 	// Stage 6: a guarded remainder's adjusted exponent, once N is known.
-	if ctx.guarded && op != intDivQuo && !r.zero && t+int64(r.n)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && op != intDivQuo && !r.zero && t+int64(r.n)-1 > int64(ctx.emax) {
 		return contextFailure(name, ErrInvalidOperation)
 	}
 	// Stage 7: the remainders' final digit and work caps, before the result.
 	if op != intDivQuo {
-		if w, ok := intDivWork(b, plan.c, r.n); !admitted(budget.MaxDigits, r.n, true) || !ok || !admitted(budget.MaxWork, w, true) {
-			return contextFailure(name, ErrInsufficientStorage)
+		if err := budget.checkDigits(name, r.n, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		w, ok := intDivWork(b, plan.c, r.n)
+		if err := budget.checkWork(name, w, ok); err != nil {
+			return Decimal{}, 0, err
 		}
 	}
 	// Stage 8: publish; Subnormal alone, which a trap converts.
 	result := r.publish(d, &x, int32(t), c)
 	var events Conditions
-	if ctx.guarded && !r.zero && t+int64(r.n)-1 < int64(ctx.guards.Emin) {
+	if ctx.guarded() && !r.zero && t+int64(r.n)-1 < int64(ctx.emin) {
 		events = Subnormal
 	}
 	return contextOutcome(result, events, ctx.traps, name)
@@ -415,7 +434,7 @@ func inlineIntDivide(d, other Decimal, op intDivOp, ctx *Context) (Decimal, Cond
 		}
 		result = inlineDecimal(r, t, negative)
 	}
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return result, 0, true
 	}
 	if !intDivStoredRange(stored, *ctx) {
@@ -425,51 +444,14 @@ func inlineIntDivide(d, other Decimal, op intDivOp, ctx *Context) (Decimal, Cond
 		return result, 0, true
 	}
 	adjusted := stored + int64(inlineDigits(result.words)) - 1
-	if adjusted > int64(ctx.guards.Emax) {
+	if adjusted > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	var events Conditions
-	if adjusted < int64(ctx.guards.Emin) {
+	if adjusted < int64(ctx.emin) {
 		events = Subnormal
 	}
 	return result, events, true
-}
-
-// intDivInlineAdmitted reports whether budget admits intDivide's charges
-// for two nonzero inline operands whose result inlineIntDivide produced.
-// It prices the call as the kernel does: the precharge B, the planner's
-// path charge C and arena for the classifier's verdict (q = 0, or q's
-// digit count), and the final W = B + C + 2N + 1 over the N digits of the
-// result, which for Quo is the planner's envelope. W is at least B + C, so
-// the final cap implies the earlier ones. Quo's result is the quotient;
-// for a remainder the quotient is divided out again, from the operands
-// aligned as inlineIntDivide aligned them.
-//
-//go:noinline
-func intDivInlineAdmitted(d, other Decimal, op intDivOp, result Decimal, budget limits) bool {
-	s := intDivShape{dx: inlineDigits(d.words), dy: inlineDigits(other.words), ex: d.exponent(), ey: other.exponent()}
-	q := result.words
-	if op != intDivQuo {
-		t := min(s.ex, s.ey)
-		x, _ := inlineScale(d.words, uint64(int64(s.ex)-int64(t)))
-		y, _ := inlineScale(other.words, uint64(int64(s.ey)-int64(t)))
-		q, _ = inlineDivMod(x, y)
-	}
-	qZero, qDigits := q == (uint128{}), uint64(1)
-	if !qZero {
-		qDigits = inlineDigits(q)
-	}
-	b, okB := intDivPrecharge(s.dx, s.dy, false)
-	plan := planIntDiv(op, s, qZero, qDigits, intDivForceNone)
-	n := plan.nEnv
-	if op != intDivQuo {
-		n = 1
-		if !result.isZero() {
-			n = inlineDigits(result.words)
-		}
-	}
-	w, okW := intDivWork(b, plan.c, n)
-	return okB && plan.ok && okW && budget.admits(n, w) && divAdmitted(plan.arena, plan.nEnv)
 }
 
 // inlineDivMod is the truncated quotient and remainder of two-word
@@ -1052,9 +1034,9 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 
 // intDivStoredRange reports whether the stored exponent t fits the guards.
 func intDivStoredRange(t int64, ctx Context) bool {
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return true
 	}
-	etiny := int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
-	return t >= etiny && t <= int64(ctx.guards.Emax)
+	etiny := int64(ctx.emin) - (int64(ctx.precision) - 1)
+	return t >= etiny && t <= int64(ctx.emax)
 }

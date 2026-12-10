@@ -239,30 +239,23 @@ func FromFloat64Exact(f float64) (Decimal, error) {
 }
 
 // FromFloat64ToExponent rounds the exact value of a finite f once to the
-// given exponent under mode, the shape of SQL CAST(DOUBLE AS DECIMAL(p,s)):
-// FromFloat64ToExponent(2.675, -2, TiesToEven) is 2.67 because the double
-// lies below the tie. Results, Conditions and error identities equal
-// FromRatToExponent of the double's exact rational, except physical
-// admission, which is path-specific. The exact expansion (at most 767
-// digits) lives on the stack, so 1e-300 at exponent −2 is a 0.00 without
-// heap allocation, and results of at most 38 digits allocate nothing.
-func FromFloat64ToExponent(f float64, exponent int32, mode RoundingMode) (Decimal, Conditions, error) {
-	if d, events, ok := float64ToExponentInline(f, exponent, mode); ok {
-		return d, events, nil
+// given exponent under c's rounding mode, traps, and budget (without applying
+// c's precision or guards to the target).
+func (c Context) FromFloat64ToExponent(f float64, exponent int32) (Decimal, Conditions, error) {
+	budget := c.limits()
+	if budget.MaxWork == 0 || budget.MaxWork >= 1 {
+		if d, events, ok := float64ToExponentInline(f, exponent, c.rounding); ok {
+			if budget.MaxDigits != 0 && d.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, 0, budgetError("Context.FromFloat64ToExponent", AxisDigits, budget.MaxDigits)
+			}
+			return contextOutcome(d, events, c.traps, "Context.FromFloat64ToExponent")
+		}
 	}
-	return fromFloat64ToExponent(f, exponent, mode, limits{}, "FromFloat64ToExponent")
-}
-
-// FromFloat64ToExponentWithBudget is FromFloat64ToExponent with copied
-// quotas: the charge B is 87 work units per expansion pass plus one per
-// padded limb, the whole tariff is W = B + 2N + 1 for an N-digit result,
-// and MaxDigits caps N. Every quota is checked before the
-// result is allocated.
-func FromFloat64ToExponentWithBudget(f float64, exponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	if d, events, ok := float64ToExponentInline(f, exponent, mode); ok && float64ToExponentAdmitted(f, exponent, d, budgetArith(budget)) {
-		return d, events, nil
+	result, events, err := fromFloat64ToExponent(f, exponent, c.rounding, budget, "Context.FromFloat64ToExponent")
+	if err != nil {
+		return Decimal{}, 0, err
 	}
-	return fromFloat64ToExponent(f, exponent, mode, budgetArith(budget), "FromFloat64ToExponentWithBudget")
+	return contextOutcome(result, events, c.traps, "Context.FromFloat64ToExponent")
 }
 
 // float64ToExponentInline is the unbudgeted FromFloat64ToExponent of a
@@ -346,30 +339,6 @@ func float64ToExponentInline(f float64, target int32, mode RoundingMode) (Decima
 	return inlineDecimal(q, target, negative), events, true
 }
 
-// float64ToExponentAdmitted reports whether budget admits the general
-// path's conversion of a finite nonzero f whose result d the inline path
-// produced: the result's digit count N against MaxDigits, and the whole
-// tariff W = B + 2N + 1 against MaxWork, with B the expansion passes and
-// padded limbs fromFloat64ToExponent charges for f's exponent and the
-// target. Those are its final checks; the earlier ones compare B alone, and
-// for a padded value the same N and W, so a budget this admits is never
-// refused there, and one it does not admit is refused there.
-func float64ToExponentAdmitted(f float64, target int32, d Decimal, budget limits) bool {
-	if budget.MaxDigits|budget.MaxWork == 0 {
-		return true
-	}
-	_, _, e := binary64Parts(f)
-	var pad uint64
-	if x := min(e, 0); int64(target) < x {
-		pad = uint64(x - int64(target))
-	}
-	n := uint64(1)
-	if !d.isZero() {
-		n = inlineDigits(d.words)
-	}
-	return budget.admits(n, binary64Passes(e)*binary64Limbs+(pad+8)/9+2*n+1)
-}
-
 func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {
 	if mode > Exact {
 		return quantizeInvalidMode(op)
@@ -388,8 +357,11 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		pad = uint64(x - t)
 	}
 	charge, ok := arithmeticAdd(binary64Passes(e)*binary64Limbs, (pad+8)/9)
-	if !ok || budget.MaxWork != 0 && charge > budget.MaxWork {
+	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(op, charge, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	var buf [binary64Limbs]uint32
 	limbs, x, _ := expandDyadicPoint(&buf, m, e)
@@ -398,13 +370,16 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		return finishToExponent(r, class, t, 0, negative, mode, charge, budget, op)
 	}
 	digits, ok := arithmeticAdd(limbsDigits(limbs), pad)
-	if !ok || !admitted(budget.MaxDigits, digits, true) {
+	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkDigits(op, digits, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	// The padded value is exact, so its digit count is final: the whole
 	// tariff W = B + 2N + 1 is checked before any allocation.
 	if budget.MaxWork != 0 && !contextFinalWork(charge, digits, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	count := 1 + (digits-1)/9
 	var r []uint32
@@ -415,6 +390,9 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		twice, ok := arithmeticMul(digits, 2)
 		if !ok || !ratAdmitted(0, twice) {
 			return contextFailure(op, ErrInsufficientStorage)
+		}
+		if err := budget.checkAlloc(op, (count+1)*4); err != nil {
+			return Decimal{}, 0, err
 		}
 		r = make([]uint32, count, count+1)
 	}
@@ -429,59 +407,32 @@ func padLimbs(r, x []uint32, pad uint64) []uint32 {
 	return shiftLimbsLeft(r, copy(r, x), pad)
 }
 
-// FromFloat64WithContext rounds the exact value of a finite f once to the
-// context precision with its guards and traps: the IEEE 754 convertFormat
-// from binary64 to a decimal format such as Decimal64Context. Results,
-// Conditions and error identities equal FromRatWithContext of the double's
-// exact rational, except physical admission, which is path-specific. The
-// expansion is bounded by 767 digits, but a guarded overflow publishes the
-// context's largest value, whose p digits are bounded only by the precision;
-// a budget on the context caps them. Precision 0 converts exactly.
-func FromFloat64WithContext(f float64, ctx Context) (Decimal, Conditions, error) {
-	return fromFloat64Context(f, ctx, ctx.arith, "FromFloat64WithContext", false)
+// FromFloat64 rounds the exact value of a finite f once to c's precision with
+// c's mode, guards, traps, and budget: the IEEE 754 convertFormat from
+// binary64 to a decimal format such as Decimal64(). ExactContext (precision 0)
+// converts exactly.
+func (c Context) FromFloat64(f float64) (Decimal, Conditions, error) {
+	return fromFloat64Context(f, c, c.limits(), "Context.FromFloat64", false)
 }
 
 // float64ContextInlineShape reports whether the word division serves a
 // fraction ±m·2^e at the precision: a one-word denominator 2^−e, −63 ≤ e <
-// 0, and a finite precision the inline division kernel rounds to. An
-// integer's expansion is short, and stays with the exact expansion.
+// 0, and a finite precision the inline division kernel rounds to.
 func float64ContextInlineShape(e int64, precision uint32) bool {
 	return e < 0 && e >= -63 && precision != 0 && precision <= inlineDivMaxPrecision
 }
 
 // float64ContextInline is fromFloat64Context for a fraction ±m·2^e, m odd,
-// of float64ContextInlineShape, whose exact rational is the one-word m over
-// the one-word 2^−e. DivWithContext's inline kernel rounds that quotient at
-// ideal exponent 0, which is the exact expansion's finisher: a value that
-// fits the precision keeps the expansion's exponent e, since m·5^−e has no
-// trailing zero to strip, and a longer one is rounded once from the same
-// truncated quotient and class. A budget is admitted by the general path's
-// only checks, the result's N digits and W = B + 2N + 1 with B the
-// expansion passes of e, when the result carries no error. ok is false
-// wherever the kernel defers and for every other budget.
-//
-//go:noinline
+// of float64ContextInlineShape.
 func float64ContextInline(negative bool, m uint64, e int64, ctx *Context, budget limits, op string) (Decimal, Conditions, error, bool) {
-	result, conditions, err, ok := inlineDivContext(inlineDecimal(uint128{lo: m}, 0, negative), inlineDecimal(uint128{lo: 1 << uint(-e)}, 0, false), ctx, op)
-	if !ok {
+	if budget.MaxWork != 0 && budget.MaxWork < 1 {
 		return Decimal{}, 0, nil, false
 	}
-	if budget != (limits{}) {
-		digits := uint64(1)
-		if !result.isZero() {
-			digits = inlineDigits(result.words)
-		}
-		if err != nil || !budget.admits(digits, binary64Passes(e)*binary64Limbs+2*digits+1) {
-			return Decimal{}, 0, nil, false
-		}
-	}
-	return result, conditions, err, true
+	return inlineDivContext(inlineDecimal(uint128{lo: m}, 0, negative), inlineDecimal(uint128{lo: 1 << uint(-e)}, 0, false), ctx, budget.MaxDigits, op)
 }
 
-// fromFloat64Context is the FromFloat64WithContext kernel. Public entry
-// points pass expand=false. expand=true takes the exact expansion for
-// every value: only tests pass it, as the reference the word division is
-// pinned against.
+// fromFloat64Context is the Context.FromFloat64 kernel. Public entry points
+// pass expand=false.
 func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand bool) (Decimal, Conditions, error) {
 	if float64Nonfinite(f) {
 		return syntaxFailure(op)
@@ -504,8 +455,8 @@ func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand
 	}
 	precision := int64(ctx.precision)
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 	}
 	digits := int64(limbsDigits(limbs))
 	if digits <= precision {
@@ -513,7 +464,7 @@ func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand
 		return finishContext(limbs, divExactClass, x, etiny, 0, negative, &ctx, charge, budget, op)
 	}
 	tPrime := x + digits - precision
-	if ctx.guarded {
+	if ctx.guarded() {
 		tPrime = max(tPrime, etiny)
 	}
 	r, class := dropDigits(limbs, divExactClass, uint64(tPrime-x))
@@ -677,22 +628,20 @@ func (d Decimal) Float64() (float64, Conditions) {
 	return d.float64Rounded(TiesToEven)
 }
 
-// Float64Rounded returns the double selected from d by mode, with the
-// Conditions of Float64. Overflow follows IEEE 754 §7.4: TowardZero gives
-// ±MaxFloat64, TowardPositiveInfinity gives +Inf or −MaxFloat64,
-// TowardNegativeInfinity gives +MaxFloat64 or −Inf, and the nearest modes
-// and AwayFromZero give ±Inf. So TowardNegativeInfinity and
-// TowardPositiveInfinity always bracket d with adjacent doubles. Exact
-// returns the double only when it equals d, and otherwise a
-// *Error trapping Inexact.
-func (d Decimal) Float64Rounded(mode RoundingMode) (float64, Conditions, error) {
-	const op = "Float64Rounded"
-	if mode > Exact {
+// Float64 returns the float64 selected from d by c's rounding mode, with
+// Conditions and traps applied. Exact mode refuses an inexact conversion with
+// an *Error trapping Inexact.
+func (c Context) Float64(d Decimal) (float64, Conditions, error) {
+	const op = "Context.Float64"
+	if c.rounding > Exact {
 		return 0, 0, newError(op, ErrInvalidContext)
 	}
-	f, conditions := d.float64Rounded(mode)
-	if mode == Exact && conditions&Inexact != 0 {
+	f, conditions := d.float64Rounded(c.rounding)
+	if c.rounding == Exact && conditions&Inexact != 0 {
 		return 0, 0, conditionError(op, Inexact, "")
+	}
+	if trapped := conditions & c.traps; trapped != 0 {
+		return 0, conditions, conditionError(op, trapped, "")
 	}
 	return f, conditions, nil
 }
@@ -1065,7 +1014,7 @@ func (c *dyadicComparer) estimate() float64 {
 // than f. ±0 equals every zero, +Inf exceeds every Decimal and −Inf is
 // below every Decimal; NaN is unordered and returns ErrInvalidOperation.
 // The float nearest 0.1 exceeds the decimal 0.1.
-func (d Decimal) CompareFloat64(f float64) (int, error) {
+func CompareFloat64(d Decimal, f float64) (int, error) {
 	cmp, _, err := d.compareFloat64Work(f)
 	return cmp, err
 }

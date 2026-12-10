@@ -70,7 +70,7 @@ func BenchmarkFMAVsMulAdd(b *testing.B) {
 	}
 	for i, r := range rows {
 		got := r.run()
-		text, err := got.Text(0)
+		text, err := got.Text()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -87,10 +87,10 @@ func BenchmarkFMAVsMulAdd(b *testing.B) {
 	}
 }
 
-// fmaExact is the exact x·y + z, FMAWithContext at Context{}. There is no
+// fmaExact is the exact x·y + z, ExactContext().FMA. There is no
 // bare FMA method: it does not beat Mul then Add, which this benchmark
 // measures.
 func fmaExact(x, y, z decimal.Decimal) (decimal.Decimal, error) {
-	result, _, err := x.FMAWithContext(y, z, decimal.Context{})
+	result, _, err := decimal.ExactContext().FMA(x, y, z)
 	return result, err
 }

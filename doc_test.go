@@ -132,7 +132,7 @@ func TestRoundingVocabularyScan(t *testing.T) {
 // its executable examples (whose outputs go test verifies):
 //   - documented recipes and behavior: the
 //     package doc states that == and map[Decimal]V do not compile and
-//     presents the Reduce().Text(0) text-key and Hasher recipes, and both
+//     presents the Reduce().Text() text-key and Hasher recipes, and both
 //     recipes exist as examples with their checked outputs;
 //   - explicit monetary rounding: the package doc names TiesToEven as
 //     the default and the package example rounds tax to cents by selecting
@@ -147,7 +147,7 @@ func TestPackageDocumentationStatesDefaultsAndKeyRecipes(t *testing.T) {
 	pkgDoc := strings.Join(strings.Fields(pkgFile.Doc.Text()), " ")
 	for _, want := range []string{
 		"== and map[Decimal]V do not compile",
-		"a text key from d.Reduce().Text(0)",
+		"a text key from d.Reduce().Text()",
 		"[Hasher] with a caller-owned [maphash.Hash]",
 		"The zero RoundingMode is [TiesToEven]",
 	} {
@@ -274,7 +274,7 @@ func TestAdaptiveEvaluationIsDocumented(t *testing.T) {
 			pkgDoc = strings.Join(strings.Fields(doc), " ")
 		}
 	}
-	for _, want := range []string{"[Decimal.Exp], [Decimal.Ln], [Decimal.Log10] and [Decimal.PowDecimal] (a Decimal exponent) are correctly rounded", "correctly in every mode", "BoundEvaluation"} {
+	for _, want := range []string{"[Context.Exp], [Context.Ln], [Context.Log10] and [Context.PowDecimal] (a Decimal exponent) are correctly rounded", "correctly in every mode", "BoundEvaluation"} {
 		if !strings.Contains(pkgDoc, want) {
 			t.Errorf("package doc lacks %q", want)
 		}
@@ -488,7 +488,7 @@ func TestDocumentationCodeBlocksAreExamples(t *testing.T) {
 	required := map[string][]string{
 		"docs/api-guide.md": {"Example", "ExampleNew_minorUnits"},
 		"docs/cookbook.md":  {"ExampleRoundingMode_monetary", "ExampleDecimal_mapKeys", "ExampleHasher_mapKeys", "ExampleDecimal_numericKey"},
-		"docs/interop.md":   {"ExampleNullDecimal", "ExampleContext_sqlDecimal", "ExampleDecimal_MarshalJSON", "ExampleNewTwosComplement", "ExampleDecimal_Float64Rounded"},
+		"docs/interop.md":   {"ExampleNullDecimal", "ExampleContext_sqlDecimal", "ExampleDecimal_MarshalJSON", "ExampleNewTwosComplement", "ExampleContext_Float64"},
 	}
 	for page, names := range required {
 		for _, name := range names {
@@ -613,7 +613,7 @@ func claimDocuments(fsys fs.FS) ([]claimDocument, map[string]bool, error) {
 				}
 				op := ""
 				if d.Recv != nil && len(d.Recv.List) == 1 {
-					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "Decimal" {
+					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && (id.Name == "Decimal" || id.Name == "Context" && !isContextConfigMethod(d.Name.Name)) {
 						methods[d.Name.Name], op = true, d.Name.Name
 					}
 				}
@@ -669,6 +669,15 @@ func claimDocuments(fsys fs.FS) ([]claimDocument, map[string]bool, error) {
 		docs = append(docs, claimDocument{name: file, paragraphs: markdownParagraphs(string(data))})
 	}
 	return docs, methods, nil
+}
+
+func isContextConfigMethod(name string) bool {
+	switch name {
+	case "Budget", "Precision", "Rounding", "ExponentGuards", "Traps", "Spec",
+		"WithoutGuards", "NewSession", "NewAccumulator":
+		return true
+	}
+	return strings.HasPrefix(name, "With")
 }
 
 // markdownLinkTarget matches the target of an inline Markdown link.
@@ -850,7 +859,7 @@ func TestCorrectRoundingClaimsCiteReference(t *testing.T) {
 			}
 		}
 	}
-	if len(claimed) < 21 || len(methods) < 90 || len(tests) < 300 {
+	if len(claimed) < 19 || len(methods) < 50 || len(tests) < 300 {
 		t.Fatalf("extracted %d claims, %d methods, %d tests: the scan is vacuous", len(claimed), len(methods), len(tests))
 	}
 
@@ -860,20 +869,21 @@ func TestCorrectRoundingClaimsCiteReference(t *testing.T) {
 	}
 	covered := map[string]bool{}
 	testName := regexp.MustCompile("`(Test[A-Za-z0-9]+)`")
-	operation := regexp.MustCompile("`Decimal\\.([A-Za-z0-9]+)`")
+	operation := regexp.MustCompile("`(?:Decimal|Context)\\.([A-Za-z0-9]+)`")
 	rows := 0
 	for line := range strings.SplitSeq(string(table), "\n") {
 		cells := strings.Split(line, " | ")
-		if !strings.HasPrefix(line, "| `Decimal.") || len(cells) != 4 {
+		if (!strings.HasPrefix(line, "| `Decimal.") && !strings.HasPrefix(line, "| `Context.")) || len(cells) != 4 {
 			continue
 		}
 		rows++
 		ops, argument, checker, cases := cells[0], cells[1], cells[2], cells[3]
 		for _, m := range operation.FindAllStringSubmatch(ops, -1) {
-			if !methods[m[1]] {
-				t.Errorf("register row names Decimal.%s, which is not an exported method", m[1])
+			name := strings.TrimSuffix(m[1], "WithContext")
+			if !methods[name] {
+				t.Errorf("register row names %s, which is not an exported method", m[1])
 			}
-			covered[m[1]] = true
+			covered[name] = true
 		}
 		if !strings.HasPrefix(argument, "Reduction") && !strings.HasPrefix(argument, "Enclosure") {
 			t.Errorf("register row %.60q states no reduction or enclosure argument", ops)

@@ -46,14 +46,12 @@ func TestErrorCodeAndEnums(t *testing.T) {
 		t.Fatal("unknown ErrorCode message mismatch")
 	}
 
-	if cost.EvaluationUnits.String() != "EvaluationUnits" ||
-		cost.EvaluationCoefficientDigits.String() != "EvaluationCoefficientDigits" ||
-		cost.EvaluationResource(9).String() != "EvaluationResource(9)" {
-		t.Fatal("EvaluationResource.String mismatch")
-	}
-
 	if cost.AxisNone.String() != "None" ||
 		cost.AxisInputBytes.String() != "MaxInputBytes" ||
+		cost.AxisInputDigits.String() != "MaxInputDigits" ||
+		cost.AxisDigits.String() != "MaxDigits" ||
+		cost.AxisOutputBytes.String() != "MaxOutputBytes" ||
+		cost.AxisAllocBytes.String() != "MaxAllocBytes" ||
 		cost.AxisWork.String() != "MaxWork" ||
 		cost.BudgetAxis(99).String() != "BudgetAxis(99)" {
 		t.Fatal("BudgetAxis.String mismatch")

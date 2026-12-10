@@ -156,7 +156,7 @@ func TestEvaluationRefinesAmbiguousStages(t *testing.T) {
 	} {
 		x, _ := Parse(tc.x)
 		ev := newEvaluator(Budget{MaxWork: 1 << 26})
-		got, c, err := ev.exp(x, Decimal64Context(), "ExpWithContext")
+		got, c, err := ev.exp(x, Decimal64(), "Context.Exp")
 		if err != nil || got.String() != tc.want || c != tc.c {
 			t.Fatalf("exp(%s) = %s %v %v, want %s %v", tc.x, got, c, err, tc.want, tc.c)
 		}
@@ -174,7 +174,7 @@ func TestEvaluationRefinesAmbiguousStages(t *testing.T) {
 	} {
 		x, _ := Parse(tc.x)
 		ev := newEvaluator(Budget{})
-		got, c, err := ev.exp(x, mustContext(t, 1, TiesToEven), "ExpWithContext")
+		got, c, err := ev.exp(x, mustContext(t, 1, TiesToEven), "Context.Exp")
 		if err != nil || got.String() != tc.want || c&Inexact == 0 {
 			t.Fatalf("exp(%s) = %s %v %v, want %s", tc.x, got, c, err, tc.want)
 		}
@@ -199,47 +199,47 @@ func TestEvaluationBudgetBoundsWholeCall(t *testing.T) {
 		run  func(Budget) (Decimal, error)
 	}{
 		{"Exp p16", func(b Budget) (Decimal, error) {
-			r, _, err := New(15, -1).ExpWithContext(mustContext(t, 16, TiesToEven).WithBudget(b))
+			r, _, err := mustContext(t, 16, TiesToEven).WithBudget(b).Exp(New(15, -1))
 			return r, err
 		}},
 		{"Exp p120", func(b Budget) (Decimal, error) {
-			r, _, err := New(-37, -1).ExpWithContext(mustContext(t, 120, TowardZero).WithBudget(b))
+			r, _, err := mustContext(t, 120, TowardZero).WithBudget(b).Exp(New(-37, -1))
 			return r, err
 		}},
 		{"Exp 0", func(b Budget) (Decimal, error) {
-			res, _, resErr := Zero().ExpWithContext(Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Exp(Zero())
 			return res, resErr
 		}},
 		{"Ln near one", func(b Budget) (Decimal, error) {
-			r, _, err := near.LnWithContext(mustContext(t, 30, TiesToEven).WithBudget(b))
+			r, _, err := mustContext(t, 30, TiesToEven).WithBudget(b).Ln(near)
 			return r, err
 		}},
 		{"Log10", func(b Budget) (Decimal, error) {
-			r, _, err := New(3, 0).Log10WithContext(mustContext(t, 25, AwayFromZero).WithBudget(b))
+			r, _, err := mustContext(t, 25, AwayFromZero).WithBudget(b).Log10(New(3, 0))
 			return r, err
 		}},
 		{"Log10 exact", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(1, 40).Log10WithContext(Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Log10(New(1, 40))
 			return res, resErr
 		}},
 		{"Pow irrational", func(b Budget) (Decimal, error) {
-			r, _, err := two.PowDecimalWithContext(half, mustContext(t, 20, TiesToEven).WithBudget(b))
+			r, _, err := mustContext(t, 20, TiesToEven).WithBudget(b).PowDecimal(two, half)
 			return r, err
 		}},
 		{"Pow tie", func(b Budget) (Decimal, error) {
-			r, _, err := tie.PowDecimalWithContext(half, mustContext(t, 2, TiesToEven).WithBudget(b))
+			r, _, err := mustContext(t, 2, TiesToEven).WithBudget(b).PowDecimal(tie, half)
 			return r, err
 		}},
 		{"Pow exact bare", func(b Budget) (Decimal, error) {
-			res, _, resErr := tie.PowDecimalWithContext(half, Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).PowDecimal(tie, half)
 			return res, resErr
 		}},
 		{"Pow int32", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(123, -2).PowDecimalWithContext(New(7, 0), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).PowDecimal(New(123, -2), New(7, 0))
 			return res, resErr
 		}},
 		{"Exp refined", func(b Budget) (Decimal, error) {
-			r, _, err := refined.ExpWithContext(mustContext(t, 1, TiesToEven).WithBudget(b))
+			r, _, err := mustContext(t, 1, TiesToEven).WithBudget(b).Exp(refined)
 			return r, err
 		}},
 	}
@@ -289,7 +289,7 @@ func TestEvaluationBudgetBoundsWholeCall(t *testing.T) {
 				t.Fatalf("%s W=%d: allocated %d > bound %d", call.name, w, used, bound.HeapBytes)
 			}
 			var limit *Error
-			if w < minimal && (!errors.As(got, &limit) || limit.Resource == 0 || limit.Resource != EvaluationUnits || limit.Limit != w || !errors.Is(got, ErrInsufficientStorage)) {
+			if w < minimal && (!errors.As(got, &limit) || limit.Resource == 0 || limit.Resource != AxisWork || limit.Limit != w || !errors.Is(got, ErrInsufficientStorage)) {
 				t.Fatalf("%s W=%d: %v, want a unit refusal", call.name, w, got)
 			}
 			if w == minimal && got != nil {
@@ -305,20 +305,20 @@ func TestEvaluationDigitCapRefusal(t *testing.T) {
 	t.Parallel()
 	ctx := mustContext(t, 20, TiesToEven)
 	for _, run := range []func(Budget) error{
-		func(b Budget) error { _, _, err := New(2, 0).ExpWithContext(ctx.WithBudget(b)); return err },
-		func(b Budget) error { _, _, err := New(2, 0).LnWithContext(ctx.WithBudget(b)); return err },
-		func(b Budget) error { _, _, err := New(1, 25).Log10WithContext(Context{}.WithBudget(b)); return err },
+		func(b Budget) error { _, _, err := ctx.WithBudget(b).Exp(New(2, 0)); return err },
+		func(b Budget) error { _, _, err := ctx.WithBudget(b).Ln(New(2, 0)); return err },
+		func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Log10(New(1, 25)); return err },
 		func(b Budget) error {
-			_, _, err := New(4, 0).PowDecimalWithContext(New(25, 0), Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).PowDecimal(New(4, 0), New(25, 0))
 			return err
 		},
 		func(b Budget) error {
-			_, _, err := New(4, 0).PowDecimalWithContext(New(10000000000005, -1), Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).PowDecimal(New(4, 0), New(10000000000005, -1))
 			return err
 		},
 	} {
 		var limit *Error
-		if err := run(Budget{MaxDigits: 1}); !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != EvaluationCoefficientDigits || limit.Limit != 1 {
+		if err := run(Budget{MaxDigits: 1}); !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != AxisDigits || limit.Limit != 1 {
 			t.Fatalf("digit cap: %v", err)
 		}
 		// 4^(10^12+0.5) = 2^(2·10^12+1) needs about 6·10^11 digits.
@@ -335,9 +335,9 @@ func TestEvaluationFailureIdentities(t *testing.T) {
 	t.Parallel()
 	ev := newEvaluator(Budget{})
 	_ = ev.arena(math.MaxUint64 / 4)
-	_, _, err := ev.failure("ExpWithContext")
+	_, _, err := ev.failure("Context.Exp")
 	var op *Error
-	if !errors.As(err, &op) || op.Resource != 0 || !errors.Is(err, ErrInsufficientStorage) || op.Op != "ExpWithContext" {
+	if !errors.As(err, &op) || op.Resource != 0 || !errors.Is(err, ErrInsufficientStorage) || op.Op != "Context.Exp" {
 		t.Fatalf("physical refusal: %v", err)
 	}
 	var limit *Error
@@ -346,15 +346,15 @@ func TestEvaluationFailureIdentities(t *testing.T) {
 		b := Budget{MaxWork: 1}
 		switch i {
 		case 0:
-			_, _, err = New(2, 0).ExpWithContext(mustContext(t, 9, TiesToEven).WithBudget(b))
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Exp(New(2, 0))
 		case 1:
-			_, _, err = New(2, 0).LnWithContext(mustContext(t, 9, TiesToEven).WithBudget(b))
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Ln(New(2, 0))
 		case 2:
-			_, _, err = New(2, 0).Log10WithContext(mustContext(t, 9, TiesToEven).WithBudget(b))
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Log10(New(2, 0))
 		default:
-			_, _, err = New(2, 0).PowDecimalWithContext(New(5, -1), mustContext(t, 9, TiesToEven).WithBudget(b))
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).PowDecimal(New(2, 0), New(5, -1))
 		}
-		if !errors.As(err, &limit) || limit.Resource == 0 || limit.Op != fmt.Sprintf("%sWithContext", s) {
+		if !errors.As(err, &limit) || limit.Resource == 0 || limit.Op != fmt.Sprintf("Context.%s", s) {
 			t.Fatalf("%s: %v", s, err)
 		}
 	}
@@ -369,22 +369,22 @@ func TestEvaluationFinalizationOrder(t *testing.T) {
 	tiny := Budget{MaxWork: 1}
 	half, _ := Parse("0.5")
 	ctx := mustContext(t, 9, TiesToEven)
-	if _, _, err := New(-1, 0).LnWithContext(ctx.WithBudget(tiny)); !errors.Is(err, ErrInvalidOperation) {
+	if _, _, err := ctx.WithBudget(tiny).Ln(New(-1, 0)); !errors.Is(err, ErrInvalidOperation) {
 		t.Fatalf("Ln(-1): %v", err)
 	}
-	if _, _, err := Zero().PowDecimalWithContext(half.Neg(), ctx.WithBudget(tiny)); !errors.Is(err, ErrDivisionByZero) {
+	if _, _, err := ctx.WithBudget(tiny).PowDecimal(Zero(), half.Neg()); !errors.Is(err, ErrDivisionByZero) {
 		t.Fatalf("0^-0.5: %v", err)
 	}
 	// Integrality of y is a scan: a unit refusal may precede InvalidOperation.
 	var limit *Error
-	if _, _, err := New(-4, 0).PowDecimalWithContext(half, ctx.WithBudget(tiny)); !errors.As(err, &limit) || limit.Resource == 0 {
+	if _, _, err := ctx.WithBudget(tiny).PowDecimal(New(-4, 0), half); !errors.As(err, &limit) || limit.Resource == 0 {
 		t.Fatalf("(-4)^0.5 at W=1: %v", err)
 	}
-	if _, _, err := New(-4, 0).PowDecimalWithContext(half, ctx.WithBudget(Budget{MaxWork: 1 << 20})); !errors.Is(err, ErrInvalidOperation) {
+	if _, _, err := ctx.WithBudget(Budget{MaxWork: 1 << 20}).PowDecimal(New(-4, 0), half); !errors.Is(err, ErrInvalidOperation) {
 		t.Fatalf("(-4)^0.5: %v", err)
 	}
 	exact := mustContext(t, 9, Exact)
-	if _, _, err := New(2, 0).ExpWithContext(exact.WithBudget(tiny)); !errors.Is(err, ErrInexact) {
+	if _, _, err := exact.WithBudget(tiny).Exp(New(2, 0)); !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exp(2) Exact: %v", err)
 	}
 	trap, err := ctx.WithTraps(Inexact)
@@ -395,7 +395,7 @@ func TestEvaluationFinalizationOrder(t *testing.T) {
 	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var got Decimal
 	var c Conditions
-	used := coldAllocatedWithin(func() { got, c, err = New(2, 0).LnWithContext(trap.WithBudget(Budget{MaxWork: w})) }, bound.HeapBytes)
+	used := coldAllocatedWithin(func() { got, c, err = trap.WithBudget(Budget{MaxWork: w}).Ln(New(2, 0)) }, bound.HeapBytes)
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || got.String() != "0.693147181" || c != Rounded|Increased || used > bound.HeapBytes {
 		t.Fatalf("trapped Ln(2): %s %v %v, %d > %d", got, c, err, used, bound.HeapBytes)
@@ -413,11 +413,11 @@ func TestEvaluationEasyExactAtHugePrecision(t *testing.T) {
 		run  func() (Decimal, Conditions, error)
 		want string
 	}{
-		{"Exp(0)", func() (Decimal, Conditions, error) { return Zero().ExpWithContext(ctx) }, "1"},
-		{"Ln(1)", func() (Decimal, Conditions, error) { return One().LnWithContext(ctx) }, "0"},
-		{"Log10(1E+5)", func() (Decimal, Conditions, error) { return New(1, 5).Log10WithContext(ctx) }, "5"},
-		{"4^0.5", func() (Decimal, Conditions, error) { return New(4, 0).PowDecimalWithContext(half, ctx) }, "2"},
-		{"1^1E+300", func() (Decimal, Conditions, error) { return One().PowDecimalWithContext(New(1, 300), ctx) }, "1"},
+		{"Exp(0)", func() (Decimal, Conditions, error) { return ctx.Exp(Zero()) }, "1"},
+		{"Ln(1)", func() (Decimal, Conditions, error) { return ctx.Ln(One()) }, "0"},
+		{"Log10(1E+5)", func() (Decimal, Conditions, error) { return ctx.Log10(New(1, 5)) }, "5"},
+		{"4^0.5", func() (Decimal, Conditions, error) { return ctx.PowDecimal(New(4, 0), half) }, "2"},
+		{"1^1E+300", func() (Decimal, Conditions, error) { return ctx.PowDecimal(One(), New(1, 300)) }, "1"},
 	} {
 		var got Decimal
 		var c Conditions
@@ -442,12 +442,12 @@ func TestEvaluationLongScanExhaustsUnits(t *testing.T) {
 	w := uint64(20000)
 	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var limit *Error
-	used := coldAllocatedWithin(func() { _, _, err = x.LnWithContext(ctx.WithBudget(Budget{MaxWork: w})) }, bound.HeapBytes)
+	used := coldAllocatedWithin(func() { _, _, err = ctx.WithBudget(Budget{MaxWork: w}).Ln(x) }, bound.HeapBytes)
 	if !errors.As(err, &limit) || limit.Resource == 0 || used > bound.HeapBytes {
 		t.Fatalf("long scan: %v after %d > %d bytes", err, used, bound.HeapBytes)
 	}
 	ev := newEvaluator(Budget{})
-	got, c, err := ev.ln(x, ctx, false, "LnWithContext")
+	got, c, err := ev.ln(x, ctx, false, "Context.Ln")
 	if err != nil || got.String() != "1.2346E-100001" || c != Inexact|Rounded|Increased {
 		t.Fatalf("Ln(1+1.23456789E-100001) = %s %v %v", got, c, err)
 	}
@@ -471,27 +471,27 @@ func TestEvaluationAllocationInventory(t *testing.T) {
 	}{
 		{"Exp p16", 0, func() (uint64, error) {
 			ev := newEvaluator(Budget{})
-			_, _, err := ev.exp(New(15, -1), ctx16, "ExpWithContext")
+			_, _, err := ev.exp(New(15, -1), ctx16, "Context.Exp")
 			return ev.objects, err
 		}},
 		{"Exp p60", 1, func() (uint64, error) {
 			ev := newEvaluator(Budget{})
-			_, _, err := ev.exp(New(15, -1), ctx60, "ExpWithContext")
+			_, _, err := ev.exp(New(15, -1), ctx60, "Context.Exp")
 			return ev.objects, err
 		}},
 		{"Ln p16", 0, func() (uint64, error) {
 			ev := newEvaluator(Budget{})
-			_, _, err := ev.ln(New(2, 0), ctx16, false, "LnWithContext")
+			_, _, err := ev.ln(New(2, 0), ctx16, false, "Context.Ln")
 			return ev.objects, err
 		}},
 		{"Log10 p60", 1, func() (uint64, error) {
 			ev := newEvaluator(Budget{})
-			_, _, err := ev.ln(New(7, 0), ctx60, true, "Log10WithContext")
+			_, _, err := ev.ln(New(7, 0), ctx60, true, "Context.Log10")
 			return ev.objects, err
 		}},
 		{"Pow p16", 0, func() (uint64, error) {
 			ev := newEvaluator(Budget{})
-			_, _, err := ev.powDecimal(New(2, 0), half, ctx16, "PowDecimalWithContext")
+			_, _, err := ev.powDecimal(New(2, 0), half, ctx16, "Context.PowDecimal")
 			return ev.objects, err
 		}},
 		{"Pow exact", 0, func() (uint64, error) {
@@ -524,10 +524,10 @@ func TestEvaluationScanIsCharged(t *testing.T) {
 		t.Fatal(err)
 	}
 	var limit *Error
-	if _, _, err := x.Log10WithContext(Context{}.WithBudget(Budget{MaxWork: 90000})); !errors.As(err, &limit) || limit.Resource == 0 {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 90000})).Log10(x); !errors.As(err, &limit) || limit.Resource == 0 {
 		t.Fatalf("scan below quota: %v", err)
 	}
-	got, _, err := x.Log10WithContext(Context{}.WithBudget(Budget{MaxWork: 200000}))
+	got, _, err := (Context{}.WithBudget(Budget{MaxWork: 200000})).Log10(x)
 	if err != nil || got.String() != "100000" {
 		t.Fatalf("Log10(1E+100000) = %s %v", got, err)
 	}
@@ -542,12 +542,12 @@ func TestEvaluationStagesShareOneLedger(t *testing.T) {
 	half, _ := Parse("0.5")
 	for _, w := range []uint64{1 << 16, 1 << 18, 1 << 22} {
 		ev := newEvaluator(Budget{MaxWork: w})
-		_, _, err := ev.exp(x, mustContext(t, 1, TiesToEven), "ExpWithContext")
+		_, _, err := ev.exp(x, mustContext(t, 1, TiesToEven), "Context.Exp")
 		if ev.meter.spent > w || ev.meter.spent != w-ev.meter.remaining {
 			t.Fatalf("W=%d: spent %d, remaining %d (%v)", w, ev.meter.spent, ev.meter.remaining, err)
 		}
 		ev = newEvaluator(Budget{MaxWork: w})
-		_, _, err = ev.powDecimal(New(3, 0), half, mustContext(t, 30, TiesToEven), "PowDecimalWithContext")
+		_, _, err = ev.powDecimal(New(3, 0), half, mustContext(t, 30, TiesToEven), "Context.PowDecimal")
 		if ev.meter.spent > w || ev.meter.spent != w-ev.meter.remaining {
 			t.Fatalf("pow W=%d: spent %d, remaining %d (%v)", w, ev.meter.spent, ev.meter.remaining, err)
 		}

@@ -104,8 +104,8 @@ zeros is allowed and reported as `Rounded`.
 
 ## Errors and conditions
 
-No library operation panics on any input; `MustParse`, for literals, is
-the named exception. Failures are typed errors that wrap an `ErrorCode`
+No library operation panics on any input; `MustParse` and `MustNewContext`
+are the named exceptions. Failures are typed errors that wrap an `ErrorCode`
 for `errors.Is`. Events that do not abort, such as `Inexact` and
 `Rounded`, are returned with the result; nothing accumulates in a flag
 register or in package state. A context's traps turn a chosen condition
@@ -115,30 +115,34 @@ into an error, and domain violations are never silent.
   existing Go decimal libraries panic on inputs such as a zero divisor or
   an oversized exponent.
 - **Why not GDA status flags.** Sticky flags need mutable shared state,
-  which contradicts immutable values and concurrent use.
+  which contradicts immutable values and concurrent use. Callers who want
+  sticky conditions and a single end-of-formula error check opt into a
+  goroutine-local `Session` via `ctx.NewSession()`.
 
 ## Budgets: refuse before allocating
 
 Operations whose result or working storage can outgrow their inputs
-have budgeted forms (for text, `Text` with a byte limit beside `String`).
-A budget caps the digits and work units a call may use; size arithmetic,
+obey a `Budget` attached to a `Context` (`Context.WithBudget` or
+`BudgetContext`). A budget caps input bytes, input digits, result digits,
+output bytes, heap allocation bytes and work units; size arithmetic,
 addressability and the budget are checked before anything is allocated,
-and a refusal returns `ErrInsufficientStorage`. A zero budget field
-means no caller quota, not a global cap.
+and a refusal returns `ErrInsufficientStorage` with the exhausted axis in
+`Error.Resource`. A zero budget field means no caller quota, not a global
+cap.
 
-- **Why budgets are per call.** A global cap would be hidden state. The
-  budget travels in the call's `Context` for operations that round to a
-  precision, because `Context{}` already means exact and a second budgeted
-  form per operation would only default an argument; it never changes a
-  numeric result. Operations with a fixed target or no rounding take it as
-  a parameter.
-- **One budget type.** `Budget` names the axes of `Cost`
+- **Why budgets are per call on `Context`.** A global cap would be hidden
+  state, and proliferating parallel `…WithBudget` variants would double
+  the API surface. Every configurable or budgeted operation runs on
+  `Context`, where `ExactContext()` (the zero `Context{}`) is exact and
+  `BudgetContext(b)` adds a budget without changing numeric results.
+- **One budget type.** `Budget` names the six axes of `Cost`
   (`MaxInputBytes`, `MaxInputDigits`, `MaxDigits`, `MaxOutputBytes`,
-  `MaxWork`); each family reads its own axes and ignores the rest, and
-  `Cost.Budget()` builds one that admits the estimated call.
-- **Why the budget is predictable.** `Shape` and the `Estimate` functions
-  compute a call's `Cost` from operand shapes before the call, and a
-  budget built from that cost always admits it.
+  `MaxAllocBytes`, `MaxWork`); each family reads its own axes and ignores
+  the rest, and `Cost.Budget()` builds one that admits the estimated call.
+- **Why the budget is predictable.** `ShapeOf` and the `core/cost`
+  `Estimate` functions compute a call's `Cost` from operand shapes and
+  `ctx.Spec()` before the call, and a budget built from that cost always
+  admits it.
 - **Why finite-precision calls stay bounded.** Their work does not grow
   with quantities the result does not need: context `Add` and `Sub`
   reduce an operand that lies wholly below the rounding position to one
@@ -146,22 +150,23 @@ means no caller quota, not a global cap.
   exponent gap.
 - **Adaptive evaluation charges its own units.** The adaptive functions
   (`Exp`, `Ln`, `Log10`, `PowDecimal` and the trigonometric and hyperbolic
-  functions) read `MaxDigits` and `MaxWork` from the context's
-  `Budget` in evaluation units charged before each stage.
+  functions) read `MaxDigits`, `MaxAllocBytes` and `MaxWork` from the
+  context's `Budget` in evaluation units charged before each stage.
 
 ## Correct rounding through certified enclosures
 
-`Decimal.Sqrt`, `Decimal.Pow`, `Decimal.Exp`, `Decimal.Ln`,
-`Decimal.Log10`, `Decimal.PowDecimal` and the trigonometric and hyperbolic
-functions are correctly rounded in every mode under a finite context: the
-exact result, rounded once. A square root is decided exactly from the
-integer root and its remainder. An integer power is bracketed between
-powers truncated down and up at a working width that doubles until the
-bracket decides the rounding; at the bracket's bound the exact path
-decides. The other functions compute directed lower and upper bounds with
-analytic tails, raise the working precision until the bounds decide the
-rounding, and decide exact results separately. Each claim, with its
-argument, checker test and named oracle cases, is listed in the
+`Decimal.Sqrt`, `Decimal.Pow`, `Context.Sqrt`, `Context.Pow`,
+`Context.Exp`, `Context.Ln`, `Context.Log10`, `Context.PowDecimal` and
+the trigonometric and hyperbolic functions on `Context` are correctly
+rounded in every mode under a finite context: the exact result, rounded
+once. A square root is decided exactly from the integer root and its
+remainder. An integer power is bracketed between powers truncated down and
+up at a working width that doubles until the bracket decides the rounding;
+at the bracket's bound the exact path decides. The other functions compute
+directed lower and upper bounds with analytic tails, raise the working
+precision until the bounds decide the rounding, and decide exact results
+separately. Each claim, with its argument, checker test and named oracle
+cases, is listed in the
 [correct-rounding reference](reference/correct-rounding.md).
 
 - **Why not an error bound.** A result that may be off by a unit in the
@@ -171,34 +176,41 @@ argument, checker test and named oracle cases, is listed in the
   preparatory work nor the constants, reductions and retries. A separate
   quota, the evaluation budget, bounds the attempt honestly: the call
   succeeds or refuses within it.
-- **Why the bare forms refuse.** Without a context there is no precision
-  to round to, so `Exp`, `Sqrt` and the rest return the exact value or an
+- **Why exact forms refuse.** Without a finite precision there is no
+  precision to round to, so `Decimal.Sqrt`, `Decimal.Pow` and the
+  transcendental methods under `ExactContext` return the exact value or an
   error.
 
 ## API shape
 
 - **Immutable values with value receivers.** Every arithmetic method
-  returns a new value, and values are safe to share between goroutines.
-  The decoding methods (`Scan`, `UnmarshalText` and peers) replace their
-  receiver only on success.
+  returns a new value, and `Decimal` and `Context` values are safe to share
+  between goroutines. The decoding methods (`Scan`, `Compose`,
+  `UnmarshalText`, `UnmarshalJSON`) replace their receiver only on success.
 - **The signature tells you whether a call can round.** Operations fall
-  into four families: selections that cannot grow or fail (`Neg`, `Max`),
-  exact-or-error operations that return `(Decimal, error)` (`Add`, `Div`),
-  and instructed and context operations that return
-  `(Decimal, Conditions, error)` (`Quantize`; `AddWithContext`). No bare
-  form rounds silently: bare arithmetic is exact or returns an error, and
-  the bare conversions that must round (`Float64`, `Fixed`, `Scientific`)
-  document the rounding, with `Float64` also returning `Conditions`.
-- **Budgets travel with the call.** As described in
-  [Budgets](#budgets-refuse-before-allocating), context-based operations
-  carry their `Budget` on `Context`, fixed-target and non-rounding
-  operations provide `…WithBudget` forms, `Text` takes a byte limit, and
-  display methods take a `Budget` in `DisplayOptions`.
-- **A usable zero value.** `var d decimal.Decimal` is 0.
+  into four families: selections that cannot grow or fail (`Neg`, `Max`,
+  `Clamp`), exact-or-error operations on `Decimal` that return
+  `(Decimal, error)` (`Add`, `Div`), instructed rounding on `Decimal`
+  (`Quantize`, `Round`), and `Context` operations that return
+  `(Decimal, Conditions, error)` (`ctx.Add`, `ctx.Div`, `ctx.Exp`, …). No
+  bare form rounds silently: bare arithmetic is exact or returns an error,
+  and the bare display and float conversions that must round (`Float64`,
+  `Fixed`, `Scientific`) document the rounding, with `Float64` also
+  returning `Conditions`.
+- **Context-first configuration and budgets.** Precision, rounding mode,
+  exponent guards, traps and `Budget` all travel together on a compact
+  (24-byte) `Context`, keeping `Decimal` slim and avoiding combinatorial
+  `…WithContext` / `…WithBudget` / `…WithOptions` explosions.
+- **A usable zero value.** `var d decimal.Decimal` is 0, and
+  `var ctx decimal.Context` is `ExactContext()`.
 - **Why not a pointer carrier with a separate context (apd) or `math/big`
   style receivers.** Mutable receivers bring aliasing hazards back.
-- **No iterators.** The API has no `iter.Seq` surfaces: a single-pass
-  sequence cannot keep `SumWithBudget`'s refusal before allocation.
+- **Streaming accumulation via `Accumulator`.** `Sum` and `Context.Sum`
+  take slices so `ShapeOfSum` and `core/cost.EstimateSum` can check budgets
+  before allocation. For streaming inputs (`iter.Seq[Decimal]`),
+  `Accumulator` (`Add`, `AddMul`, `AddSeq`) keeps inline sums in a
+  zero-allocation 256-bit register and enforces `Context.Budget`
+  incrementally before growing slow-path buffers.
 
 ## Interoperation at the boundary
 

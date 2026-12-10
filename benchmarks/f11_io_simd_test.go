@@ -30,7 +30,7 @@ func TestF11IOSIMDOracle(t *testing.T) {
 }
 
 // BenchmarkF11IOSIMD measures 20-38d inline Parse/UnmarshalJSON/Scan, financial-scale
-// AppendText, slow Fixed/Scientific, Decimal.Format, FromFloat64WithContext, and
+// AppendText, slow Fixed/Scientific, Decimal.Format, Context.FromFloat64, and
 // digit-scan sweeps across 6B..64KB for string and []byte.
 func BenchmarkF11IOSIMD(b *testing.B) {
 	workloads.BenchDecimalF11IOSIMD(b)

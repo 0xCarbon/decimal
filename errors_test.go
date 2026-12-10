@@ -176,8 +176,8 @@ func TestConditionsDirectionAccessor(t *testing.T) {
 // still undeclared.
 func TestConditionsStringNamesDirection(t *testing.T) {
 	t.Parallel()
-	if Increased != Underflow<<1 || Decreased != Underflow<<2 || Clamped != 1 || Underflow != 1<<12 {
-		t.Fatalf("condition bit values moved: Clamped %#x Underflow %#x Increased %#x Decreased %#x", uint32(Clamped), uint32(Underflow), uint32(Increased), uint32(Decreased))
+	if Increased != Underflow<<1 || Decreased != Underflow<<2 || ConversionSyntax != 1 || Underflow != 1<<11 {
+		t.Fatalf("condition bit values moved: ConversionSyntax %#x Underflow %#x Increased %#x Decreased %#x", uint32(ConversionSyntax), uint32(Underflow), uint32(Increased), uint32(Decreased))
 	}
 	for _, tc := range []struct {
 		conditions Conditions
@@ -189,8 +189,8 @@ func TestConditionsStringNamesDirection(t *testing.T) {
 		{Overflow | Inexact | Rounded | Increased, "Inexact|Overflow|Rounded|Increased"},
 		{Subnormal | Underflow | Inexact | Rounded | Increased, "Inexact|Rounded|Subnormal|Underflow|Increased"},
 		{Increased | Decreased, "Increased|Decreased"},
-		{Decreased << 1, "Conditions(0x8000)"},
-		{Decreased | Decreased<<1, "Decreased|Conditions(0x8000)"},
+		{Decreased << 1, "Conditions(0x4000)"},
+		{Decreased | Decreased<<1, "Decreased|Conditions(0x4000)"},
 	} {
 		if got := tc.conditions.String(); got != tc.want {
 			t.Errorf("String(%#x) = %q, want %q", uint32(tc.conditions), got, tc.want)
@@ -201,17 +201,17 @@ func TestConditionsStringNamesDirection(t *testing.T) {
 // TestEvaluationErrorIdentities checks the supplied-limit versus physical
 // refusal distinction and the one-outer-object error envelope.
 func TestEvaluationErrorIdentities(t *testing.T) {
-	for _, axis := range []EvaluationResource{EvaluationUnits, EvaluationCoefficientDigits} {
-		err := evaluationFailure("PowDecimalWithContext", evaluationStatus{code: ErrInsufficientStorage, resource: axis, limit: 19})
+	for _, axis := range []BudgetAxis{AxisWork, AxisDigits} {
+		err := evaluationFailure("Context.PowDecimal", evaluationStatus{code: ErrInsufficientStorage, resource: axis, limit: 19})
 		var limit *Error
-		if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &limit) || limit.Resource == 0 || limit.Op != "PowDecimalWithContext" || limit.Condition != InsufficientStorage || limit.Resource != axis || limit.Limit != 19 {
+		if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &limit) || limit.Resource == 0 || limit.Op != "Context.PowDecimal" || limit.Condition != InsufficientStorage || limit.Resource != axis || limit.Limit != 19 {
 			t.Fatalf("wrong quota identity: %#v", err)
 		}
 		if errors.Is(err, ErrInexact) || err.Error() == "" {
 			t.Fatalf("invalid quota text/condition: %v", err)
 		}
 	}
-	err := evaluationFailure("LnWithContext", evaluationStatus{code: ErrInsufficientStorage})
+	err := evaluationFailure("Context.Ln", evaluationStatus{code: ErrInsufficientStorage})
 	var op *Error
 	if !errors.As(err, &op) || op.Resource != 0 || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("physical refusal mislabeled: %v", err)
@@ -221,7 +221,7 @@ func TestEvaluationErrorIdentities(t *testing.T) {
 	}
 	var sink error
 	if n := testing.AllocsPerRun(100, func() {
-		sink = evaluationFailure("ExpWithContext", evaluationStatus{code: ErrInsufficientStorage, resource: EvaluationUnits, limit: 1})
+		sink = evaluationFailure("Context.Exp", evaluationStatus{code: ErrInsufficientStorage, resource: AxisWork, limit: 1})
 	}); n != 1 {
 		t.Fatalf("outer quota error objects=%g", n)
 	}

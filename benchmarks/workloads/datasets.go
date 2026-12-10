@@ -338,7 +338,7 @@ func F10QuoRemPairs(wide bool) [][2]string {
 	return out
 }
 
-// F10MulContextPair returns a deterministic pair of digits-long operands for wide MulWithContext.
+// F10MulContextPair returns a deterministic pair of digits-long operands for wide Context.Mul.
 func F10MulContextPair(digits int) (string, string) {
 	r := rand.New(rand.NewSource(PortfolioSeed + int64(digits)*31))
 	x := RandNonzeroDigits(r, digits)

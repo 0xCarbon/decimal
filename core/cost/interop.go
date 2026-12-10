@@ -986,8 +986,10 @@ func EstimateEngineering(x Shape) (Cost, error) {
 
 // --- Text / JSON / SQL Scan parsing ---
 
+// textErrorBytes bounds the heap allocation of a DoS-safe parse error whose
+// captured input snippet is capped to at most 64 bytes plus length suffix.
 func textErrorBytes(t *costTally, n uint64) uint64 {
-	return t.add(allocBound(t, errorBytes), allocBound(t, n))
+	return t.add(allocBound(t, errorBytes), allocBound(t, min(n, 128)))
 }
 
 func textCap(digits, limit uint64) uint64 {

@@ -51,7 +51,7 @@ returns a diagnostic, not a number, when the text cannot be produced:
 ```go
 entries := make(map[string]int)
 for i, value := range []decimal.Decimal{decimal.MustParse("1.2300"), decimal.MustParse("1.23")} {
-	key, err := value.Reduce().Text(0)
+	key, err := value.Reduce().Text()
 	if err != nil {
 		panic(err) // handle refusal before inserting or querying a key
 	}

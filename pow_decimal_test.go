@@ -42,7 +42,7 @@ func TestPowDecimalMatchesOracleInEveryMode(t *testing.T) {
 		}
 		p := uint32(1 + rng.IntN(40))
 		mode := inexactModes[i%len(inexactModes)]
-		got, c, err := x.PowDecimalWithContext(y, mustContext(t, p, mode))
+		got, c, err := mustContext(t, p, mode).PowDecimal(x, y)
 		if err == nil && c&Inexact == 0 {
 			continue // an exact power; the exact controls cover those
 		}
@@ -68,7 +68,7 @@ func TestPowDecimalExactCohortsAndTies(t *testing.T) {
 	} {
 		x, _ := Parse(tc.x)
 		y, _ := Parse(tc.y)
-		got, err := x.PowDecimal(y)
+		got, _, err := ExactContext().PowDecimal(x, y)
 		if err != nil || got.String() != tc.want {
 			t.Fatalf("%s^%s = %s %v, want %s", tc.x, tc.y, got, err, tc.want)
 		}
@@ -91,20 +91,20 @@ func TestPowDecimalExactCohortsAndTies(t *testing.T) {
 	} {
 		// A finite quota turns a skipped exact filter into a refusal
 		// instead of endless refinement around the midpoint.
-		got, c, err := x.PowDecimalWithContext(y, mustContext(t, 2, tc.mode).WithBudget(Budget{MaxWork: 1 << 24}))
+		got, c, err := mustContext(t, 2, tc.mode).WithBudget(Budget{MaxWork: 1 << 24}).PowDecimal(x, y)
 		if err != nil || got.String() != tc.want || c != tc.c {
 			t.Fatalf("2.25 %v = %s %v %v", tc.mode, got, c, err)
 		}
 	}
-	if _, _, err := x.PowDecimalWithContext(y, mustContext(t, 2, Exact)); !errors.Is(err, ErrInexact) {
+	if _, _, err := mustContext(t, 2, Exact).PowDecimal(x, y); !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exact tie: %v", err)
 	}
-	got, c, err := x.PowDecimalWithContext(y, mustContext(t, 3, Exact))
+	got, c, err := mustContext(t, 3, Exact).PowDecimal(x, y)
 	if err != nil || got.String() != "2.25" || c != 0 {
 		t.Fatalf("Exact fit: %s %v %v", got, c, err)
 	}
 	// 4^0.5 at precision 5 is exactly 2, without GDA's forced Inexact.
-	got, c, err = New(4, 0).PowDecimalWithContext(y, mustContext(t, 5, TiesToEven))
+	got, c, err = mustContext(t, 5, TiesToEven).PowDecimal(New(4, 0), y)
 	if err != nil || got.String() != "2" || c != 0 {
 		t.Fatalf("4^0.5 context: %s %v %v", got, c, err)
 	}
@@ -112,23 +112,23 @@ func TestPowDecimalExactCohortsAndTies(t *testing.T) {
 	x, _ = Parse("2.25")
 	y, _ = Parse("-0.5")
 	var ce *Error
-	if _, err := x.PowDecimal(y); !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Remedy != powDecimalRemedy {
+	if _, _, err := ExactContext().PowDecimal(x, y); !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Remedy != powDecimalRemedy {
 		t.Fatalf("2/3 bare: %v", err)
 	}
-	if _, _, err := x.PowDecimalWithContext(y, mustContext(t, 9, Exact)); !errors.Is(err, ErrInexact) {
+	if _, _, err := mustContext(t, 9, Exact).PowDecimal(x, y); !errors.Is(err, ErrInexact) {
 		t.Fatalf("2/3 Exact: %v", err)
 	}
-	got, c, err = x.PowDecimalWithContext(y, mustContext(t, 5, TiesToEven))
+	got, c, err = mustContext(t, 5, TiesToEven).PowDecimal(x, y)
 	if err != nil || got.String() != "0.66667" || c != Inexact|Rounded|Increased {
 		t.Fatalf("2/3 context: %s %v %v", got, c, err)
 	}
 	// Cohort zeros restore toward an integral cohort only as far as fit.
-	got, c, err = New(1, 0).PowDecimalWithContext(New(1, 12), mustContext(t, 4, TiesToEven))
+	got, c, err = mustContext(t, 4, TiesToEven).PowDecimal(New(1, 0), New(1, 12))
 	if err != nil || got.String() != "1" || c != 0 {
 		t.Fatalf("1^1E12: %s %v %v", got, c, err)
 	}
 	one, _ := Parse("1.0")
-	got, c, err = one.PowDecimalWithContext(New(1, 12), mustContext(t, 4, TiesToEven))
+	got, c, err = mustContext(t, 4, TiesToEven).PowDecimal(one, New(1, 12))
 	if err != nil || got.String() != "1.000" || c != Rounded {
 		t.Fatalf("1.0^1E12: %s %v %v", got, c, err)
 	}
@@ -148,7 +148,7 @@ func TestPowDecimalDomains(t *testing.T) {
 		{New(0, 3), New(-1, 12), ErrDivisionByZero},
 		{New(0, 3), New(1, 12), ErrExponentRange},
 	} {
-		_, _, err := tc.x.PowDecimalWithContext(tc.y, mustContext(t, 5, TiesToEven).WithBudget(Budget{}))
+		_, _, err := mustContext(t, 5, TiesToEven).WithBudget(Budget{}).PowDecimal(tc.x, tc.y)
 		if !errors.Is(err, tc.err) {
 			t.Fatalf("%s^%s: %v, want %v", tc.x, tc.y, err, tc.err)
 		}
@@ -159,7 +159,7 @@ func TestPowDecimalDomains(t *testing.T) {
 		want string
 	}{{"4294967297", "-2"}, {"4294967296", "2"}, {"1E+10", "2"}, {"12345678901234567891", "-2"}} {
 		y, _ := Parse(tc.y)
-		got, c, err := New(-2, 0).PowDecimalWithContext(y, Decimal64Context())
+		got, c, err := Decimal64().PowDecimal(New(-2, 0), y)
 		if err != nil || c&Overflow == 0 || got.negative() != (tc.want[0] == '-') {
 			t.Fatalf("(-2)^%s: %s %v %v", tc.y, got, c, err)
 		}
@@ -189,7 +189,7 @@ func TestPowDecimalCompactExtremes(t *testing.T) {
 		{New(1, -2147483648), tiny, "1.000000000000000", Inexact | Rounded | Increased, nil},
 		{near, New(1, 10), "1.969972612930461E+434", Inexact | Rounded | Increased, nil},
 	} {
-		got, c, err := tc.x.PowDecimalWithContext(tc.y, ctx)
+		got, c, err := ctx.PowDecimal(tc.x, tc.y)
 		if tc.err != nil {
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("%s^%s: %s %v %v, want %v", tc.x, tc.y, got, c, err, tc.err)
@@ -200,12 +200,12 @@ func TestPowDecimalCompactExtremes(t *testing.T) {
 			t.Fatalf("%s^%s = %s %v %v, want %s %v", tc.x, tc.y, got, c, err, tc.want, tc.c)
 		}
 	}
-	d64 := Decimal64Context()
-	got, c, err := New(10, 0).PowDecimalWithContext(huge, d64)
+	d64 := Decimal64()
+	got, c, err := d64.PowDecimal(New(10, 0), huge)
 	if err != nil || got.String() != "9.999999999999999E+384" || c != Overflow|Inexact|Rounded|Decreased {
 		t.Fatalf("10^huge guarded: %s %v %v", got, c, err)
 	}
-	got, c, err = New(10, 0).PowDecimalWithContext(huge.Neg(), d64)
+	got, c, err = d64.PowDecimal(New(10, 0), huge.Neg())
 	if err != nil || !got.isZero() || c != Subnormal|Underflow|Inexact|Rounded|Decreased {
 		t.Fatalf("10^-huge guarded: %s %v %v", got, c, err)
 	}
@@ -216,7 +216,7 @@ func TestPowDecimalCompactExtremes(t *testing.T) {
 func TestPowDecimalMatchesPowOnInt32(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 5))
-	ctxs := []Context{{}, mustContext(t, 5, TiesToEven), mustContext(t, 3, Exact), mustContext(t, 12, TowardPositiveInfinity), Decimal32Context()}
+	ctxs := []Context{{}, mustContext(t, 5, TiesToEven), mustContext(t, 3, Exact), mustContext(t, 12, TowardPositiveInfinity), Decimal32()}
 	for i := range 2000 {
 		x := New(rng.Int64N(2001)-1000, int32(rng.IntN(9)-4))
 		n := int32(rng.IntN(25) - 12)
@@ -227,8 +227,8 @@ func TestPowDecimalMatchesPowOnInt32(t *testing.T) {
 		// The exponent as a Decimal with random trailing-zero cohorts.
 		yz := rng.IntN(3)
 		y := New(int64(n)*[]int64{1, 10, 100}[yz], -int32(yz))
-		want, wc, werr := x.PowWithContext(n, ctx)
-		got, gc, gerr := x.PowDecimalWithContext(y, ctx)
+		want, wc, werr := ctx.Pow(x, n)
+		got, gc, gerr := ctx.PowDecimal(x, y)
 		if (werr == nil) != (gerr == nil) || werr != nil && werr.Error() != "" && !sameErrorIdentity(werr, gerr) {
 			t.Fatalf("%s^%d %v: error %v, want %v", x, n, ctx, gerr, werr)
 		}
@@ -253,33 +253,33 @@ func sameErrorIdentity(want, got error) bool {
 // MaxInt32 keeps only the coefficient zeros it needs.
 func TestAdaptiveExactShortcutsFinalize(t *testing.T) {
 	t.Parallel()
-	below, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -10, Emax: -1}, 0)
+	below, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: -1}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, c, err := Zero().ExpWithContext(below)
+	got, c, err := below.Exp(Zero())
 	if err != nil || got.String() != "0.999" || c != Overflow|Inexact|Rounded|Decreased {
 		t.Fatalf("Exp(0) under Emax −1: %s %v %v", got, c, err)
 	}
-	got, c, err = New(1, 123456).Log10WithContext(mustContext(t, 3, TiesToEven))
+	got, c, err = mustContext(t, 3, TiesToEven).Log10(New(1, 123456))
 	if err != nil || got.String() != "1.23E+5" || c != Inexact|Rounded|Decreased {
 		t.Fatalf("Log10 beyond precision: %s %v %v", got, c, err)
 	}
 	// (10^1431655766)^1.5 = 10^2147483649 = 100E+2147483647.
 	x, y := New(1, 1431655766), New(15, -1)
-	got, err = x.PowDecimal(y)
+	got, _, err = ExactContext().PowDecimal(x, y)
 	if err != nil || got.String() != "1.00E+2147483649" || got.Exponent() != 2147483647 {
 		t.Fatalf("bare padded cohort: %s %v", got, err)
 	}
-	got, c, err = x.PowDecimalWithContext(y, mustContext(t, 3, Exact))
+	got, c, err = mustContext(t, 3, Exact).PowDecimal(x, y)
 	if err != nil || got.String() != "1.00E+2147483649" || c != 0 {
 		t.Fatalf("p=3 padded cohort: %s %v %v", got, c, err)
 	}
-	if _, _, err = x.PowDecimalWithContext(y, mustContext(t, 2, TiesToEven)); !errors.Is(err, ErrExponentRange) {
+	if _, _, err = mustContext(t, 2, TiesToEven).PowDecimal(x, y); !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("p=2 unrepresentable: %v", err)
 	}
 	var limit *Error
-	if _, _, err = x.PowDecimalWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 2})); !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != EvaluationCoefficientDigits {
+	if _, _, err = (Context{}.WithBudget(Budget{MaxDigits: 2})).PowDecimal(x, y); !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != AxisDigits {
 		t.Fatalf("cohort zeros bypassed the digit cap: %v", err)
 	}
 }
@@ -295,8 +295,8 @@ func TestPowDecimalDigitCapAndCohortRefusals(t *testing.T) {
 		{New(10, 0), New(100000000, 0)},  // int32 exponent through Pow
 	} {
 		var err error
-		used := coldAllocatedWithin(func() { _, _, err = tc.x.PowDecimalWithContext(tc.y, Context{}.WithBudget(Budget{MaxDigits: 5})) }, 1024)
-		if !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != EvaluationCoefficientDigits || used > 1024 {
+		used := coldAllocatedWithin(func() { _, _, err = (Context{}.WithBudget(Budget{MaxDigits: 5})).PowDecimal(tc.x, tc.y) }, 1024)
+		if !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != AxisDigits || used > 1024 {
 			t.Fatalf("%s^%s cap 5: %v after %d bytes", tc.x, tc.y, err, used)
 		}
 	}
@@ -306,7 +306,7 @@ func TestPowDecimalDigitCapAndCohortRefusals(t *testing.T) {
 		t.Fatal("3^1E12 has 4.77E11 digits")
 	}
 	for _, x := range []Decimal{New(10, 0), New(20, 0)} {
-		if _, err := x.PowDecimal(New(1, 19)); !errors.Is(err, ErrInsufficientStorage) {
+		if _, _, err := ExactContext().PowDecimal(x, New(1, 19)); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("%s^1E19: %v", x, err)
 		}
 	}
@@ -320,36 +320,36 @@ func TestPowDecimalMinInt32Cohort(t *testing.T) {
 	const want = "1E-2147483648"
 	for _, y := range []string{"2147483648", "2147483648.000", "2.147483648E+9"} {
 		exponent := MustParse(y)
-		got, err := MustParse("0.1").PowDecimal(exponent)
+		got, _, err := ExactContext().PowDecimal(MustParse("0.1"), exponent)
 		if err != nil || got.String() != want {
 			t.Fatalf("PowDecimal(0.1, %s) = %v, %v; want %s", y, got, err, want)
 		}
 		for _, p := range []uint32{1, 7, 16, 34} {
-			got, conditions, err := MustParse("0.1").PowDecimalWithContext(exponent, mustContext(t, p, TiesToEven))
+			got, conditions, err := mustContext(t, p, TiesToEven).PowDecimal(MustParse("0.1"), exponent)
 			if err != nil || got.String() != want || conditions != 0 {
-				t.Fatalf("PowDecimalWithContext(0.1, %s) at precision %d = %v %v, %v; want %s", y, p, got, conditions, err, want)
+				t.Fatalf("Context.PowDecimal(0.1, %s) at precision %d = %v %v, %v; want %s", y, p, got, conditions, err, want)
 			}
 		}
-		if got, err := MustParse("-0.1").PowDecimal(exponent); err != nil || got.String() != want {
+		if got, _, err := ExactContext().PowDecimal(MustParse("-0.1"), exponent); err != nil || got.String() != want {
 			t.Fatalf("PowDecimal(-0.1, %s) = %v, %v; want %s", y, got, err, want)
 		}
-		zero, err := MustParse("0E-1").PowDecimal(exponent)
+		zero, _, err := ExactContext().PowDecimal(MustParse("0E-1"), exponent)
 		if err != nil || !zero.IsZero() || zero.Exponent() != math.MinInt32 {
 			t.Fatalf("PowDecimal(0E-1, %s) = %v, %v; want 0E-2147483648", y, zero, err)
 		}
 	}
 	// The same value through an int32 exponent, and the neighbors that do leave the range.
 	for _, c := range [][2]string{{"10", "-2147483648"}, {"0.01", "1073741824"}, {"1E-1073741824", "2"}} {
-		if got, err := MustParse(c[0]).PowDecimal(MustParse(c[1])); err != nil || got.String() != want {
+		if got, _, err := ExactContext().PowDecimal(MustParse(c[0]), MustParse(c[1])); err != nil || got.String() != want {
 			t.Fatalf("PowDecimal(%s, %s) = %v, %v; want %s", c[0], c[1], got, err, want)
 		}
 	}
 	for _, c := range [][2]string{{"0.1", "2147483649"}, {"0.01", "2147483648"}, {"1E+1", "2147483648"}, {"0E-1", "2147483649"}, {"0E+1", "2147483648"}} {
-		if got, err := MustParse(c[0]).PowDecimal(MustParse(c[1])); !errors.Is(err, ErrExponentRange) {
+		if got, _, err := ExactContext().PowDecimal(MustParse(c[0]), MustParse(c[1])); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("PowDecimal(%s, %s) = %v, %v; want the exponent-range refusal", c[0], c[1], got, err)
 		}
 	}
-	if zero, err := MustParse("0E-1").PowDecimal(MustParse("2147483647")); err != nil || zero.Exponent() != -2147483647 {
+	if zero, _, err := ExactContext().PowDecimal(MustParse("0E-1"), MustParse("2147483647")); err != nil || zero.Exponent() != -2147483647 {
 		t.Fatalf("PowDecimal(0E-1, 2147483647) = %v, %v", zero, err)
 	}
 }

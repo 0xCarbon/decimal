@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 func TestParseCohortAndEffectiveExponent(t *testing.T) {
@@ -96,7 +98,7 @@ func TestParseErrorsAndPrecedence(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := ParseWithContext(tc.input, Context{}.WithBudget(tc.budget))
+			got, _, err := ParseContext(Context{}.WithBudget(tc.budget), tc.input)
 			if tc.code == 0 {
 				if err != nil || !got.isZero() {
 					t.Fatalf("zero success got %+v, %v", got, err)
@@ -107,7 +109,7 @@ func TestParseErrorsAndPrecedence(t *testing.T) {
 				t.Fatalf("got %+v, %v; want %v", got, err, tc.code)
 			}
 			var pe *Error
-			if !errors.As(err, &pe) || pe.Op != "ParseWithContext" || pe.Input != tc.input || pe.Condition != tc.condition || pe.Code != tc.code {
+			if !errors.As(err, &pe) || pe.Op != "ParseContext" || pe.Input != truncateInput(tc.input) || pe.Condition != tc.condition || pe.Code != tc.code {
 				t.Fatalf("parse error mismatch: %+v", pe)
 			}
 		})
@@ -159,7 +161,7 @@ func TestParseGrammarAndDeepExponent(t *testing.T) {
 	if err != nil || got.words != (uint128{lo: 1}) || got.exponent() != 7 {
 		t.Fatalf("deep exponent = %+v, %v", got, err)
 	}
-	_, _, err = ParseWithContext(deep, Context{}.WithBudget(Budget{MaxInputBytes: 100}))
+	_, _, err = ParseContext(Context{}.WithBudget(Budget{MaxInputBytes: 100}), deep)
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("deep input budget = %v", err)
 	}
@@ -318,7 +320,7 @@ func TestParseToExponentMatchesParseQuantize(t *testing.T) {
 				c   Conditions
 				err error
 			}) {
-				r.d, r.c, r.err = ParseToExponent(s, target, mode)
+				r.d, r.c, r.err = ParseToExponent((Context{rounding: mode}), s, target)
 				return
 			}(),
 			func() (r struct {
@@ -326,7 +328,7 @@ func TestParseToExponentMatchesParseQuantize(t *testing.T) {
 				c   Conditions
 				err error
 			}) {
-				r.d, r.c, r.err = ParseToExponent([]byte(s), target, mode)
+				r.d, r.c, r.err = ParseToExponent((Context{rounding: mode}), []byte(s), target)
 				return
 			}(),
 		} {
@@ -358,15 +360,15 @@ func TestParseWithContextAgainstRationalOracle(t *testing.T) {
 		var ctx Context
 		var want divExpect
 		if rng.IntN(2) == 0 {
-			ctx, _ = NewContext(uint32(p), mode, nil, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: nil, Traps: 0})
 			want = oracleContext(r, int64(parsed.exponent()), p, mode)
 		} else {
 			emin := int64(rng.IntN(120) - 100)
 			emax := emin + int64(rng.IntN(120))
-			ctx, _ = NewContext(uint32(p), mode, &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, Traps: 0})
 			want = oracleGuarded(r, int64(parsed.exponent()), p, emin, emax, mode)
 		}
-		got, conditions, err := ParseWithContext(s, ctx)
+		got, conditions, err := ParseContext(ctx, s)
 		checkDivOutcome(t, fmt.Sprintf("%q p=%d %v", s, p, mode), got, conditions, err, want, r.Sign() < 0)
 	}
 }
@@ -395,7 +397,7 @@ func TestParseRoundingMagnitudeVectors(t *testing.T) {
 		{"12.5e-2147483650", 0, TiesToEven, "0", Inexact | Rounded | Decreased},
 		{"1" + strings.Repeat("0", 50) + "e-2147483690", -2147483640, Exact, "1E-2147483640", Rounded},
 	} {
-		got, conditions, err := ParseToExponent(tc.s, tc.t, tc.mode)
+		got, conditions, err := ParseToExponent((Context{rounding: tc.mode}), tc.s, tc.t)
 		if err != nil || got.String() != tc.want || conditions != tc.cond {
 			t.Fatalf("ParseToExponent(%.40q, %d, %v) = (%v, %v, %v), want (%s, %v)", tc.s, tc.t, tc.mode, got, conditions, err, tc.want, tc.cond)
 		}
@@ -403,7 +405,7 @@ func TestParseRoundingMagnitudeVectors(t *testing.T) {
 	for _, s := range []string{"1e+99999999999", "1e2147483648", "-5e4611686018427387903", "1e4611686018427387904", "1e18446744073709551616", "1e+" + strings.Repeat("9", 100000)} {
 		var got Decimal
 		var err error
-		allocs := testing.AllocsPerRun(3, func() { got, _, err = ParseToExponent(s, -2, TiesToEven) })
+		allocs := testing.AllocsPerRun(3, func() { got, _, err = ParseToExponent((Context{rounding: TiesToEven}), s, -2) })
 		var pe *Error
 		if !errors.As(err, &pe) || !errors.Is(err, ErrExponentRange) || pe.Condition != 0 || !got.isZero() || allocs > 2 {
 			t.Fatalf("ParseToExponent(%.30q, -2): (%v, %v) after %v allocations, want ErrExponentRange", s, got, err, allocs)
@@ -413,7 +415,7 @@ func TestParseRoundingMagnitudeVectors(t *testing.T) {
 		t.Fatalf("Parse keeps the range error: %v", err)
 	}
 	deep := "1e-" + strings.Repeat("0", 1000000) + "3"
-	if got, _, err := ParseToExponent(deep, -2, TiesToEven); err != nil || got.String() != "0.00" {
+	if got, _, err := ParseToExponent((Context{rounding: TiesToEven}), deep, -2); err != nil || got.String() != "0.00" {
 		t.Fatalf("deep exponent: (%v, %v)", got, err)
 	}
 }
@@ -423,14 +425,14 @@ func TestParseRoundingMagnitudeVectors(t *testing.T) {
 // and refuses an E outside int32, as Div and Mul do.
 func TestParseRoundingZeros(t *testing.T) {
 	t.Parallel()
-	ctx := Decimal64Context()
-	if got, c, err := ParseWithContext("0E-500", ctx); err != nil || c != 0 || got.exponent() != -500 || !got.isZero() {
+	ctx := Decimal64()
+	if got, c, err := ParseContext(ctx, "0E-500"); err != nil || c != 0 || got.exponent() != -500 || !got.isZero() {
 		t.Fatalf("0E-500: (%v, %v, %v)", got, c, err)
 	}
-	if _, _, err := ParseWithContext("0e-99999999999", ctx); !errors.Is(err, ErrExponentRange) {
+	if _, _, err := ParseContext(ctx, "0e-99999999999"); !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("0e-99999999999: %v", err)
 	}
-	if got, c, err := ParseToExponent("-0.000", 3, Exact); err != nil || c != 0 || got.exponent() != 3 || got.negative() {
+	if got, c, err := ParseToExponent((Context{rounding: Exact}), "-0.000", 3); err != nil || c != 0 || got.exponent() != 3 || got.negative() {
 		t.Fatalf("-0.000 at 3: (%v, %v, %v)", got, c, err)
 	}
 }
@@ -451,7 +453,7 @@ func TestParseRoundingFarTies(t *testing.T) {
 		if !strings.HasPrefix(tc.s, "0.") && !strings.Contains(tc.s, "e") {
 			target = 0
 		}
-		got, _, err := ParseToExponent(tc.s, target, TiesToEven)
+		got, _, err := ParseToExponent((Context{rounding: TiesToEven}), tc.s, target)
 		if err != nil || got.String() != tc.want {
 			t.Fatalf("%.12q…: (%v, %v), want %s", tc.s, got, err, tc.want)
 		}
@@ -464,7 +466,7 @@ func TestParseRoundingFarTies(t *testing.T) {
 func TestParseRoundingContextVectors(t *testing.T) {
 	t.Parallel()
 	guarded := func(p uint32, emin, emax int32, mode RoundingMode, traps Conditions) Context {
-		ctx, err := NewContext(p, mode, &ExponentGuards{Emin: emin, Emax: emax}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: mode, Guards: &ExponentGuards{Emin: emin, Emax: emax}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -483,9 +485,9 @@ func TestParseRoundingContextVectors(t *testing.T) {
 		{"9999999.5", guarded(7, -20, 20, TiesToEven, 0), "1.000000E+7", Inexact | Rounded | Increased, 0},
 		{"9999999.5E+14", guarded(7, -20, 20, TiesToEven, 0), "9.999999E+20", Inexact | Rounded | Overflow | Decreased, 0},
 		{"1.00000001", guarded(7, -20, 20, TiesToEven, Inexact), "", 0, ErrInexact},
-		{"1.10", Decimal64Context(), "1.10", 0, 0},
+		{"1.10", Decimal64(), "1.10", 0, 0},
 	} {
-		got, c, err := ParseWithContext(tc.s, tc.ctx)
+		got, c, err := ParseContext(tc.ctx, tc.s)
 		if tc.err != 0 {
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("%s: %v, want %v", tc.s, err, tc.err)
@@ -505,20 +507,20 @@ func TestParseRoundingContextVectors(t *testing.T) {
 func TestParseRoundingAllocations(t *testing.T) {
 	long := "1." + strings.Repeat("7", 1<<20)
 	raw := []byte(long)
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	for name, f := range map[string]func(){
-		"string to exponent": func() { _, _, _ = ParseToExponent(long, -30, TiesToEven) },
-		"bytes to exponent":  func() { _, _, _ = ParseToExponent(raw, -30, TiesToEven) },
-		"string context":     func() { _, _, _ = ParseWithContext(long, ctx) },
-		"bytes context":      func() { _, _, _ = ParseWithContext(raw, ctx) },
+		"string to exponent": func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), long, -30) },
+		"bytes to exponent":  func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), raw, -30) },
+		"string context":     func() { _, _, _ = ParseContext(ctx, long) },
+		"bytes context":      func() { _, _, _ = ParseContext(ctx, raw) },
 		"bytes Parse":        func() { _, _ = Parse(raw[:30]) },
-		"pad inline":         func() { _, _, _ = ParseToExponent("7", -2, TiesToEven) },
+		"pad inline":         func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), "7", -2) },
 	} {
 		if allocs := testing.AllocsPerRun(5, f); allocs != 0 {
 			t.Fatalf("%s allocated %v times", name, allocs)
 		}
 	}
-	if allocs := testing.AllocsPerRun(5, func() { _, _, _ = ParseToExponent(long, -99, TiesToEven) }); allocs != 2 {
+	if allocs := testing.AllocsPerRun(5, func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), long, -99) }); allocs != 2 {
 		t.Fatalf("100-digit result allocated %v times, want 2", allocs)
 	}
 }
@@ -528,33 +530,33 @@ func TestParseRoundingAllocations(t *testing.T) {
 // that adds a digit), and refusals that allocate only the error.
 func TestParseRoundingBudgets(t *testing.T) {
 	s := "99.996"
-	if _, _, err := ParseToExponentWithBudget(s, -2, TiesToEven, Budget{MaxInputBytes: uint64(len(s) - 1)}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxInputBytes: uint64(len(s) - 1)}), s, -2); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("input |s|−1: %v", err)
 	}
-	if got, _, err := ParseToExponentWithBudget(s, -2, TiesToEven, Budget{MaxInputBytes: uint64(len(s))}); err != nil || got.String() != "100.00" {
+	if got, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxInputBytes: uint64(len(s))}), s, -2); err != nil || got.String() != "100.00" {
 		t.Fatalf("input |s|: (%v, %v)", got, err)
 	}
 	// 99.996 at −2 carries to 100.00: 5 digits although 4 are retained.
 	// The finisher's refusal is adapted to the parse family's *Error.
 	var carry *Error
-	if _, _, err := ParseToExponentWithBudget(s, -2, TiesToEven, Budget{MaxDigits: 4}); !errors.As(err, &carry) || !errors.Is(err, ErrInsufficientStorage) || carry.Input != s {
+	if _, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 4}), s, -2); !errors.As(err, &carry) || !errors.Is(err, ErrInsufficientStorage) || carry.Input != s {
 		t.Fatalf("carry beyond N−1: %v", err)
 	}
-	if got, _, err := ParseToExponentWithBudget(s, -2, TiesToEven, Budget{MaxDigits: 5}); err != nil || got.String() != "100.00" {
+	if got, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 5}), s, -2); err != nil || got.String() != "100.00" {
 		t.Fatalf("N: (%v, %v)", got, err)
 	}
 	var pe *Error
 	pad := func() error {
-		_, _, err := ParseToExponentWithBudget("1e9", -1000000, TiesToEven, Budget{MaxDigits: 1000009})
+		_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 1000009}), "1e9", -1000000)
 		return err
 	}
-	if err := pad(); !errors.As(err, &pe) || !errors.Is(err, ErrInsufficientStorage) || pe.Op != "ParseToExponentWithBudget" {
+	if err := pad(); !errors.As(err, &pe) || !errors.Is(err, ErrInsufficientStorage) || pe.Op != "ParseToExponent" {
 		t.Fatalf("pad N−1: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(3, func() { _ = pad() }); allocs > 2 {
 		t.Fatalf("pad refusal allocated %v times", allocs)
 	}
-	if got, _, err := ParseWithContext("1234567", Decimal32Context().WithBudget(Budget{MaxDigits: 6})); !errors.Is(err, ErrInsufficientStorage) {
+	if got, _, err := ParseContext(Decimal32().WithBudget(Budget{MaxDigits: 6}), "1234567"); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("context N−1: (%v, %v)", got, err)
 	}
 }
@@ -565,7 +567,7 @@ func TestParseRoundingBudgets(t *testing.T) {
 // refused with Insufficient-storage identity before the allocation.
 func TestParseResourceBoundGrowthRefusesBeforeAllocation(t *testing.T) {
 	grow := func() error {
-		_, _, err := ParseToExponentWithBudget("1e2147483647", -1000, TiesToEven, Budget{MaxDigits: 1 << 20})
+		_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 1 << 20}), "1e2147483647", -1000)
 		return err
 	}
 	if err := grow(); !errors.Is(err, ErrInsufficientStorage) {
@@ -575,7 +577,10 @@ func TestParseResourceBoundGrowthRefusesBeforeAllocation(t *testing.T) {
 		t.Fatalf("refusal allocated %v times", allocs)
 	}
 	if bits.UintSize == 32 {
-		unbounded := func() error { _, _, err := ParseToExponent("1e2147483647", math.MinInt32, TiesToEven); return err }
+		unbounded := func() error {
+			_, _, err := ParseToExponent((Context{rounding: TiesToEven}), "1e2147483647", math.MinInt32)
+			return err
+		}
 		if err := unbounded(); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("32-bit addressability: %v", err)
 		}
@@ -600,18 +605,18 @@ func TestParseGenericCarriersShareOnePath(t *testing.T) {
 	for _, s := range inputs {
 		a, ae := Parse(s)
 		b, be := Parse([]byte(s))
-		c, _, ce := ParseWithContext(s, Context{})
+		c, _, ce := ParseContext(Context{}, s)
 		if errorIdentity(ae) != errorIdentity(be) || errorIdentity(ae) != errorIdentity(ce) || ae == nil && (a.Compare(b) != 0 || a.exponent() != b.exponent() || a.Compare(c) != 0 || a.exponent() != c.exponent()) {
 			t.Fatalf("%q: (%v, %v) (%v, %v) (%v, %v)", s, a, ae, b, be, c, ce)
 		}
 		for _, b := range []Budget{{MaxInputBytes: 5}, {MaxDigits: 3}, {MaxInputBytes: 64, MaxDigits: 20}} {
 			for _, got := range []func() (Decimal, error){
 				func() (Decimal, error) {
-					res, _, resErr := ParseWithContext(s, Context{}.WithBudget(b))
+					res, _, resErr := ParseContext(Context{}.WithBudget(b), s)
 					return res, resErr
 				},
 				func() (Decimal, error) {
-					res, _, resErr := ParseWithContext([]byte(s), Context{}.WithBudget(b))
+					res, _, resErr := ParseContext(Context{}.WithBudget(b), []byte(s))
 					return res, resErr
 				},
 			} {
@@ -621,8 +626,8 @@ func TestParseGenericCarriersShareOnePath(t *testing.T) {
 				}
 			}
 		}
-		x, xc, xe := ParseWithContext(s, Decimal64Context())
-		y, yc, ye := ParseWithContext([]byte(s), Decimal64Context())
+		x, xc, xe := ParseContext(Decimal64(), s)
+		y, yc, ye := ParseContext(Decimal64(), []byte(s))
 		if errorIdentity(xe) != errorIdentity(ye) || xe == nil && (x.Compare(y) != 0 || x.exponent() != y.exponent() || xc != yc) {
 			t.Fatalf("%q context: (%v, %v, %v) vs (%v, %v, %v)", s, x, xc, xe, y, yc, ye)
 		}
@@ -636,13 +641,13 @@ func TestParseWithContextUnlimitedPrecision(t *testing.T) {
 	t.Parallel()
 	for _, s := range []string{"1.10", "-123456789012345678901234567890.000", "7E+5", "0.000"} {
 		want, _ := Parse(s)
-		got, c, err := ParseWithContext(s, Context{})
+		got, c, err := ParseContext(Context{}, s)
 		if err != nil || c != 0 || got.Compare(want) != 0 || got.exponent() != want.exponent() {
 			t.Fatalf("%s: (%v, %v, %v), want %v", s, got, c, err, want)
 		}
 	}
 	var pe *Error
-	if _, _, err := ParseWithContext("1e-99999999999", Context{}); !errors.As(err, &pe) || !errors.Is(err, ErrExponentRange) {
+	if _, _, err := ParseContext(Context{}, "1e-99999999999"); !errors.As(err, &pe) || !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("unlimited precision outside int32: %v", err)
 	}
 }
@@ -659,7 +664,7 @@ func BenchmarkParseToExponent(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				_, _, _ = ParseToExponent(bc.s, bc.t, TiesToEven)
+				_, _, _ = ParseToExponent((Context{rounding: TiesToEven}), bc.s, bc.t)
 			}
 		})
 	}
@@ -675,41 +680,42 @@ func TestParseWithContextBudgetBelowEtiny(t *testing.T) {
 		ctx  Context
 		want string
 	}{
-		{"9999999e-6200", Decimal128Context(), "0E-6176"},
-		{"9999999e-99999999999", Decimal128Context(), "0E-6176"},
+		{"9999999e-6200", Decimal128(), "0E-6176"},
+		{"9999999e-99999999999", Decimal128(), "0E-6176"},
 	} {
-		got, c, err := ParseWithContext(tc.s, tc.ctx.WithBudget(Budget{MaxDigits: 1}))
+		got, c, err := ParseContext(tc.ctx.WithBudget(Budget{MaxDigits: 1}), tc.s)
 		if err != nil || got.String() != tc.want || c != Inexact|Rounded|Subnormal|Underflow|Decreased {
 			t.Fatalf("%s: (%v, %v, %v), want %s", tc.s, got, c, err, tc.want)
 		}
 		r, _ := new(big.Rat).SetString(strings.Replace(tc.s, "e-99999999999", "e-9999", 1))
-		if want, wc, werr := FromRatWithContext(r, tc.ctx.WithBudget(Budget{MaxDigits: 1})); werr != nil || !sameCohort(got, want) || wc != c {
+		if want, wc, werr := tc.ctx.WithBudget(Budget{MaxDigits: 1}).FromRat(r); werr != nil || !sameCohort(got, want) || wc != c {
 			t.Fatalf("%s: FromRat sibling (%v, %v, %v)", tc.s, want, wc, werr)
 		}
 	}
-	ctx, err := NewContext(5, TiesToEven, &ExponentGuards{Emin: 0, Emax: 10}, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: 0, Emax: 10}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := ParseWithContext(".99999E-42", ctx.WithBudget(Budget{MaxDigits: 1})); err != nil || got.String() != "0.0000" {
+	if got, _, err := ParseContext(ctx.WithBudget(Budget{MaxDigits: 1}), ".99999E-42"); err != nil || got.String() != "0.0000" {
 		t.Fatalf(".99999E-42: (%v, %v)", got, err)
 	}
-	wide, err := NewContext(450, TiesToEven, &ExponentGuards{Emin: 0, Emax: 10}, 0)
+	wide, err := NewContext(ContextConfig{Precision: 450, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: 0, Emax: 10}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := ParseWithContext("000000.5E-4611686018427387904", wide.WithBudget(Budget{MaxDigits: 1})); err != nil || got.String() != "0E-449" {
+	if got, _, err := ParseContext(wide.WithBudget(Budget{MaxDigits: 1}), "000000.5E-4611686018427387904"); err != nil || got.String() != "0E-449" {
 		t.Fatalf("saturated below Etiny: (%v, %v)", got, err)
 	}
 	// A context digit budget refuses before retaining any digits: a 1000-digit literal at p = 500 under a 10-digit cap allocates
 	// only the error.
 	long := "1." + strings.Repeat("3", 999)
-	wide500, _ := NewContext(500, TiesToEven, nil, 0)
-	refuse := func() { _, _, _ = ParseWithContext(long, wide500.WithBudget(Budget{MaxDigits: 10})) }
-	if _, _, err := ParseWithContext(long, wide500.WithBudget(Budget{MaxDigits: 10})); !errors.Is(err, ErrInsufficientStorage) {
+	wide500, _ := NewContext(ContextConfig{Precision: 500, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	bctx := wide500.WithBudget(Budget{MaxDigits: 10})
+	refuse := func() { _, _, _ = ParseContext(bctx, long) }
+	if _, _, err := ParseContext(bctx, long); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("context digit budget: %v", err)
 	}
-	if allocs := testing.AllocsPerRun(5, refuse); allocs > 1 {
+	if allocs := testing.AllocsPerRun(5, refuse); allocs > 2 {
 		t.Fatalf("context digit refusal allocated %v times", allocs)
 	}
 }
@@ -724,26 +730,26 @@ func sameCohort(a, b Decimal) bool { return a.Compare(b) == 0 && a.exponent() ==
 func TestParseRoundingCarryAndPrecedence(t *testing.T) {
 	t.Parallel()
 	for _, n := range []int{424, 432, 500} {
-		got, c, err := ParseToExponent(strings.Repeat("9", n)+".9", 0, TiesToEven)
+		got, c, err := ParseToExponent((Context{rounding: TiesToEven}), strings.Repeat("9", n)+".9", 0)
 		if err != nil || got.String() != "1"+strings.Repeat("0", n) || c != Inexact|Rounded|Increased {
 			t.Fatalf("carry at %d digits: (%d digits, %v, %v)", n, got.CoefficientDigits(), c, err)
 		}
 	}
 	var pe *Error
-	if _, _, err := ParseToExponentWithBudget("99.996", -2, TiesToEven, Budget{MaxDigits: 4}); !errors.As(err, &pe) || pe.Condition != InsufficientStorage {
+	if _, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 4}), "99.996", -2); !errors.As(err, &pe) || pe.Condition != InsufficientStorage {
 		t.Fatalf("adapted carry refusal condition: %v", err)
 	}
-	if _, _, err := ParseWithContext("12345", Context{}.WithBudget(Budget{MaxDigits: 3})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := ParseContext(Context{}.WithBudget(Budget{MaxDigits: 3}), "12345"); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("precision-0 digit budget: %v", err)
 	}
 	var ce *Error
-	if _, _, err := ParseToExponentWithBudget("x", 0, RoundingMode(9), Budget{MaxInputBytes: 0}); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
+	if _, _, err := ParseToExponent((Context{rounding: RoundingMode(9)}).WithBudget(Budget{MaxInputBytes: 0}), "x", 0); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
 		t.Fatalf("unknown mode before syntax: %v", err)
 	}
-	if _, _, err := ParseToExponentWithBudget("xx", 0, RoundingMode(9), Budget{MaxInputBytes: 1}); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
+	if _, _, err := ParseToExponent((Context{rounding: RoundingMode(9)}).WithBudget(Budget{MaxInputBytes: 1}), "xx", 0); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
 		t.Fatalf("unknown mode before the input budget: %v", err)
 	}
-	if _, _, err := ParseToExponentWithBudget("x_y", 0, TiesToEven, Budget{MaxInputBytes: 2}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxInputBytes: 2}), "x_y", 0); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("input budget before syntax: %v", err)
 	}
 }
@@ -768,12 +774,12 @@ func TestParseWithContextTraps(t *testing.T) {
 		emin := int64(rng.IntN(120) - 100)
 		emax := emin + int64(rng.IntN(120))
 		traps := trapSets[rng.IntN(len(trapSets))]
-		ctx, err := NewContext(uint32(p), mode, &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := oracleGuarded(r, int64(parsed.exponent()), p, emin, emax, mode)
-		got, conditions, err := ParseWithContext(s, ctx)
+		got, conditions, err := ParseContext(ctx, s)
 		label := fmt.Sprintf("%q p=%d %v traps %v", s, p, mode, traps)
 		selected := want.conditions & traps
 		if selected == 0 {
@@ -799,32 +805,32 @@ func TestParseWithContextTraps(t *testing.T) {
 func TestParseRefusalsDoNotCopy(t *testing.T) {
 	digits := []byte(strings.Repeat("7", 1<<20))
 	quoted := append(append([]byte{'"'}, digits...), '"')
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	boxed := any(digits) // boxed once, outside the measured calls
 	byteCap, digitCap := Budget{MaxInputBytes: 1}, Budget{MaxDigits: 3}
 	cases := map[string]func() error{
-		"Parse/byte-cap":  func() error { _, _, err := ParseWithContext(digits, Context{}.WithBudget(byteCap)); return err },
-		"Parse/digit-cap": func() error { _, _, err := ParseWithContext(digits, Context{}.WithBudget(digitCap)); return err },
+		"Parse/byte-cap":  func() error { _, _, err := ParseContext(Context{}.WithBudget(byteCap), digits); return err },
+		"Parse/digit-cap": func() error { _, _, err := ParseContext(Context{}.WithBudget(digitCap), digits); return err },
 		"ParseToExponent/byte-cap": func() error {
-			_, _, err := ParseToExponentWithBudget(digits, 0, TiesToEven, byteCap)
+			_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(byteCap), digits, 0)
 			return err
 		},
 		"ParseToExponent/digit-cap": func() error {
-			_, _, err := ParseToExponentWithBudget(digits, 0, TiesToEven, digitCap)
+			_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(digitCap), digits, 0)
 			return err
 		},
 		"ParseWithContext/byte-cap": func() error {
-			_, _, err := ParseWithContext(digits, ctx.WithBudget(byteCap))
+			_, _, err := ParseContext(ctx.WithBudget(byteCap), digits)
 			return err
 		},
 		"ParseWithContext/digit-cap": func() error {
-			_, _, err := ParseWithContext(digits, ctx.WithBudget(Budget{MaxDigits: 3}))
+			_, _, err := ParseContext(ctx.WithBudget(Budget{MaxDigits: 3}), digits)
 			return err
 		},
-		"ParseJSON/digit-cap": func() error { _, err := ParseJSONWithBudget(quoted, digitCap); return err },
+		"ParseJSON/digit-cap": func() error { _, err := BudgetContext(digitCap).ParseJSON(quoted); return err },
 		"Scan/digit-cap": func() error {
-			var d Decimal
-			return d.ScanWithBudget(boxed, Budget{MaxDigits: 3})
+			_, err := BudgetContext(Budget{MaxDigits: 3}).Scan(boxed)
+			return err
 		},
 	}
 	for name, call := range cases {
@@ -838,13 +844,14 @@ func TestParseRefusalsDoNotCopy(t *testing.T) {
 			t.Errorf("%s: %v allocations for a refusal of 1 MiB", name, allocs)
 		}
 	}
-	// A string keeps an *Error whose Input is the caller's own string.
+	// A string keeps an *Error whose Input is a bounded DoS-safe snippet (<= 64B + suffix).
 	text := string(digits)
-	_, _, err := ParseWithContext(text, Context{}.WithBudget(Budget{MaxDigits: 3}))
-	if pe, ok := errors.AsType[*Error](err); !ok || pe.Input != text || !errors.Is(err, ErrInsufficientStorage) {
-		t.Fatalf("string refusal: %T", err)
+	bctx := BudgetContext(Budget{MaxDigits: 3})
+	_, _, err := ParseContext(bctx, text)
+	if pe, ok := errors.AsType[*Error](err); !ok || pe.Input != truncateInput(text) || !errors.Is(err, ErrInsufficientStorage) {
+		t.Fatalf("string refusal: %T (%v)", err, err)
 	}
-	if allocs := testing.AllocsPerRun(3, func() { _, _, _ = ParseWithContext(text, Context{}.WithBudget(Budget{MaxDigits: 3})) }); allocs > 1 {
+	if allocs := testing.AllocsPerRun(3, func() { _, _, _ = ParseContext(bctx, text) }); allocs > 2 {
 		t.Fatalf("string refusal allocated %v times", allocs)
 	}
 }
@@ -881,8 +888,8 @@ func TestMustParsePanicsWithParseError(t *testing.T) {
 		t.Fatalf("MustParse of a valid literal panicked: %v", got)
 	}
 	// The resource carriers MustParse would panic with.
-	_, _, stringErr := ParseWithContext("123456", Context{}.WithBudget(Budget{MaxDigits: 2}))
-	_, _, bytesErr := ParseWithContext([]byte("123456"), Context{}.WithBudget(Budget{MaxDigits: 2}))
+	_, _, stringErr := ParseContext(Context{}.WithBudget(Budget{MaxDigits: 2}), "123456")
+	_, _, bytesErr := ParseContext(Context{}.WithBudget(Budget{MaxDigits: 2}), []byte("123456"))
 	var pe *Error
 	var oe *Error
 	if !errors.As(stringErr, &pe) || !errors.Is(stringErr, ErrInsufficientStorage) || !errors.As(bytesErr, &oe) || !errors.Is(bytesErr, ErrInsufficientStorage) {
@@ -916,7 +923,7 @@ func TestParseKeepsWrittenScale(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		text, err := d.Text(0)
+		text, err := d.Text()
 		if err != nil || d.coefficientDigits() != tc.digits || d.Exponent() != tc.exponent || text != tc.input {
 			t.Errorf("Parse(%q) = %s E%d, text %q, %v; want %s E%d re-emitted verbatim", tc.input, d.coefficientDigits(), d.Exponent(), text, err, tc.digits, tc.exponent)
 		}
@@ -930,7 +937,7 @@ func TestParseKeepsWrittenScale(t *testing.T) {
 	// two-level contract: Fixed for display, Quantize for the stored scale.
 	for _, tc := range []struct{ input, fixed string }{{"1234.56", "1234.56"}, {"1234.5", "1234.50"}, {"1234", "1234.00"}} {
 		d := MustParse(tc.input)
-		fixed, err := d.Fixed(2)
+		fixed, err := d.Fixed(2, TiesToEven)
 		if err != nil || fixed != tc.fixed {
 			t.Errorf("%s.Fixed(2) = %q, %v; want %s", tc.input, fixed, err, tc.fixed)
 		}
@@ -1104,9 +1111,9 @@ func TestParseBoundedWork(t *testing.T) {
 		{"min-exponent", "1E-2147483648", math.MinInt32, false, "1", 0},
 		{"inline-39-max", "-" + strings.Repeat("1", 39) + "E+2147483647", math.MaxInt32, true, strings.Repeat("1", 39), 0},
 		{"fraction-to-min", "-12.5E-2147483647", math.MinInt32, true, "125", 0},
-		{"slow-100-max", slow100 + "E2147483647", math.MaxInt32, false, slow100, 2 * bigIntPage},
-		{"slow-100-min", "0." + slow100 + "E-2147483548", math.MinInt32, false, slow100, 2 * bigIntPage},
-		{"million-digits", string(million) + "E-2147483648", math.MinInt32, false, string(million), 2*bigIntPage + (4*111_112+bigIntPage-1)&^(bigIntPage-1)},
+		{"slow-100-max", slow100 + "E2147483647", math.MaxInt32, false, slow100, 2 * tariff.PageSize},
+		{"slow-100-min", "0." + slow100 + "E-2147483548", math.MinInt32, false, slow100, 2 * tariff.PageSize},
+		{"million-digits", string(million) + "E-2147483648", math.MinInt32, false, string(million), 2*tariff.PageSize + (4*111_112+tariff.PageSize-1)&^(tariff.PageSize-1)},
 		{"deep-exponent", "1e+" + deepZeros + "7", 7, false, "1", 0},
 		{"deep-full-range", "-9e-" + deepZeros + "2147483648", math.MinInt32, true, "9", 0},
 	} {
@@ -1114,12 +1121,12 @@ func TestParseBoundedWork(t *testing.T) {
 			input := []byte(tc.input)
 			d := uint64(len(tc.digits))
 			exact := Budget{MaxInputBytes: uint64(len(input)), MaxDigits: d}
-			got, _, err := ParseWithContext(input, Context{}.WithBudget(exact))
+			got, _, err := ParseContext(Context{}.WithBudget(exact), input)
 			if err != nil || got.exponent() != tc.exponent || got.negative() != tc.negative {
 				t.Fatalf("exact budget: %+v, %v", got, err)
 			}
 			checkParsedDigits(t, got, tc.digits)
-			used := coldAllocatedWithin(func() { sinkBoundedWork, _, _ = ParseWithContext(input, Context{}.WithBudget(exact)) }, tc.allocLimit)
+			used := coldAllocatedWithin(func() { sinkBoundedWork, _, _ = ParseContext(Context{}.WithBudget(exact), input) }, tc.allocLimit)
 			if used > tc.allocLimit {
 				t.Fatalf("admitted parse allocated %d bytes, planned at most %d", used, tc.allocLimit)
 			}
@@ -1130,27 +1137,27 @@ func TestParseBoundedWork(t *testing.T) {
 				if refuse.MaxDigits == 0 {
 					continue // d-1 == 0 is no quota
 				}
-				got, _, err := ParseWithContext(input, Context{}.WithBudget(refuse))
+				got, _, err := ParseContext(Context{}.WithBudget(refuse), input)
 				oe, ok := errors.AsType[*Error](err)
-				if !ok || oe.Op != "ParseWithContext" || !errors.Is(err, ErrInsufficientStorage) ||
+				if !ok || oe.Op != "ParseContext" || !errors.Is(err, ErrInsufficientStorage) ||
 					oe.Condition != InsufficientStorage || !got.isZero() || got.exponent() != 0 {
 					t.Fatalf("budget %+v: %+v, %v", refuse, got, err)
 				}
-				if allocs := testing.AllocsPerRun(5, func() { sinkBoundedWork, _, _ = ParseWithContext(input, Context{}.WithBudget(refuse)) }); allocs > 1 {
+				if allocs := testing.AllocsPerRun(5, func() { sinkBoundedWork, _, _ = ParseContext(Context{}.WithBudget(refuse), input) }); allocs > 1 {
 					t.Fatalf("budget %+v: refusal allocated %g times", refuse, allocs)
 				}
 			}
 		})
 	}
 	for _, input := range []string{"1e+" + deepZeros + "2147483648", "1e-" + deepZeros + "2147483649"} {
-		_, _, err := ParseWithContext(input, Context{}.WithBudget(Budget{MaxInputBytes: uint64(len(input)), MaxDigits: 1}))
+		_, _, err := ParseContext(Context{}.WithBudget(Budget{MaxInputBytes: uint64(len(input)), MaxDigits: 1}), input)
 		if !errors.Is(err, ErrExponentRange) || errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("over-range deep exponent: %v", err)
 		}
 	}
 	growth := []byte("1e2147483647")
 	grow := func() error {
-		_, _, err := ParseToExponentWithBudget(growth, math.MinInt32, TiesToEven, Budget{MaxDigits: 1 << 30})
+		_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 1 << 30}), growth, math.MinInt32)
 		return err
 	}
 	if err := grow(); !errors.Is(err, ErrInsufficientStorage) {
@@ -1160,7 +1167,10 @@ func TestParseBoundedWork(t *testing.T) {
 		t.Fatalf("budgeted growth refusal allocated %d bytes", bytes)
 	}
 	if bits.UintSize == 32 {
-		unbounded := func() error { _, _, err := ParseToExponent(growth, math.MinInt32, TiesToEven); return err }
+		unbounded := func() error {
+			_, _, err := ParseToExponent((Context{rounding: TiesToEven}), growth, math.MinInt32)
+			return err
+		}
 		if err := unbounded(); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("32-bit addressability: %v", err)
 		}
@@ -1280,11 +1290,11 @@ func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePi
 		var got, general Decimal
 		var gotErr, generalErr error
 		if carrier == "string" {
-			got, gotErr = parseWithBudget(s, budgetText(budget), "ParseWithContext")
-			general, generalErr = parseGeneral(s, budgetText(budget), "ParseWithContext")
+			got, gotErr = parseWithBudget(s, budgetText(budget), "ParseContext")
+			general, generalErr = parseGeneral(s, budgetText(budget), "ParseContext")
 		} else {
-			got, gotErr = parseWithBudget([]byte(s), budgetText(budget), "ParseWithContext")
-			general, generalErr = parseGeneral([]byte(s), budgetText(budget), "ParseWithContext")
+			got, gotErr = parseWithBudget([]byte(s), budgetText(budget), "ParseContext")
+			general, generalErr = parseGeneral([]byte(s), budgetText(budget), "ParseContext")
 		}
 		if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
 			(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
@@ -1298,7 +1308,7 @@ func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePi
 			var pe *Error
 			switch {
 			case errors.As(gotErr, &pe) && (pe.Input != "" || s == ""):
-				if pe.Op != "ParseWithContext" || pe.Input != s || !errors.Is(pe.Code, want.code) ||
+				if pe.Op != "ParseContext" || pe.Input != truncateInput(s) || !errors.Is(pe.Code, want.code) ||
 					(want.code == ErrConversionSyntax) != (pe.Condition == ConversionSyntax) || (want.code == ErrExponentRange) != (pe.Condition == 0) {
 					t.Fatalf("%s %q: Error %+v", carrier, s, pe)
 				}
@@ -1307,7 +1317,7 @@ func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePi
 				}
 			case carrier == "bytes" && want.code == ErrInsufficientStorage:
 				var oe *Error
-				if !errors.As(gotErr, &oe) || oe.Op != "ParseWithContext" || oe.Condition != InsufficientStorage {
+				if !errors.As(gotErr, &oe) || oe.Op != "ParseContext" || oe.Condition != InsufficientStorage {
 					t.Fatalf("bytes %q: refusal %#v", s, gotErr)
 				}
 			default:
@@ -1540,10 +1550,10 @@ func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
 				var gotErr, wantErr error
 				var c Conditions
 				if carrier == "string" {
-					got, c, gotErr = ParseWithContext(s, Context{}.WithBudget(budget))
+					got, c, gotErr = ParseContext(Context{}.WithBudget(budget), s)
 					want, wantErr = parseReferenceZeroPrecision(s, budget)
 				} else {
-					got, c, gotErr = ParseWithContext([]byte(s), Context{}.WithBudget(budget))
+					got, c, gotErr = ParseContext(Context{}.WithBudget(budget), []byte(s))
 					want, wantErr = parseReferenceZeroPrecision([]byte(s), budget)
 				}
 				if c != 0 || !sameCohort(got, want) || (gotErr == nil) != (wantErr == nil) {
@@ -1554,7 +1564,7 @@ func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
 					continue
 				}
 				var g, w *Error
-				if !errors.As(gotErr, &g) || !errors.As(wantErr, &w) || g.Code != w.Code || g.Condition != w.Condition || g.Input != w.Input || g.Op != "ParseWithContext" {
+				if !errors.As(gotErr, &g) || !errors.As(wantErr, &w) || g.Code != w.Code || g.Condition != w.Condition || g.Input != w.Input || g.Op != "ParseContext" {
 					t.Fatalf("%s %q %+v: error %#v, reference %#v", carrier, s, budget, gotErr, wantErr)
 				}
 				classes[g.Code.Message()]++
@@ -1571,7 +1581,7 @@ func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
 // parseReferenceZeroPrecision is the two-pass reference for precision 0: the
 // rounding-source scan, then the exact parse.
 func parseReferenceZeroPrecision[T Literal](s T, budget Budget) (Decimal, error) {
-	const op = "ParseWithContext"
+	const op = "ParseContext"
 	src, err := scanRoundingSource(s, budgetText(budget), op)
 	if err != nil {
 		return Decimal{}, err
@@ -1730,9 +1740,9 @@ func TestFillCoefficientLimbsMatchesStraddleSwitch(t *testing.T) {
 			var c Conditions
 			var e error
 			if b {
-				d, c, e = ParseToExponent([]byte(s), target, mode)
+				d, c, e = ParseToExponent((Context{rounding: mode}), []byte(s), target)
 			} else {
-				d, c, e = ParseToExponent(s, target, mode)
+				d, c, e = ParseToExponent((Context{rounding: mode}), s, target)
 			}
 			if errorIdentity(e) != errorIdentity(qe) || qe == nil && (!d.Equal(q) || d.exponent() != q.exponent() || c != qc) {
 				t.Fatalf("%q at %d %v: (%v, %v, %v), Parse then Quantize (%v, %v, %v)", s, target, mode, d, c, e, q, qc, qe)
@@ -1805,14 +1815,14 @@ func shortLiteral(rng *rand.Rand) string {
 func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(23, 29))
-	contexts := []Context{Decimal32Context(), Decimal64Context(), Decimal128Context()}
+	contexts := []Context{Decimal32(), Decimal64(), Decimal128()}
 	for _, mode := range []RoundingMode{TiesAwayFromZero, TowardZero, Exact} {
-		c, err := NewContext(9, mode, nil, 0)
+		c, err := NewContext(ContextConfig{Precision: 9, Rounding: mode, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		contexts = append(contexts, c)
-		c, err = NewContext(5, mode, &ExponentGuards{Emin: -10, Emax: 12}, Inexact|Subnormal)
+		c, err = NewContext(ContextConfig{Precision: 5, Rounding: mode, Guards: &ExponentGuards{Emin: -10, Emax: 12}, Traps: Inexact | Subnormal})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1828,7 +1838,7 @@ func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
 			// path defers there (inlineScale stops at 10^38).
 			target = p.Exponent() - int32(rng.IntN(60))
 		}
-		got, gc, gerr := ParseToExponent(s, target, mode)
+		got, gc, gerr := ParseToExponent((Context{rounding: mode}), s, target)
 		// A never-binding digit cap keeps the call on the rounding source.
 		want, wc, werr := parseToExponent(s, target, mode, textLimits{MaxDigits: 1 << 62}, "ParseToExponent")
 		if werr != nil {
@@ -1840,13 +1850,13 @@ func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
 			requireSameOutcome(t, "Parse+Quantize", s, got, gc, gerr, q, qc, qerr)
 			taken++
 		}
-		gotB, gcB, gerrB := ParseToExponent([]byte(s), target, mode)
+		gotB, gcB, gerrB := ParseToExponent((Context{rounding: mode}), []byte(s), target)
 		requireSameOutcome(t, "ParseToExponent[]byte", s, gotB, gcB, gerrB, got, gc, gerr)
 
 		ctx := contexts[rng.IntN(len(contexts))]
-		got, gc, gerr = ParseWithContext(s, ctx)
-		want, wc, werr = parseRounded(s, ctx, textLimits{MaxInputBytes: ctx.inputBytes, MaxDigits: ctx.arith.MaxDigits}, "ParseWithContext")
-		requireSameOutcome(t, "ParseWithContext", s, got, gc, gerr, want, wc, werr)
+		got, gc, gerr = ParseContext(ctx, s)
+		want, wc, werr = parseRounded(s, ctx, ctx.textLimits(), "ParseContext")
+		requireSameOutcome(t, "ParseContext", s, got, gc, gerr, want, wc, werr)
 		if gerr == nil && gc == 0 {
 			plain++
 		}
@@ -1909,18 +1919,18 @@ func TestParseRoundedInlineMatchesGeneral(t *testing.T) {
 			guards = &ExponentGuards{Emin: emin, Emax: emin + int32(rng.IntN(200))}
 		}
 		ctx := contextTestContext(t, p, mode, guards, 0)
-		src, err := scanRoundingSource(s, textLimits{}, "ParseWithContext")
+		src, err := scanRoundingSource(s, textLimits{}, "ParseContext")
 		if err != nil {
 			t.Fatalf("scanRoundingSource(%q): %v", s, err)
 		}
 		e := src.parts.exponent
 		tPrime := e + int64(src.digits) - int64(p)
-		if ctx.guarded {
-			etiny := int64(ctx.guards.Emin) - (int64(p) - 1)
+		if ctx.guarded() {
+			etiny := int64(ctx.emin) - (int64(p) - 1)
 			tPrime = max(tPrime, etiny)
 		}
 		if tPrime >= math.MinInt32 && tPrime <= math.MaxInt32 &&
-			(!ctx.guarded || e+int64(src.digits)-1 >= int64(ctx.guards.Emin) && e+int64(src.digits)-1 <= int64(ctx.guards.Emax)) {
+			(!ctx.guarded() || e+int64(src.digits)-1 >= int64(ctx.emin) && e+int64(src.digits)-1 <= int64(ctx.emax)) {
 			if _, _, ok := src.roundInline(&ctx, tPrime); ok {
 				hits++
 			} else {
@@ -1929,12 +1939,12 @@ func TestParseRoundedInlineMatchesGeneral(t *testing.T) {
 		} else {
 			deferred++
 		}
-		got, gc, gerr := ParseWithContext(s, ctx)
+		got, gc, gerr := ParseContext(ctx, s)
 		exact, perr := Parse(s)
 		if perr != nil {
 			t.Fatalf("Parse(%q): %v", s, perr)
 		}
-		want, wc, werr := exact.RoundToPrecisionWithContext(ctx)
+		want, wc, werr := ctx.RoundToPrecision(exact)
 		if (gerr == nil) != (werr == nil) {
 			t.Fatalf("i=%d p=%d mode=%v: ParseWithContext err %v, Parse+Round err %v", i, p, mode, gerr, werr)
 		}

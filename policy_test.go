@@ -82,11 +82,11 @@ func TestIdenticalCallsGiveIdenticalResults(t *testing.T) {
 	for range 3 {
 		d := decimal.MustParse(huge)
 		_, _ = d.Mul(d)
-		_, _, _ = decimal.ParseWithContext(huge, decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 3}))
-		for _, ctx := range []decimal.Context{decimal.Decimal32Context(), decimal.Decimal64Context(), decimal.Decimal128Context()} {
-			_, _, _ = d.AddWithContext(decimal.One(), ctx)
+		_, _, _ = decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 3}), huge)
+		for _, ctx := range []decimal.Context{decimal.Decimal32(), decimal.Decimal64(), decimal.Decimal128()} {
+			_, _, _ = ctx.Add(d, decimal.One())
 		}
-		_, _ = d.Scientific(40)
+		_, _ = d.Scientific(40, decimal.TiesToEven)
 		_, _ = d.BigInt(nil)
 	}
 	second := portableResultLines(t)
@@ -138,9 +138,9 @@ func portableResultLines(t *testing.T) []string {
 		err := d.Scan(src)
 		emit("scan %T %s", src, result(d, err))
 	}
-	contexts := []decimal.Context{decimal.Decimal32Context(), decimal.Decimal64Context(), decimal.Decimal128Context()}
+	contexts := []decimal.Context{decimal.Decimal32(), decimal.Decimal64(), decimal.Decimal128()}
 	for mode := decimal.RoundingMode(0); mode <= decimal.Exact; mode++ {
-		ctx, err := decimal.NewContext(7, mode, &decimal.ExponentGuards{Emin: -20, Emax: 20}, 0)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 7, Rounding: mode, Guards: &decimal.ExponentGuards{Emin: -20, Emax: 20}, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,10 +152,10 @@ func portableResultLines(t *testing.T) []string {
 		d, err := decimal.Parse(text)
 		emit("parse %s %s", text, result(d, err))
 		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity} {
-			q, c, qerr := decimal.ParseToExponent(text, -2, mode)
+			q, c, qerr := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}), text, -2)
 			emit("parsetoexp %v %s %v", mode, result(q, qerr), c)
 		}
-		pc, c, perr := decimal.ParseWithContext([]byte(text), decimal.Decimal64Context())
+		pc, c, perr := decimal.ParseContext(decimal.Decimal64(), []byte(text))
 		emit("parsectx %s %v", result(pc, perr), c)
 		var scanned decimal.Decimal
 		serr := scanned.Scan([]byte(text))
@@ -175,11 +175,11 @@ func portableResultLines(t *testing.T) []string {
 		emit("unmarshaltext %s %s", long, result(fromText, err))
 		err = fromJSON.UnmarshalJSON([]byte(long))
 		emit("unmarshaljson %s", result(fromJSON, err))
-		canonical, err := d.Text(0)
+		canonical, err := d.Text()
 		emit("text %s %v digits=%d sign=%d reduce=%s", canonical, err, d.CoefficientDigits(), d.Sign(), d.Reduce())
-		fixed, err := d.Fixed(3)
+		fixed, err := d.Fixed(3, decimal.TiesToEven)
 		emit("fixed %s %v", fixed, err)
-		sci, err := d.Scientific(6)
+		sci, err := d.Scientific(6, decimal.TiesToEven)
 		emit("sci %s %v", sci, err)
 		eng, err := d.Engineering()
 		emit("eng %s %v", eng, err)
@@ -187,8 +187,8 @@ func portableResultLines(t *testing.T) []string {
 		emit("json %s %v", js, err)
 		i64, err := d.Int64()
 		emit("int64 %d %v", i64, err)
-		hi, lo, fits := d.CoefficientInt128()
-		lane, err := d.AppendTwosComplement(nil, 32, binary.LittleEndian)
+		hi, lo, fits := decimal.CoefficientInt128(d)
+		lane, err := decimal.AppendTwosComplement(nil, d, 32, binary.LittleEndian)
 		emit("lanes %d %d %t %x %v", hi, lo, fits, lane, err)
 		form, negative, magnitude, exponent := decimal.SQLDecimal{Decimal: d}.Decompose(nil)
 		var composed decimal.Decimal
@@ -207,7 +207,7 @@ func portableResultLines(t *testing.T) []string {
 				q, c, err := d.Quantize(e, mode)
 				emit("quantize %v %d %s %v", mode, e, result(q, err), c)
 			}
-			r, c, err := d.RoundToIntegral(mode)
+			r, c, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).RoundToIntegral(d)
 			emit("integral %v %s %v", mode, result(r, err), c)
 		}
 	}
@@ -227,9 +227,9 @@ func portableResultLines(t *testing.T) []string {
 		if err != nil {
 			continue
 		}
-		canonical, err := d.Text(0)
+		canonical, err := d.Text()
 		emit("extreme text %s %v digits=%d", canonical, err, d.CoefficientDigits())
-		sci, err := d.Scientific(4)
+		sci, err := d.Scientific(4, decimal.TiesToEven)
 		emit("extreme sci %s %v", sci, err)
 		js, err := json.Marshal(d)
 		emit("extreme json %s %v", js, err)
@@ -238,16 +238,16 @@ func portableResultLines(t *testing.T) []string {
 		other := values[rng.IntN(len(values))]
 		emit("extreme cmp %d %t", d.Compare(other), d.Equal(other))
 		for _, pair := range [][2]decimal.Decimal{{d, other}, {d, d}} {
-			sum, _, err := pair[0].AddWithContext(pair[1], decimal.Context{}.WithBudget(budget))
+			sum, _, err := (decimal.Context{}.WithBudget(budget)).Add(pair[0], pair[1])
 			emit("extreme addbudget %s", result(sum, err))
-			prod, _, err := pair[0].MulWithContext(pair[1], decimal.Context{}.WithBudget(budget))
+			prod, _, err := (decimal.Context{}.WithBudget(budget)).Mul(pair[0], pair[1])
 			emit("extreme mulbudget %s", result(prod, err))
 			for _, ctx := range contexts {
-				s, c, err := pair[0].AddWithContext(pair[1], ctx.WithBudget(budget))
+				s, c, err := ctx.WithBudget(budget).Add(pair[0], pair[1])
 				emit("extreme ctxadd %s %v", result(s, err), c)
-				p, c, err := pair[0].MulWithContext(pair[1], ctx.WithBudget(budget))
+				p, c, err := ctx.WithBudget(budget).Mul(pair[0], pair[1])
 				emit("extreme ctxmul %s %v", result(p, err), c)
-				r, c, err := pair[0].RoundToIntegralWithContext(ctx.WithBudget(budget))
+				r, c, err := ctx.WithBudget(budget).RoundToIntegral(pair[0])
 				emit("extreme ctxintegral %s %v", result(r, err), c)
 			}
 		}
@@ -261,28 +261,28 @@ func portableResultLines(t *testing.T) []string {
 		emit("sub %s", result(diff, err))
 		prod, err := a.Mul(b)
 		emit("mul %s", result(prod, err))
-		capped, _, err := a.MulWithContext(b, decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 40}))
+		capped, _, err := (decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 40})).Mul(a, b)
 		emit("mulbudget %s", result(capped, err))
 		quotient, err := a.Div(b)
 		emit("div %s", result(quotient, err))
 		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity, decimal.Exact} {
-			q, c, err := a.DivToExponent(b, b.Exponent()-3, mode)
+			q, c, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).DivToExponent(a, b, b.Exponent()-3)
 			emit("divtoexp %v %s %v", mode, result(q, err), c)
 		}
 		for _, ctx := range contexts {
-			q, c, err := a.DivWithContext(b, ctx)
+			q, c, err := ctx.Div(a, b)
 			emit("ctxdiv %s %v", result(q, err), c)
-			s, c, err := a.AddWithContext(b, ctx)
+			s, c, err := ctx.Add(a, b)
 			emit("ctxadd %s %v", result(s, err), c)
-			p, c, err := a.MulWithContext(b, ctx)
+			p, c, err := ctx.Mul(a, b)
 			emit("ctxmul %s %v", result(p, err), c)
-			qz, c, err := a.QuantizeWithContext(b.Exponent(), ctx)
+			qz, c, err := ctx.Quantize(a, b.Exponent())
 			emit("ctxquantize %s %v", result(qz, err), c)
 		}
 		f, c := a.Float64()
-		lo, lc, _ := a.Float64Rounded(decimal.TowardNegativeInfinity)
-		hi, hc, _ := a.Float64Rounded(decimal.TowardPositiveInfinity)
-		cmp, _ := a.CompareFloat64(f)
+		lo, lc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardNegativeInfinity}).Float64(a)
+		hi, hc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardPositiveInfinity}).Float64(a)
+		cmp, _ := decimal.CompareFloat64(a, f)
 		emit("float64 %x %v %x %v %x %v cmp=%d", math.Float64bits(f), c, math.Float64bits(lo), lc, math.Float64bits(hi), hc, cmp)
 		ra, err := a.Rat(nil)
 		if err != nil {
@@ -293,10 +293,10 @@ func portableResultLines(t *testing.T) []string {
 			r := new(big.Rat).Quo(ra, rb)
 			fr, err := decimal.FromRat(r)
 			emit("fromrat %s", result(fr, err))
-			fr, c, err := decimal.FromRatToExponent(r, b.Exponent()-3, decimal.TiesToEven)
+			fr, c, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).FromRatToExponent(r, b.Exponent()-3)
 			emit("fromrattoexp %s %v", result(fr, err), c)
 			for _, ctx := range contexts {
-				fr, c, err := decimal.FromRatWithContext(r, ctx)
+				fr, c, err := ctx.FromRat(r)
 				emit("ctxfromrat %s %v", result(fr, err), c)
 			}
 		}
@@ -308,20 +308,20 @@ func portableResultLines(t *testing.T) []string {
 		e, err := decimal.FromFloat64Exact(v)
 		emit("fromfloat64exact %x %s", bitsIn, result(e, err))
 		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity, decimal.AwayFromZero} {
-			q, c, err := decimal.FromFloat64ToExponent(v, -2, mode)
+			q, c, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).FromFloat64ToExponent(v, -2)
 			emit("fromfloat64toexp %x %v %s %v", bitsIn, mode, result(q, err), c)
 		}
 		for _, ctx := range contexts {
-			q, c, err := decimal.FromFloat64WithContext(v, ctx)
+			q, c, err := ctx.FromFloat64(v)
 			emit("ctxfromfloat64 %x %s %v", bitsIn, result(q, err), c)
 		}
 	}
 	for _, text := range []string{"1e-99999999999", "-1e-99999999999", "1e+99999999999", "0.125" + strings.Repeat("0", 1000) + "1", "0e-99999999999"} {
 		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardPositiveInfinity, decimal.TowardNegativeInfinity} {
-			q, c, err := decimal.ParseToExponent(text, -2, mode)
+			q, c, err := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}), text, -2)
 			emit("parsetoexp-magnitude %.20s %v %s %v", text, mode, result(q, err), c)
 		}
-		q, c, err := decimal.ParseWithContext(text, decimal.Decimal64Context())
+		q, c, err := decimal.ParseContext(decimal.Decimal64(), text)
 		emit("parsectx-magnitude %.20s %s %v", text, result(q, err), c)
 	}
 	for _, src := range []any{int64(-9223372036854775808), 0.1, -2.5e-320, decimal.SQLDecimal{Decimal: decimal.MustParse("-1.10")}, "NaN", true} {
@@ -394,8 +394,13 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 				if strings.HasPrefix(decl.Name.Name, "Must") {
 					musts = append(musts, decl.Name.Name)
 				}
-				if regexp.MustCompile(`^Pow(With|$)`).MatchString(decl.Name.Name) && decl.Type.Params.NumFields() > 0 {
-					if ident, ok := decl.Type.Params.List[0].Type.(*ast.Ident); !ok || ident.Name != "int32" {
+				if decl.Name.Name == "Pow" && decl.Type.Params.NumFields() > 0 {
+					// Decimal.Pow(n int32) has param 0 = int32; Context.Pow(x Decimal, n int32) and Session.Pow(x Decimal, n int32) have param 1 = int32.
+					expIdx := 0
+					if decl.Type.Params.NumFields() == 2 {
+						expIdx = 1
+					}
+					if ident, ok := decl.Type.Params.List[expIdx].Type.(*ast.Ident); !ok || ident.Name != "int32" {
 						t.Errorf("%s takes a non-int32 exponent", decl.Name.Name)
 					}
 				}
@@ -423,23 +428,25 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 			t.Errorf("%s is an out-of-scope operation", name)
 		}
 	}
-	if len(musts) != 1 || musts[0] != "MustParse" {
-		t.Errorf("Must functions %v, want only MustParse", musts)
+	slices.Sort(musts)
+	if !slices.Equal(musts, []string{"MustNewContext", "MustParse"}) {
+		t.Errorf("Must functions %v, want [MustNewContext MustParse]", musts)
 	}
-	// There is no bare FMA: Mul then Add is as fast. Only the context form
-	// and its estimator (EstimateFMA takes the Context) exist.
-	found := map[string]bool{}
-	for _, name := range names {
-		found[name] = true
+	// There is no bare Decimal.FMA: Mul then Add is as fast. FMA lives only on
+	// Context and Session (no legacy *WithContext/*WithBudget wrappers).
+	s := parseExportedSurface(t)
+	if s.funcs["Decimal.FMA"] != nil {
+		t.Error("Decimal.FMA must not exist: FMA has only Context/Session forms")
 	}
-	for _, name := range []string{"FMA"} {
-		if found[name] {
-			t.Errorf("%s must not exist: FMA has only a context form", name)
+	if s.funcs["Context.FMA"] == nil {
+		t.Error("Context.FMA is missing: the exclusion check is vacuous")
+	}
+	for name := range s.funcs {
+		if name == "Context.WithBudget" {
+			continue
 		}
-	}
-	for _, name := range []string{"FMAWithContext"} {
-		if !found[name] {
-			t.Errorf("%s is missing: the exclusion check is vacuous", name)
+		if strings.HasSuffix(name, "WithContext") || strings.HasSuffix(name, "WithBudget") {
+			t.Errorf("legacy wrapper %s must not exist in greenfield v1", name)
 		}
 	}
 }
@@ -566,12 +573,14 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 	t.Parallel()
 	s := parseExportedSurface(t)
 	wantPointer := map[string]bool{
-		"*Decimal.Compose": true, "*Decimal.ComposeWithBudget": true, "*Decimal.Scan": true,
-		"*Decimal.ScanWithBudget": true, "*Decimal.UnmarshalJSON": true, "*Decimal.UnmarshalText": true,
-		"*NullDecimal.Scan": true, "*NullDecimal.ScanWithBudget": true, "*NullDecimal.UnmarshalJSON": true,
+		"*Decimal.Compose": true, "*Decimal.Scan": true,
+		"*Decimal.UnmarshalJSON": true, "*Decimal.UnmarshalText": true,
+		"*NullDecimal.Scan": true, "*NullDecimal.UnmarshalJSON": true,
 	}
 	for key, decl := range s.funcs {
-		if strings.HasPrefix(key, "*") && !wantPointer[key] && !strings.HasSuffix(strings.SplitN(key, ".", 2)[0], "Error") {
+		recvType := strings.SplitN(key, ".", 2)[0]
+		if strings.HasPrefix(key, "*") && !wantPointer[key] && !strings.HasSuffix(recvType, "Error") &&
+			recvType != "*Session" && recvType != "*Accumulator" {
 			t.Errorf("unexpected pointer-receiver method %s (mutable carrier)", key)
 		}
 		for _, list := range []*ast.FieldList{decl.Type.Params, decl.Type.Results} {
@@ -580,10 +589,13 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 			}
 			for _, field := range list.List {
 				for _, v := range carrierViolations(field.Type) {
+					if key == "*Accumulator.AddSeq" && v == "uses iter.Seq (iterator)" {
+						continue
+					}
 					t.Errorf("%s: %s", key, v)
 				}
 				if ident, ok := field.Type.(*ast.Ident); ok && ident.Name == "Conditions" && decl.Type.Params == list &&
-					key != "NewContext" && key != "Context.WithTraps" {
+					key != "NewContext" && key != "Context.WithTraps" && key != "Conditions.Has" {
 					t.Errorf("%s accepts Conditions: trap configuration outside the context", key)
 				}
 			}
@@ -598,10 +610,7 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 			t.Errorf("%s missing: the scan lost its anchors", key)
 		}
 	}
-	if slices.Contains(s.imports, "iter") {
-		t.Error("library imports iter")
-	}
-	container := regexp.MustCompile(`(?i)map|set$|table|cache|container|accumulator|builder`)
+	container := regexp.MustCompile(`(?i)map|set$|table|cache|container|builder`)
 	envelope := regexp.MustCompile(`^(?i:csv|iso|envelope|swift|iban|record|field)|^FIX`)
 	for name, expr := range s.types {
 		for _, v := range carrierViolations(expr) {
@@ -612,7 +621,7 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 			t.Errorf("exported type %s is a container", name)
 		}
 		if container.MatchString(name) {
-			t.Errorf("exported type %s is named as a container or accumulator", name)
+			t.Errorf("exported type %s is named as a container or builder", name)
 		}
 		if envelope.MatchString(name) {
 			t.Errorf("exported type %s is an envelope type", name)
@@ -638,7 +647,7 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 			t.Fatalf("envelope pattern on %s = %v, want %v", name, !want, want)
 		}
 	}
-	for name, want := range map[string]bool{"DecimalMap": true, "DecimalSet": true, "Accumulator": true, "Shape": false, "SumShape": false, "Context": false} {
+	for name, want := range map[string]bool{"DecimalMap": true, "DecimalSet": true, "Accumulator": false, "Shape": false, "SumShape": false, "Context": false} {
 		if container.MatchString(name) != want {
 			t.Fatalf("container pattern on %s = %v, want %v", name, !want, want)
 		}
@@ -921,7 +930,24 @@ func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{"integer.go", "rational.go", "sql.go"}; !slices.Equal(importers, want) {
+	if want := []string{"integer.go", "rational.go", "session.go", "sql.go"}; !slices.Equal(importers, want) {
 		t.Errorf("math/big importers = %v; want only the boundary files %v", importers, want)
+	}
+}
+
+// TestWave2APIGates verifies Wave 2 structural invariants:
+//   - Context fits in <= 24 bytes (compact ABI value)
+//   - Decimal exposes <= 45 exported methods (value + pointer receivers)
+//   - Budget is a pure data alias with 0 methods
+func TestWave2APIGates(t *testing.T) {
+	t.Parallel()
+	if sz := reflect.TypeFor[decimal.Context]().Size(); sz > 24 {
+		t.Errorf("sizeof(Context) = %d, want <= 24", sz)
+	}
+	if n := reflect.TypeFor[*decimal.Decimal]().NumMethod(); n > 45 {
+		t.Errorf("Decimal exported method count = %d, want <= 45", n)
+	}
+	if n := reflect.TypeFor[*decimal.Budget]().NumMethod(); n != 0 {
+		t.Errorf("Budget exported method count = %d, want 0", n)
 	}
 }

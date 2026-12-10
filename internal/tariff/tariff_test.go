@@ -5,7 +5,6 @@ package tariff
 import (
 	"math"
 	"math/bits"
-	"runtime"
 	"testing"
 )
 
@@ -94,40 +93,27 @@ func TestTargetsAndLimits(t *testing.T) {
 		t.Fatalf("DisplayLimit() = %d out of range", DisplayLimit())
 	}
 
-	for _, tc := range []struct {
-		goos, goarch string
-		wordBits     uint64
-		wantOK       bool
-	}{
-		{"linux", "amd64", 64, true},
-		{"linux", "arm64", 64, true},
-		{"ios", "arm64", 64, true},
-		{"js", "wasm", 64, true},
-		{"linux", "386", 32, true},
-		{"linux", "mips", 32, true},
-		{"linux", "amd64", 16, false},
-	} {
-		obj, addr, ok := RuntimeLimits(tc.goos, tc.goarch, tc.wordBits)
-		if ok != tc.wantOK {
-			t.Fatalf("RuntimeLimits(%s,%s,%d) ok=%v want %v", tc.goos, tc.goarch, tc.wordBits, ok, tc.wantOK)
-		}
-		if ok && (obj == 0 || addr == 0) {
-			t.Fatalf("RuntimeLimits(%s,%s,%d) returned zero limit", tc.goos, tc.goarch, tc.wordBits)
-		}
-	}
-
-	if _, _, ok := PortableLimits(32); !ok {
+	if obj, addr, ok := PortableLimits(32); !ok || obj == 0 || addr == 0 {
 		t.Fatal("PortableLimits(32) failed")
 	}
-	if _, _, ok := PortableLimits(64); !ok {
+	if obj, addr, ok := PortableLimits(64); !ok || obj == 0 || addr == 0 {
 		t.Fatal("PortableLimits(64) failed")
+	}
+	if _, _, ok := PortableLimits(16); ok {
+		t.Fatal("PortableLimits(16) unexpectedly succeeded")
 	}
 	if _, _, ok := PortableLimits(128); ok {
 		t.Fatal("PortableLimits(128) unexpectedly succeeded")
 	}
 
-	if zero := TargetFor(runtime.GOOS, runtime.GOARCH, 0); zero != (Target{}) {
+	if zero := TargetFor(0); zero != (Target{}) {
 		t.Fatalf("TargetFor(0) = %+v, want zero Target", zero)
+	}
+	if t64 := TargetFor(64); t64.WordBits != 64 || t64.MaxObjectBytes == 0 || t64.MaxAddressBytes == 0 {
+		t.Fatalf("TargetFor(64) = %+v", t64)
+	}
+	if t32 := TargetFor(32); t32.WordBits != 32 || t32.MaxObjectBytes == 0 || t32.MaxAddressBytes == 0 {
+		t.Fatalf("TargetFor(32) = %+v", t32)
 	}
 }
 

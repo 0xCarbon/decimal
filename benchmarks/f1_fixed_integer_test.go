@@ -82,7 +82,7 @@ func BenchmarkF1FixedInteger(b *testing.B) {
 				b.Fatalf("%s input %d has wrong sign", tc.name, i)
 			}
 			var err error
-			tc.got[i], err = value.Text(0)
+			tc.got[i], err = value.Text()
 			if err != nil {
 				b.Fatal(err)
 			}

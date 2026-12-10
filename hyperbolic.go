@@ -222,89 +222,39 @@ func (ev *evaluator) hyperbolicEnclose(st *evalStage, lo, hi []uint32, pr *evalP
 	return evalOdd(atanh(lo, alo, false), atanh(hi, ahi, true), pr.xNeg)
 }
 
-// Sinh returns sinh d exactly: Sinh(0) is 0; every other finite d returns a
-// *Error with Condition Inexact and a remedy naming SinhWithContext.
-func (d Decimal) Sinh() (Decimal, error) {
-	result, _, err := d.elementary(evalSinh, Decimal{}, Context{}, Budget{}, "Sinh")
-	return result, err
+// Sinh rounds sinh d once to c's precision in c's mode, with guards and traps;
+// Sinh(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Sinh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalSinh, Decimal{}, c, c.Budget(), "Context.Sinh")
 }
 
-// SinhWithContext rounds sinh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Sinh.
-func (d Decimal) SinhWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalSinh, Decimal{}, ctx, ctx.Budget(), "SinhWithContext")
+// Cosh rounds cosh d once to c's precision in c's mode, with guards and traps;
+// Cosh(0) is exact 1E0 and every other finite d is inexact.
+func (c Context) Cosh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalCosh, Decimal{}, c, c.Budget(), "Context.Cosh")
 }
 
-// Cosh returns cosh d exactly: Cosh(0) is 1; every other finite d returns a
-// *Error with Condition Inexact and a remedy naming CoshWithContext.
-func (d Decimal) Cosh() (Decimal, error) {
-	result, _, err := d.elementary(evalCosh, Decimal{}, Context{}, Budget{}, "Cosh")
-	return result, err
+// Tanh rounds tanh d once to c's precision in c's mode, with guards and traps;
+// Tanh(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Tanh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalTanh, Decimal{}, c, c.Budget(), "Context.Tanh")
 }
 
-// CoshWithContext rounds cosh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Cosh.
-func (d Decimal) CoshWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalCosh, Decimal{}, ctx, ctx.Budget(), "CoshWithContext")
+// Asinh rounds asinh d once to c's precision in c's mode, with guards and
+// traps; Asinh(0) is exact 0E0 and every other finite d is inexact.
+func (c Context) Asinh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAsinh, Decimal{}, c, c.Budget(), "Context.Asinh")
 }
 
-// Tanh returns tanh d exactly: Tanh(0) is 0; every other finite d returns a
-// *Error with Condition Inexact and a remedy naming TanhWithContext.
-func (d Decimal) Tanh() (Decimal, error) {
-	result, _, err := d.elementary(evalTanh, Decimal{}, Context{}, Budget{}, "Tanh")
-	return result, err
+// Acosh rounds acosh d ≥ 0 once to c's precision in c's mode, with guards and
+// traps; Acosh(1) is exact 0E0 and d < 1 returns ErrInvalidOperation.
+func (c Context) Acosh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAcosh, Decimal{}, c, c.Budget(), "Context.Acosh")
 }
 
-// TanhWithContext rounds tanh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Tanh.
-func (d Decimal) TanhWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalTanh, Decimal{}, ctx, ctx.Budget(), "TanhWithContext")
-}
-
-// Asinh returns asinh d exactly: Asinh(0) is 0; every other finite d returns
-// a *Error with Condition Inexact and a remedy naming
-// AsinhWithContext.
-func (d Decimal) Asinh() (Decimal, error) {
-	result, _, err := d.elementary(evalAsinh, Decimal{}, Context{}, Budget{}, "Asinh")
-	return result, err
-}
-
-// AsinhWithContext rounds asinh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Asinh.
-func (d Decimal) AsinhWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAsinh, Decimal{}, ctx, ctx.Budget(), "AsinhWithContext")
-}
-
-// Acosh returns acosh d ≥ 0 exactly: Acosh(1) is 0, other d ≥ 1 return a
-// *Error with Condition Inexact and a remedy naming AcoshWithContext,
-// and d < 1 returns ErrInvalidOperation.
-func (d Decimal) Acosh() (Decimal, error) {
-	result, _, err := d.elementary(evalAcosh, Decimal{}, Context{}, Budget{}, "Acosh")
-	return result, err
-}
-
-// AcoshWithContext rounds acosh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Acosh.
-func (d Decimal) AcoshWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAcosh, Decimal{}, ctx, ctx.Budget(), "AcoshWithContext")
-}
-
-// Atanh returns atanh d exactly: Atanh(0) is 0, other d in (−1, 1) return a
-// *Error with Condition Inexact and a remedy naming AtanhWithContext;
-// d = ±1 returns ErrDivisionByZero and |d| > 1 ErrInvalidOperation.
-func (d Decimal) Atanh() (Decimal, error) {
-	result, _, err := d.elementary(evalAtanh, Decimal{}, Context{}, Budget{}, "Atanh")
-	return result, err
-}
-
-// AtanhWithContext rounds atanh d once to the context precision in the
-// context's mode, with guards and traps; the exact case keeps exponent 0 and
-// every other result is inexact. Context{} behaves as Atanh.
-func (d Decimal) AtanhWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.elementary(evalAtanh, Decimal{}, ctx, ctx.Budget(), "AtanhWithContext")
+// Atanh rounds atanh d once to c's precision in c's mode, with guards and
+// traps; Atanh(0) is exact 0E0, d = ±1 returns ErrDivisionByZero, and |d| > 1
+// returns ErrInvalidOperation.
+func (c Context) Atanh(d Decimal) (Decimal, Conditions, error) {
+	return d.elementary(evalAtanh, Decimal{}, c, c.Budget(), "Context.Atanh")
 }

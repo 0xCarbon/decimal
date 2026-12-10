@@ -169,9 +169,9 @@ func FuzzParse(f *testing.F) {
 			return
 		}
 		s := string(data)
-		value, _, err := decimal.ParseWithContext(s, decimal.Context{}.WithBudget(decimal.Budget{
+		value, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{
 			MaxInputBytes: 4096, MaxDigits: 4096,
-		}))
+		}), s)
 		requireFuzzRepresentation(t, value)
 		if scanDecimalShape(s) {
 			oracle, ok := shapeRat(s)
@@ -181,7 +181,7 @@ func FuzzParse(f *testing.F) {
 			if err != nil {
 				t.Fatalf("public parser rejected independent grammar subset %q: %v", s, err)
 			}
-			canonical, err := value.Text(8192)
+			canonical, err := decimal.BudgetContext(decimal.Budget{MaxOutputBytes: 8192}).Text(value)
 			if err != nil {
 				t.Fatalf("Text(Parse(%q)): %v", s, err)
 			}
@@ -191,7 +191,7 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 		if err == nil {
-			canonical, err := value.Text(8192)
+			canonical, err := decimal.BudgetContext(decimal.Budget{MaxOutputBytes: 8192}).Text(value)
 			if err != nil || !json.Valid([]byte(canonical)) {
 				t.Fatalf("public parser accepted %q but canonical text is %q, %v", s, canonical, err)
 			}
@@ -212,9 +212,9 @@ func FuzzRoundtrip(f *testing.F) {
 		if len(s) > 4096 {
 			return
 		}
-		value, _, err := decimal.ParseWithContext(s, decimal.Context{}.WithBudget(decimal.Budget{
+		value, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{
 			MaxInputBytes: 4096, MaxDigits: 4096,
-		}))
+		}), s)
 		requireFuzzRepresentation(t, value)
 		if err != nil {
 			if scanDecimalShape(s) {
@@ -222,7 +222,7 @@ func FuzzRoundtrip(f *testing.F) {
 			}
 			return
 		}
-		canonical, err := value.Text(8192)
+		canonical, err := decimal.BudgetContext(decimal.Budget{MaxOutputBytes: 8192}).Text(value)
 		if err != nil {
 			t.Fatalf("Text(Parse(%q)): %v", s, err)
 		}
@@ -231,7 +231,7 @@ func FuzzRoundtrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("canonical text %q does not parse: %v", canonical, err)
 		}
-		second, err := again.Text(8192)
+		second, err := decimal.BudgetContext(decimal.Budget{MaxOutputBytes: 8192}).Text(again)
 		if err != nil || second != canonical || !again.Equal(value) {
 			t.Fatalf("roundtrip changed %q -> %q -> %q, %v", s, canonical, second, err)
 		}
@@ -292,21 +292,21 @@ func FuzzArithmetic(f *testing.F) {
 		requireFuzzRepresentation(t, prod)
 		exact("Mul", prod, err, new(big.Rat).Mul(ra, rb), x.Exponent()+y.Exponent())
 		{
-			rev, _, _ := y.AddWithContext(x, decimal.Context{}.WithBudget(budget))
+			rev, _, _ := (decimal.Context{}.WithBudget(budget)).Add(y, x)
 			requireFuzzRepresentation(t, rev)
 			if rev.String() != sum.String() {
 				t.Fatalf("Add does not commute: %v + %v = %v, reversed %v", x, y, sum, rev)
 			}
 		}
 		{
-			rev, _, _ := y.MulWithContext(x, decimal.Context{}.WithBudget(budget))
+			rev, _, _ := (decimal.Context{}.WithBudget(budget)).Mul(y, x)
 			requireFuzzRepresentation(t, rev)
 			if rev.String() != prod.String() {
 				t.Fatalf("Mul does not commute: %v * %v = %v, reversed %v", x, y, prod, rev)
 			}
 		}
 		{
-			rev, _, _ := y.SubWithContext(x, decimal.Context{}.WithBudget(budget))
+			rev, _, _ := (decimal.Context{}.WithBudget(budget)).Sub(y, x)
 			requireFuzzRepresentation(t, rev)
 			negative := rev.Neg()
 			requireFuzzRepresentation(t, negative)
@@ -316,11 +316,11 @@ func FuzzArithmetic(f *testing.F) {
 		}
 		p := uint32(1 + len(a)%40)
 		mode := decimal.RoundingMode(len(b) % 7)
-		ctx, err := decimal.NewContext(p, mode, nil, 0)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: p, Rounding: mode, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, cond, err := x.AddWithContext(y, ctx.WithBudget(budget))
+		r, cond, err := ctx.WithBudget(budget).Add(x, y)
 		requireFuzzRepresentation(t, r)
 		if err != nil {
 			t.Fatalf("AddWithContext(%q, %q, p=%d, %v): %v", a, b, p, mode, err)
@@ -365,12 +365,12 @@ func FuzzDivision(f *testing.F) {
 		f.Add(seed.a, seed.b, seed.target, seed.mode)
 	}
 	f.Fuzz(func(t *testing.T, a, b string, target int8, modeByte uint8) {
-		x, _, err := decimal.ParseWithContext(a, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}))
+		x, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}), a)
 		requireFuzzRepresentation(t, x)
 		if err != nil {
 			return
 		}
-		y, _, err := decimal.ParseWithContext(b, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}))
+		y, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}), b)
 		requireFuzzRepresentation(t, y)
 		if err != nil || y.IsZero() || x.Exponent() < -60 || x.Exponent() > 60 || y.Exponent() < -60 || y.Exponent() > 60 {
 			return
@@ -379,7 +379,7 @@ func FuzzDivision(f *testing.F) {
 		rx, _ := new(big.Rat).SetString(x.String())
 		ry, _ := new(big.Rat).SetString(y.String())
 		q := new(big.Rat).Quo(rx, ry)
-		got, cond, err := x.DivToExponent(y, int32(target), mode)
+		got, cond, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).DivToExponent(x, y, int32(target))
 		requireFuzzRepresentation(t, got)
 		scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(target, -target))), nil))
 		v := new(big.Rat).Abs(q)
@@ -508,18 +508,18 @@ func FuzzFromRat(f *testing.F) {
 				t.Fatalf("%s %s: Rat of %v = %s", r.RatString(), what, a, back.RatString())
 			}
 		}
-		a, ac, ae := decimal.FromRatToExponent(r, int32(target), mode)
+		a, ac, ae := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).FromRatToExponent(r, int32(target))
 		requireFuzzRepresentation(t, a)
-		b, bc, be := x.DivToExponent(y, int32(target), mode)
+		b, bc, be := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).DivToExponent(x, y, int32(target))
 		requireFuzzRepresentation(t, b)
 		same("exponent", a, ac, ae, b, bc, be)
-		ctx, err := decimal.NewContext(uint32(1+precByte%60), mode, nil, 0)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: uint32(1 + precByte%60), Rounding: mode, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
-		a, ac, ae = decimal.FromRatWithContext(r, ctx)
+		a, ac, ae = ctx.FromRat(r)
 		requireFuzzRepresentation(t, a)
-		b, bc, be = x.DivWithContext(y, ctx)
+		b, bc, be = ctx.Div(x, y)
 		requireFuzzRepresentation(t, b)
 		same("context", a, ac, ae, b, bc, be)
 		a, ae = decimal.FromRat(r)
@@ -540,7 +540,7 @@ func FuzzFloat64Egress(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
-		d, _, err := decimal.ParseWithContext(text, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 2000}))
+		d, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 2000}), text)
 		requireFuzzRepresentation(t, d)
 		if err != nil || d.Exponent() < -2000 || d.Exponent() > 2000 {
 			return
@@ -556,8 +556,8 @@ func FuzzFloat64Egress(f *testing.F) {
 			}
 			return new(big.Rat).SetFloat64(v)
 		}
-		lo, lc, err1 := d.Float64Rounded(decimal.TowardNegativeInfinity)
-		hi, hc, err2 := d.Float64Rounded(decimal.TowardPositiveInfinity)
+		lo, lc, err1 := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardNegativeInfinity}).Float64(d)
+		hi, hc, err2 := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardPositiveInfinity}).Float64(d)
 		cmpTo := func(v float64) int { // sign(v − exact), ±Inf beyond every decimal
 			if math.IsInf(v, 0) {
 				if v > 0 {
@@ -594,7 +594,7 @@ func FuzzFloat64Egress(f *testing.F) {
 		huge := magnitude.Cmp(new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 1024))) >= 0
 		tiny := exact.Sign() != 0 && magnitude.Cmp(new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Lsh(big.NewInt(1), 1022))) < 0
 		for mode := range decimal.Exact {
-			got, c, err := d.Float64Rounded(mode)
+			got, c, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).Float64(d)
 			if err != nil {
 				t.Fatalf("%s %v: %v", d, mode, err)
 			}
@@ -643,13 +643,13 @@ func FuzzCompareFloat64(f *testing.F) {
 		f.Add(seed.d, seed.bits)
 	}
 	f.Fuzz(func(t *testing.T, text string, bitsIn uint64) {
-		d, _, err := decimal.ParseWithContext(text, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 2000}))
+		d, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 2000}), text)
 		requireFuzzRepresentation(t, d)
 		if err != nil || d.Exponent() < -2000 || d.Exponent() > 2000 {
 			return
 		}
 		g := math.Float64frombits(bitsIn)
-		got, err := d.CompareFloat64(g)
+		got, err := decimal.CompareFloat64(d, g)
 		switch {
 		case math.IsNaN(g):
 			if !errors.Is(err, decimal.ErrInvalidOperation) {
@@ -702,9 +702,9 @@ func FuzzFromFloat64(f *testing.F) {
 			t.Fatalf("FromFloat64Exact(%v) = (%v, %v)", v, e, err)
 		}
 		mode := decimal.RoundingMode(modeByte % 8)
-		a, ac, ae := decimal.FromFloat64ToExponent(v, int32(target), mode)
+		a, ac, ae := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).FromFloat64ToExponent(v, int32(target))
 		requireFuzzRepresentation(t, a)
-		b, bc, be := decimal.FromRatToExponent(r, int32(target), mode)
+		b, bc, be := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).FromRatToExponent(r, int32(target))
 		requireFuzzRepresentation(t, b)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%v t=%d %v: (%v, %v, %v) vs FromRat (%v, %v, %v)", v, target, mode, a, ac, ae, b, bc, be)
@@ -718,20 +718,20 @@ func FuzzFromFloat64(f *testing.F) {
 		if precByte&0x40 != 0 {
 			traps = decimal.Inexact | decimal.Underflow
 		}
-		ctx, err := decimal.NewContext(uint32(1+precByte%60), mode, guards, traps)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: uint32(1 + precByte%60), Rounding: mode, Guards: guards, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
 		// The budgeted form is the unbudgeted result or a resource refusal.
 		limit := decimal.Budget{MaxWork: uint64(precByte) * 40, MaxDigits: uint64(modeByte%50 + 1)}
-		q, qc, qe := decimal.FromFloat64ToExponentWithBudget(v, int32(target), mode, limit)
+		q, qc, qe := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode, Budget: limit}).FromFloat64ToExponent(v, int32(target))
 		requireFuzzRepresentation(t, q)
 		if qe != nil && !errors.Is(qe, decimal.ErrInsufficientStorage) && (ae == nil) || qe == nil && (ae != nil || !q.Equal(a) || qc != ac) {
 			t.Fatalf("%v t=%d %v budget %+v: (%v, %v, %v) vs (%v, %v, %v)", v, target, mode, limit, q, qc, qe, a, ac, ae)
 		}
-		a, ac, ae = decimal.FromFloat64WithContext(v, ctx)
+		a, ac, ae = ctx.FromFloat64(v)
 		requireFuzzRepresentation(t, a)
-		b, bc, be = decimal.FromRatWithContext(r, ctx)
+		b, bc, be = ctx.FromRat(r)
 		requireFuzzRepresentation(t, b)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%v %+v %v: (%v, %v, %v) vs FromRat (%v, %v, %v)", v, guards, mode, a, ac, ae, b, bc, be)
@@ -755,9 +755,9 @@ func FuzzParseToExponent(f *testing.F) {
 		// Budgeted calls: an unbudgeted pad toward MinInt32 would demand
 		// about 2^31 digits per fuzz worker.
 		limit := decimal.Budget{MaxDigits: 1 << 20}
-		a, ac, ae := decimal.ParseToExponentWithBudget(s, target, mode, limit)
+		a, ac, ae := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode, Budget: limit}), s, target)
 		requireFuzzRepresentation(t, a)
-		b, bc, be := decimal.ParseToExponentWithBudget([]byte(s), target, mode, limit)
+		b, bc, be := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode, Budget: limit}), []byte(s), target)
 		requireFuzzRepresentation(t, b)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%q: string (%v, %v, %v) vs bytes (%v, %v, %v)", s, a, ac, ae, b, bc, be)
@@ -926,7 +926,7 @@ func FuzzTwosComplement(f *testing.F) {
 			if err != nil {
 				t.Fatalf("%x: %v", b, err)
 			}
-			out, err := d.AppendTwosComplement(nil, len(b), order)
+			out, err := decimal.AppendTwosComplement(nil, d, len(b), order)
 			if err != nil || !bytes.Equal(out, b) {
 				t.Fatalf("%x %v: re-encoded %x, %v", b, order, out, err)
 			}
@@ -960,12 +960,12 @@ func FuzzQuoRem(f *testing.F) {
 		f.Add(seed.a, seed.b, seed.gap)
 	}
 	f.Fuzz(func(t *testing.T, a, b string, gap int16) {
-		x, _, err := decimal.ParseWithContext(a, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}))
+		x, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}), a)
 		requireFuzzRepresentation(t, x)
 		if err != nil {
 			return
 		}
-		y0, _, err := decimal.ParseWithContext(b, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}))
+		y0, _, err := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 200}), b)
 		requireFuzzRepresentation(t, y0)
 		if err != nil || y0.IsZero() {
 			return
@@ -1103,7 +1103,7 @@ func FuzzQuantize(f *testing.F) {
 			}
 		}
 		if k == 0 {
-			ri, rc, err := x.RoundToIntegral(mode)
+			ri, rc, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: mode}).RoundToIntegral(x)
 			requireFuzzRepresentation(t, ri)
 			if err != nil || ri.String() != q.String() || rc != cond {
 				t.Fatalf("RoundToIntegral(%q, %v) = %v %v %v, Quantize gave %v %v", s, mode, ri, rc, err, q, cond)

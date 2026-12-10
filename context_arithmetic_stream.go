@@ -229,8 +229,8 @@ func contextRunSum(p *contextPlan, ctx *Context, budget limits, op string) (Deci
 		return contextExactZero(p, budget, op)
 	}
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 	}
 	return finishContext(r, divExactClass, p.ideal, etiny, p.ideal, p.negative, ctx, p.base, budget, op)
 }
@@ -269,18 +269,18 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 		cut = length - precision
 	}
 	var tiny bool
-	if ctx.guarded {
-		maxLength := int64(ctx.guards.Emax) - p.ideal + 1
+	if ctx.guarded() {
+		maxLength := int64(ctx.emax) - p.ideal + 1
 		if maxLength <= 0 || length > uint64(maxLength) {
 			if ctx.rounding == Exact {
 				return contextExactRefusal(op)
 			}
 			return contextOverflow(p.base, p.negative, ctx, budget, op)
 		}
-		minLength := int64(ctx.guards.Emin) - p.ideal + 1
+		minLength := int64(ctx.emin) - p.ideal + 1
 		tiny = minLength > 0 && length < uint64(minLength)
 		if tiny {
-			etiny := int64(ctx.guards.Emin) - int64(ctx.precision-1)
+			etiny := int64(ctx.emin) - int64(ctx.precision-1)
 			quantum := etiny - p.ideal
 			if quantum > 0 && uint64(quantum) > cut {
 				cut = uint64(quantum)
@@ -368,8 +368,8 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 	if inexact {
 		events |= Inexact | roundingDirection(up, p.negative)
 	}
-	if ctx.guarded {
-		if !zero && (exponent > int64(ctx.guards.Emax) || n > uint64(int64(ctx.guards.Emax)-exponent+1)) {
+	if ctx.guarded() {
+		if !zero && (exponent > int64(ctx.emax) || n > uint64(int64(ctx.emax)-exponent+1)) {
 			return contextOverflow(p.base, p.negative, ctx, budget, op)
 		}
 		if tiny {
@@ -382,8 +382,11 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
 		return contextFailure(op, ErrExponentRange)
 	}
-	if !admitted(budget.MaxDigits, n, true) || !contextFinalWork(p.base, n, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, n, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(p.base, n, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	if zero {
 		return contextOutcome(zeroDecimal(int32(exponent)), events, ctx.traps, op)
@@ -399,6 +402,9 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return contextOutcome(publishInlineArithmetic(out, int32(exponent), p.negative), events, ctx.traps, op)
+	}
+	if err := publishAllocCheck(budget, n, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
 	}
 	if count <= slowSmallLimbs {
 		var scratch [slowSmallLimbs]uint32
@@ -422,8 +428,11 @@ func contextExactZero(p *contextPlan, budget limits, op string) (Decimal, Condit
 	if p.ideal < math.MinInt32 || p.ideal > math.MaxInt32 {
 		return contextFailure(op, ErrExponentRange)
 	}
-	if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(p.base, 1, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, 1, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(p.base, 1, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	return zeroDecimal(int32(p.ideal)), 0, nil
 }
@@ -500,14 +509,17 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 
 func contextOverflow(base uint64, negative bool, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	n := uint64(ctx.precision)
-	if !admitted(budget.MaxDigits, n, true) || !contextFinalWork(base, n, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, n, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(base, n, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	count, err := arithmeticLimbCount(n, op)
 	if err != nil {
 		return Decimal{}, 0, err
 	}
-	exponent := int32(int64(ctx.guards.Emax) - int64(ctx.precision) + 1)
+	exponent := int32(int64(ctx.emax) - int64(ctx.precision) + 1)
 	// Bmax lies strictly toward zero from the exact overflowing value.
 	events := Overflow | Inexact | Rounded | roundingDirection(false, negative)
 	fill := func(out []uint32) {
@@ -524,6 +536,9 @@ func contextOverflow(base uint64, negative bool, ctx Context, budget limits, op 
 		out := inline[:count]
 		fill(out)
 		return contextOutcome(publishInlineArithmetic(out, exponent, negative), events, ctx.traps, op)
+	}
+	if err := publishAllocCheck(budget, n, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
 	}
 	if count <= slowSmallLimbs {
 		var scratch [slowSmallLimbs]uint32

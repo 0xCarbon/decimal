@@ -84,8 +84,8 @@ func TestPropertyLawControls(t *testing.T) {
 		}},
 		{"add rounds to 18 digits", "add-associates", func(o *lawOps) {
 			o.add = func(x, y decimal.Decimal) (decimal.Decimal, error) {
-				c, _ := decimal.NewContext(18, decimal.TiesToEven, nil, 0)
-				s, _, err := x.AddWithContext(y, c)
+				c, _ := decimal.NewContext(decimal.ContextConfig{Precision: 18, Rounding: decimal.TiesToEven})
+				s, _, err := c.Add(x, y)
 				return s, err
 			}
 		}},
@@ -94,7 +94,7 @@ func TestPropertyLawControls(t *testing.T) {
 				if cut, _, err := y.Quantize(y.Exponent()+1, decimal.TowardZero); err == nil {
 					y = cut
 				}
-				return x.AddWithContext(y, c)
+				return c.Add(x, y)
 			}
 		}},
 		{"rounding bumps results ending in 9", "rounding-is-monotone", func(o *lawOps) {
@@ -113,7 +113,7 @@ func TestPropertyLawControls(t *testing.T) {
 				if m == decimal.Exact && p > 1 {
 					p--
 				}
-				return x.RoundToPrecision(p, m)
+				return ctx(int(p), m).RoundToPrecision(x)
 			}
 		}},
 		{"directed modes swapped", "directed-modes-enclose-the-exact-value", func(o *lawOps) {
@@ -137,8 +137,8 @@ func TestPropertyLawControls(t *testing.T) {
 		}},
 		{"compare ignores the exponent", "compare-equal-and-hash-agree", func(o *lawOps) {
 			o.compare = func(x, y decimal.Decimal) int {
-				xc, _, _ := x.CoefficientInt128()
-				yc, _, _ := y.CoefficientInt128()
+				xc, _, _ := decimal.CoefficientInt128(x)
+				yc, _, _ := decimal.CoefficientInt128(y)
 				return cmpInt(xc, yc)
 			}
 		}},
@@ -226,64 +226,78 @@ func TestOperationsNeverPanicOnArbitraryInput(t *testing.T) {
 		if rng.IntN(2) == 0 {
 			g = nil
 		}
-		c, _ := decimal.NewContext(p, mode, g, decimal.Conditions(rng.IntN(1<<13)))
+		c, _ := decimal.NewContext(decimal.ContextConfig{
+			Precision: p,
+			Rounding:  mode,
+			Guards:    g,
+			Traps:     decimal.Conditions(rng.IntN(1 << 13)),
+		})
 		k, n := exps[rng.IntN(len(exps))], int32(rng.IntN(7)-3)
 		b := randBytes()
 		// Every call is budgeted or bounded by its own contract: the
 		// extreme exponents make unbudgeted exact work gap-sized.
 		budget := decimal.Budget{MaxDigits: 1 + uint64(rng.IntN(512)), MaxWork: 1 + uint64(rng.IntN(4096))}
-		display := decimal.DisplayOptions{Mode: mode, Budget: decimal.Budget{MaxOutputBytes: 1 + uint64(rng.IntN(512)), MaxWork: 1 + uint64(rng.IntN(4096))}}
+		displayBudget := decimal.Budget{MaxOutputBytes: 1 + uint64(rng.IntN(512)), MaxWork: 1 + uint64(rng.IntN(4096))}
 		conv := decimal.Budget{MaxInputDigits: 64, MaxDigits: 64, MaxWork: 4096}
 		parseBudget := decimal.Budget{MaxInputBytes: 64, MaxDigits: 64}
+		bctx := decimal.BudgetContext(budget)
+		pctx := decimal.BudgetContext(parseBudget)
+		cb := c.WithBudget(budget)
+		cp := c.WithBudget(parseBudget)
+		convCtx := decimal.BudgetContext(conv)
+		modeCtx, _ := decimal.NewContext(decimal.ContextConfig{Rounding: mode})
+		modeBudgetCtx := modeCtx.WithBudget(budget)
+		modeParseCtx := modeCtx.WithBudget(parseBudget)
+		displayCtx := modeCtx.WithBudget(displayBudget)
+		scanCtx := decimal.BudgetContext(decimal.Budget{MaxInputBytes: 64, MaxDigits: 64, MaxWork: 4096})
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					t.Fatalf("case %d panicked: %v (x=%v y=%v mode=%d p=%d guards=%v k=%d n=%d bytes=%q)", i, r, x, y, mode, p, g, k, n, b)
 				}
 			}()
-			if _, _, err := x.AddWithContext(y, decimal.Context{}.WithBudget(budget)); err == nil {
+			if _, _, err := bctx.Add(x, y); err == nil {
 				admitted++
 			}
-			if _, _, err := decimal.ParseWithContext(b, decimal.Context{}.WithBudget(parseBudget)); err == nil {
+			if _, _, err := decimal.ParseContext(pctx, b); err == nil {
 				parsed++
 			}
-			_, _, _ = x.AddWithContext(y, c.WithBudget(budget))
-			_, _, _ = x.SubWithContext(y, c.WithBudget(budget))
-			_, _, _ = x.MulWithContext(y, decimal.Context{}.WithBudget(budget))
-			_, _, _ = x.MulWithContext(y, c.WithBudget(budget))
-			_, _, _ = x.DivWithContext(y, decimal.Context{}.WithBudget(budget))
-			_, _, _ = x.DivWithContext(y, c.WithBudget(budget))
-			_, _, _ = x.DivToExponentWithBudget(y, k, mode, budget)
-			_, _, _ = x.QuantizeWithContext(k, c.WithBudget(budget))
-			_, _, _ = x.RoundToIntegralWithContext(c.WithBudget(budget))
-			_, _, _ = x.RoundToPrecisionWithContext(c.WithBudget(budget))
-			_, _, _ = x.RoundToMultipleWithBudget(y, mode, budget)
-			_, _, _ = x.SqrtWithContext(c.WithBudget(budget))
-			_, _, _ = x.PowWithContext(n, decimal.Context{}.WithBudget(budget))
-			_, _, _ = x.PowWithContext(n, c.WithBudget(budget))
-			_, _, _ = x.Float64Rounded(mode)
-			_, _ = x.CompareFloat64(math.Float64frombits(rng.Uint64()))
-			_, _ = x.Text(uint64(rng.IntN(64)))
-			_, _ = x.FixedWithOptions(uint64(rng.IntN(64)), display)
-			_, _ = x.ScientificWithOptions(uint64(rng.IntN(64)), display)
-			_, _ = x.EngineeringWithBudget(display.Budget)
-			_, _ = x.BigIntWithBudget(nil, conv)
-			_, _ = x.RatWithBudget(nil, conv)
+			_, _, _ = cb.Add(x, y)
+			_, _, _ = cb.Sub(x, y)
+			_, _, _ = bctx.Mul(x, y)
+			_, _, _ = cb.Mul(x, y)
+			_, _, _ = bctx.Div(x, y)
+			_, _, _ = cb.Div(x, y)
+			_, _, _ = modeBudgetCtx.DivToExponent(x, y, k)
+			_, _, _ = cb.Quantize(x, k)
+			_, _, _ = cb.RoundToIntegral(x)
+			_, _, _ = cb.RoundToPrecision(x)
+			_, _, _ = modeBudgetCtx.RoundToMultiple(x, y)
+			_, _, _ = cb.Sqrt(x)
+			_, _, _ = bctx.Pow(x, n)
+			_, _, _ = cb.Pow(x, n)
+			_, _, _ = modeCtx.Float64(x)
+			_, _ = decimal.CompareFloat64(x, math.Float64frombits(rng.Uint64()))
+			_, _ = decimal.BudgetContext(decimal.Budget{MaxOutputBytes: uint64(rng.IntN(64))}).Text(x)
+			_, _ = displayCtx.Fixed(x, int32(rng.IntN(64)))
+			_, _ = displayCtx.Scientific(x, uint32(rng.IntN(64)))
+			_, _ = decimal.BudgetContext(displayBudget).Engineering(x)
+			_, _ = convCtx.BigInt(x, nil)
+			_, _ = convCtx.Rat(x, nil)
 			_, _ = x.Int64()
-			_, _ = x.AppendTwosComplement(nil, rng.IntN(20), binary.BigEndian)
-			_, _ = decimal.SumWithBudget([]decimal.Decimal{x, y}, budget)
-			_, _, _ = decimal.ParseWithContext(b, decimal.Context{}.WithBudget(parseBudget))
-			_, _, _ = decimal.ParseToExponentWithBudget(b, k, mode, parseBudget)
-			_, _, _ = decimal.ParseWithContext(b, c.WithBudget(parseBudget))
-			_, _ = decimal.ParseJSONWithBudget(b, parseBudget)
-			_, _ = decimal.NewTwosComplementWithBudget(b, binary.LittleEndian, k, conv)
-			_, _, _ = decimal.FromFloat64ToExponentWithBudget(math.Float64frombits(rng.Uint64()), k, mode, budget)
-			_, _, _ = decimal.FromFloat64WithContext(math.Float64frombits(rng.Uint64()), c)
-			_, _, _ = decimal.FromRatToExponentWithBudget(big.NewRat(rng.Int64(), 1+rng.Int64N(1<<40)), k, mode, budget)
-			var d decimal.Decimal
-			_ = d.ScanWithBudget(b, decimal.Budget{MaxInputBytes: 64, MaxDigits: 64, MaxWork: 4096})
-			_ = d.ScanWithBudget(string(b), decimal.Budget{MaxInputBytes: 64, MaxDigits: 64, MaxWork: 4096})
-			_ = d.ComposeWithBudget(byte(rng.IntN(4)), rng.IntN(2) == 0, b, k, conv)
+			_, _ = decimal.AppendTwosComplement(nil, x, rng.IntN(20), binary.BigEndian)
+			_, _, _ = bctx.Sum(x, y)
+			_, _, _ = decimal.ParseContext(pctx, b)
+			_, _, _ = decimal.ParseToExponent(modeParseCtx, b, k)
+			_, _, _ = decimal.ParseContext(cp, b)
+			_, _ = pctx.ParseJSON(b)
+			_, _ = convCtx.NewTwosComplement(b, binary.LittleEndian, k)
+			_, _, _ = modeBudgetCtx.FromFloat64ToExponent(math.Float64frombits(rng.Uint64()), k)
+			_, _, _ = c.FromFloat64(math.Float64frombits(rng.Uint64()))
+			_, _, _ = modeBudgetCtx.FromRatToExponent(big.NewRat(rng.Int64(), 1+rng.Int64N(1<<40)), k)
+			_, _ = scanCtx.Scan(b)
+			_, _ = scanCtx.Scan(string(b))
+			_, _ = convCtx.Compose(byte(rng.IntN(4)), rng.IntN(2) == 0, b, k)
 		}()
 	}
 	// Non-vacuity: the inputs reach the operations, not only their

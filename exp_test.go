@@ -54,7 +54,7 @@ func TestExpMatchesOracleInEveryMode(t *testing.T) {
 		mode := inexactModes[i%len(inexactModes)]
 		xr := oracleRat(x)
 		want := oracleDecide(t, func(prec uint) (*big.Rat, *big.Rat) { return oracleExp(xr, prec) }, int64(p), mode)
-		got, c, err := x.ExpWithContext(mustContext(t, p, mode))
+		got, c, err := mustContext(t, p, mode).Exp(x)
 		oracleMatch(t, fmt.Sprintf("Exp(%s) p=%d %v", x, p, mode), got, c, err, want)
 		checked++
 	}
@@ -68,22 +68,22 @@ func TestExpMatchesOracleInEveryMode(t *testing.T) {
 func TestExpExactAndRefusals(t *testing.T) {
 	t.Parallel()
 	for _, zero := range []Decimal{New(0, 0), New(0, -7), New(0, 5)} {
-		got, err := zero.Exp()
-		if err != nil || got.String() != "1" || got.Exponent() != 0 {
-			t.Fatalf("Exp(%s) = %s, %v", zero, got, err)
+		got, c, err := ExactContext().Exp(zero)
+		if err != nil || got.String() != "1" || got.Exponent() != 0 || c != 0 {
+			t.Fatalf("Exp(%s) = %s %v, %v", zero, got, c, err)
 		}
-		got, c, err := zero.ExpWithContext(mustContext(t, 5, Exact))
+		got, c, err = mustContext(t, 5, Exact).Exp(zero)
 		if err != nil || got.String() != "1" || c != 0 {
 			t.Fatalf("Exp(0) Exact = %s %v %v", got, c, err)
 		}
 	}
 	var ce *Error
 	for _, x := range []Decimal{New(1, 0), New(-1, -30), New(5, 3)} {
-		got, err := x.Exp()
-		if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Remedy != expRemedy || ce.Op != "Exp" || !got.isZero() {
+		got, _, err := ExactContext().Exp(x)
+		if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Remedy != expRemedy || ce.Op != "Context.Exp" || !got.isZero() {
 			t.Fatalf("Exp(%s) = %s, %v", x, got, err)
 		}
-		_, c, err := x.ExpWithContext(mustContext(t, 9, Exact))
+		_, c, err := mustContext(t, 9, Exact).Exp(x)
 		if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || c != 0 {
 			t.Fatalf("Exp(%s) Exact: %v %v", x, c, err)
 		}
@@ -114,28 +114,28 @@ func TestExpCompactExtremes(t *testing.T) {
 		{tiny.Neg(), 16, TowardPositiveInfinity, "1.000000000000000", Inexact | Rounded | Increased},
 	}
 	for _, tc := range cases {
-		got, c, err := tc.x.ExpWithContext(mustContext(t, tc.p, tc.mode))
+		got, c, err := mustContext(t, tc.p, tc.mode).Exp(tc.x)
 		if err != nil || got.String() != tc.want || c != tc.c {
 			t.Fatalf("Exp(%s) p=%d %v = %s %v %v, want %s %v", tc.x, tc.p, tc.mode, got, c, err, tc.want, tc.c)
 		}
 	}
 	for _, x := range []Decimal{New(1, 11), New(-1, 11), New(5, 9), New(-5, 9), New(1, 2147483647)} {
-		_, _, err := x.ExpWithContext(mustContext(t, 16, TiesToEven))
+		_, _, err := mustContext(t, 16, TiesToEven).Exp(x)
 		if !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("Exp(%s) unguarded: %v", x, err)
 		}
 	}
-	d64 := Decimal64Context()
-	got, c, err := New(1, 2147483647).ExpWithContext(d64)
+	d64 := Decimal64()
+	got, c, err := d64.Exp(New(1, 2147483647))
 	if err != nil || got.String() != "9.999999999999999E+384" || c != Overflow|Inexact|Rounded|Decreased {
 		t.Fatalf("guarded huge: %s %v %v", got, c, err)
 	}
-	got, c, err = New(-1, 2147483647).ExpWithContext(d64)
+	got, c, err = d64.Exp(New(-1, 2147483647))
 	if err != nil || !got.isZero() || got.Exponent() != -398 || c != Subnormal|Underflow|Inexact|Rounded|Decreased {
 		t.Fatalf("guarded tiny: %s %v %v", got, c, err)
 	}
 	up, _ := d64.withRounding(TowardPositiveInfinity)
-	got, c, err = New(-1000, 0).ExpWithContext(up)
+	got, c, err = up.Exp(New(-1000, 0))
 	if err != nil || got.String() != "1E-398" || c != Subnormal|Underflow|Inexact|Rounded|Increased {
 		t.Fatalf("guarded tiny up: %s %v %v", got, c, err)
 	}
@@ -145,9 +145,9 @@ func TestExpCompactExtremes(t *testing.T) {
 func (c Context) withRounding(mode RoundingMode) (Context, error) {
 	g, ok := c.ExponentGuards()
 	if !ok {
-		return NewContext(c.precision, mode, nil, c.traps)
+		return NewContext(ContextConfig{Precision: c.precision, Rounding: mode, Guards: nil, Traps: c.traps})
 	}
-	return NewContext(c.precision, mode, &g, c.traps)
+	return NewContext(ContextConfig{Precision: c.precision, Rounding: mode, Guards: &g, Traps: c.traps})
 }
 
 // TestAdaptiveExactZeroContext checks the exact zero context and
@@ -160,27 +160,23 @@ func TestAdaptiveExactZeroContext(t *testing.T) {
 	half, _ := Parse("0.5")
 	nine4, _ := Parse("2.25")
 	type call func(ctx Context) (Decimal, Conditions, error)
-	bare := func(f func() (Decimal, error)) call {
-		return func(Context) (Decimal, Conditions, error) { d, err := f(); return d, 0, err }
-	}
 	for _, tc := range []struct {
 		name    string
-		bare    call
 		context call
 		want    string
 		remedy  string
 	}{
-		{"Exp(0)", bare(Zero().Exp), Zero().ExpWithContext, "1", ""},
-		{"Ln(1)", bare(One().Ln), One().LnWithContext, "0", ""},
-		{"Log10(1E+10)", bare(New(1, 10).Log10), New(1, 10).Log10WithContext, "10", ""},
-		{"4^.5", bare(func() (Decimal, error) { return New(4, 0).PowDecimal(half) }), func(c Context) (Decimal, Conditions, error) { return New(4, 0).PowDecimalWithContext(half, c) }, "2", ""},
-		{"Exp(1)", bare(One().Exp), One().ExpWithContext, "", expRemedy},
-		{"Ln(2)", bare(New(2, 0).Ln), New(2, 0).LnWithContext, "", lnRemedy},
-		{"Log10(2)", bare(New(2, 0).Log10), New(2, 0).Log10WithContext, "", log10Remedy},
-		{"(9/4)^-.5", bare(func() (Decimal, error) { return nine4.PowDecimal(half.Neg()) }), func(c Context) (Decimal, Conditions, error) { return nine4.PowDecimalWithContext(half.Neg(), c) }, "", powDecimalRemedy},
+		{"Exp(0)", func(c Context) (Decimal, Conditions, error) { return c.Exp(Zero()) }, "1", ""},
+		{"Ln(1)", func(c Context) (Decimal, Conditions, error) { return c.Ln(One()) }, "0", ""},
+		{"Log10(1E+10)", func(c Context) (Decimal, Conditions, error) { return c.Log10(New(1, 10)) }, "10", ""},
+		{"4^.5", func(c Context) (Decimal, Conditions, error) { return c.PowDecimal(New(4, 0), half) }, "2", ""},
+		{"Exp(1)", func(c Context) (Decimal, Conditions, error) { return c.Exp(One()) }, "", expRemedy},
+		{"Ln(2)", func(c Context) (Decimal, Conditions, error) { return c.Ln(New(2, 0)) }, "", lnRemedy},
+		{"Log10(2)", func(c Context) (Decimal, Conditions, error) { return c.Log10(New(2, 0)) }, "", log10Remedy},
+		{"(9/4)^-.5", func(c Context) (Decimal, Conditions, error) { return c.PowDecimal(nine4, half.Neg()) }, "", powDecimalRemedy},
 	} {
-		for _, run := range []call{tc.bare, tc.context} {
-			got, c, err := run(Context{})
+		for _, ctx := range []Context{{}, ExactContext()} {
+			got, c, err := tc.context(ctx)
 			if tc.want != "" {
 				if err != nil || got.String() != tc.want || got.Exponent() != 0 || c != 0 {
 					t.Fatalf("%s = %s E%d %v %v", tc.name, got, got.Exponent(), c, err)

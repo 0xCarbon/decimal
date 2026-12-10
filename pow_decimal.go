@@ -11,30 +11,15 @@ import (
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
-const powDecimalRemedy = "non-terminating power: supply a finite-precision context (PowDecimalWithContext)"
+const powDecimalRemedy = "non-terminating power: supply a finite-precision context (Context.PowDecimal)"
 
-// PowDecimal returns d^y exactly for a Decimal exponent y. An
-// int32-valued y is Pow(y): the repeated-multiplication cohort, or the
-// reciprocal cohort for y < 0, and 0⁰ = 1. Other integral y extend the same
-// cohorts to the full exponent domain. A noninteger y whose power is a
-// finite decimal gives its shortest representable cohort: 4^0.5 is exactly
-// 2. A power that is irrational or not a finite decimal, such as 2^0.5 or
-// (9/4)^−0.5 = 2/3, returns a *Error with Condition Inexact and a
-// remedy naming PowDecimalWithContext. A negative d with a noninteger y
-// returns ErrInvalidOperation, even where a real odd root exists; zero to
-// a negative power returns ErrDivisionByZero, and zero to a positive
-// noninteger power is 0.
-func (d Decimal) PowDecimal(y Decimal) (Decimal, error) {
-	result, _, err := d.powDecimal(y, Context{}, Budget{}, "PowDecimal")
-	return result, err
-}
-
-// PowDecimalWithContext rounds d^y once to the context precision in the
-// context's mode, with guards and traps. Exact powers keep the cohort
-// nearest the ideal one that fits; mathematical exactness alone decides
-// Inexact, so (81/16)^0.5 = 2.25 at two digits is an exact tie.
-func (d Decimal) PowDecimalWithContext(y Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.powDecimal(y, ctx, ctx.Budget(), "PowDecimalWithContext")
+// PowDecimal rounds d^y once to c's precision in c's mode, with guards and
+// traps. Exact powers keep the cohort nearest the ideal one that fits;
+// mathematical exactness alone decides Inexact, so (81/16)^0.5 = 2.25 at two
+// digits is an exact tie. ExactContext computes exact finite powers and
+// refuses irrational or non-terminating ones with Inexact.
+func (c Context) PowDecimal(d, y Decimal) (Decimal, Conditions, error) {
+	return d.powDecimal(y, c, c.Budget(), "Context.PowDecimal")
 }
 
 func (d Decimal) powDecimal(y Decimal, ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
@@ -104,7 +89,7 @@ func (ev *evaluator) powDecimal(x, y Decimal, ctx Context, op string) (Decimal, 
 			ev.fail(evaluationStatus{code: ErrInsufficientStorage})
 			return ev.failure(op)
 		}
-		if p == 0 || !ctx.guarded {
+		if p == 0 || !ctx.guarded() {
 			return contextFailure(op, ErrExponentRange)
 		}
 		if ctx.rounding == Exact {
@@ -189,7 +174,7 @@ func (ev *evaluator) powOutOfRange(neg, tiny bool, ctx *Context, op string) (Dec
 	if !tiny {
 		return ev.overflow(neg, ctx, op)
 	}
-	etiny := int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	etiny := int64(ctx.emin) - (int64(ctx.precision) - 1)
 	var r [1]uint32
 	return ev.finish(r[:0], divBelow, etiny, etiny, etiny, neg, ctx, op)
 }
@@ -215,7 +200,7 @@ func powSaturatedProduct(y Decimal, e int32) int64 {
 // admitted as one phase of Pow's completion Cost (its work plus cumulative
 // heap bound), then the adaptive family's result digit cap.
 func (ev *evaluator) powInt32(x Decimal, n int32, ctx Context, op string) (Decimal, Conditions, error) {
-	est, err := cost.EstimatePow(x.Shape(), n, ctx.Spec())
+	est, err := cost.EstimatePow(ShapeOf(x), n, ctx.Spec())
 	switch {
 	case err == nil:
 		ev.fail(ev.meter.phase(est.WorkUnits, est.HeapBytes))

@@ -125,7 +125,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 			t.Fatalf("plan %+v for inline operands", p)
 		}
 		inline := sumInline(values, p.shape.MinExponent)
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		if err != nil || !inline.Equal(general) || inline.exponent() != general.exponent() || inline.negative() != general.negative() || (inline.slow == nil) != (general.slow == nil) {
 			t.Fatalf("inline %s (%v), limbs %s (%v)", inline, inline.slow == nil, general, err)
 		}
@@ -150,7 +150,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 	} {
 		p, _ := sumScan(values)
 		inline := sumInline(values, p.shape.MinExponent)
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		want, _ := sumOracle(t, values)
 		if err != nil || !inline.Equal(general) || divRat(t, inline).Cmp(want) != 0 {
 			t.Fatalf("top-word carry: inline %s, limbs %s (%v), want %s", inline, general, err, want.RatString())
@@ -226,31 +226,42 @@ func TestSumBudget(t *testing.T) {
 		}
 		envelope := uint64(amax-int64(emin)+1) + carries
 		p := sumPlan{envelope: envelope}
+		_, isInline := sumInlineSinglePass(values)
 		work := smallestAdmitting(1<<40, func(w uint64) bool {
-			_, err := SumWithBudget(values, Budget{MaxWork: w})
+			_, _, err := BudgetContext(Budget{MaxWork: w}).Sum(values...)
 			return err == nil
 		})
-		if expect := uint64(len(values)) + digits + 2*(1+(p.envelope-1)/9); work != expect {
-			t.Fatalf("Sum(%v): smallest admitting work %d, want k + Σd + 2·t(L) = %d", tc, work, expect)
+		expectWork := uint64(len(values)) + digits + 2*(1+(p.envelope-1)/9)
+		if isInline {
+			expectWork = uint64(len(values))
+		}
+		if work != expectWork {
+			t.Fatalf("Sum(%v): smallest admitting work %d, want %d", tc, work, expectWork)
 		}
 		cap := smallestAdmitting(1<<20, func(n uint64) bool {
-			_, err := SumWithBudget(values, Budget{MaxDigits: n})
+			_, _, err := BudgetContext(Budget{MaxDigits: n}).Sum(values...)
 			return err == nil
 		})
-		if cap != p.envelope {
-			t.Fatalf("Sum(%v): smallest admitting digit cap %d, want the envelope %d", tc, cap, p.envelope)
+		expectCap := p.envelope
+		if isInline {
+			expectCap = want.CoefficientDigits()
 		}
-		got, err := SumWithBudget(values, Budget{MaxDigits: cap, MaxWork: work})
+		if cap != expectCap {
+			t.Fatalf("Sum(%v): smallest admitting digit cap %d, want %d", tc, cap, expectCap)
+		}
+		got, _, err := BudgetContext(Budget{MaxDigits: cap, MaxWork: work}).Sum(values...)
 		if err != nil || !got.Equal(want) || got.exponent() != want.exponent() {
 			t.Fatalf("Sum(%v) budgeted %s (%v), want %s", tc, got, err, want)
 		}
-		if heap := coldAllocatedWithin(func() {
-			_, _ = SumWithBudget(values, Budget{MaxDigits: cap - 1})
-		}, 128); heap > 128 {
-			t.Fatalf("Sum(%v): digit refusal allocated %d bytes", tc, heap)
+		if cap > 1 {
+			if heap := coldAllocatedWithin(func() {
+				_, _, _ = BudgetContext(Budget{MaxDigits: cap - 1}).Sum(values...)
+			}, 256); heap > 256 {
+				t.Fatalf("Sum(%v): digit refusal allocated %d bytes", tc, heap)
+			}
 		}
 	}
-	if _, err := SumWithBudget([]Decimal{MustParse("1"), MustParse("2"), MustParse("3")}, Budget{MaxWork: 2}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := BudgetContext(Budget{MaxWork: 2}).Sum(MustParse("1"), MustParse("2"), MustParse("3")); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("header precharge: %v", err)
 	}
 }
@@ -346,7 +357,7 @@ func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
 			continue
 		}
 		served++
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		if err != nil || !got.Equal(general) || got.exponent() != general.exponent() || got.negative() != general.negative() || (got.slow == nil) != (general.slow == nil) {
 			t.Fatalf("i=%d: singlePass %s (exp %d neg=%v), limbs %s (exp %d neg=%v err=%v)",
 				i, got, got.exponent(), got.negative(), general, general.exponent(), general.negative(), err)

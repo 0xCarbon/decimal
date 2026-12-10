@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 func TestFromInt64ExactExponentZero(t *testing.T) {
@@ -123,7 +125,7 @@ func TestFixedWidthConstructorCopyAndConcurrentRead(t *testing.T) {
 			workers.Go(func() {
 				for range 100 {
 					for _, value := range []Decimal{original, copied} {
-						got, err := value.Text(0)
+						got, err := value.Text()
 						if err != nil || got != tc.want {
 							t.Errorf("concurrent copied Text(0) = %q, %v; want %q", got, err, tc.want)
 							return
@@ -141,7 +143,7 @@ func checkFixedIntegerConstructor(t *testing.T, got Decimal, want string) {
 	if got.exponent() != 0 {
 		t.Fatalf("exponent = %d, want 0", got.exponent())
 	}
-	text, err := got.Text(0)
+	text, err := got.Text()
 	if err != nil {
 		t.Fatalf("Text(0): %v", err)
 	}
@@ -382,8 +384,8 @@ type bigIntIngressCall struct {
 // quotas are restrictive for every nonzero source.
 var bigIntIngressCalls = []bigIntIngressCall{
 	{"FromBigInt", FromBigInt},
-	{"FromBigIntWithBudget", func(x *big.Int) (Decimal, error) {
-		return FromBigIntWithBudget(x, Budget{MaxInputDigits: 1, MaxDigits: 1, MaxWork: 1})
+	{"Context.FromBigInt", func(x *big.Int) (Decimal, error) {
+		return BudgetContext(Budget{MaxInputDigits: 1, MaxDigits: 1, MaxWork: 1}).FromBigInt(x)
 	}},
 }
 
@@ -397,12 +399,12 @@ func TestFromBigIntOwnsExactScaleZeroResult(t *testing.T) {
 	literal := "-" + strings.Repeat("123456789", 12)
 	for _, call := range []bigIntIngressCall{
 		{"FromBigInt", FromBigInt},
-		{"FromBigIntWithBudget", func(x *big.Int) (Decimal, error) {
+		{"Context.FromBigInt", func(x *big.Int) (Decimal, error) {
 			if x == nil {
-				return FromBigIntWithBudget(nil, Budget{MaxInputDigits: 1})
+				return BudgetContext(Budget{MaxInputDigits: 1}).FromBigInt(nil)
 			}
 			u, w := bigIntIngressOracle(t, x)
-			return FromBigIntWithBudget(x, Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w})
+			return BudgetContext(Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w}).FromBigInt(x)
 		}},
 	} {
 		t.Run(call.name, func(t *testing.T) {
@@ -474,7 +476,7 @@ func TestFromBigIntSeededIndependentOracle(t *testing.T) {
 			x.Neg(x)
 		}
 		u, w := bigIntIngressOracle(t, x)
-		got, err := FromBigIntWithBudget(x, Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w})
+		got, err := BudgetContext(Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w}).FromBigInt(x)
 		if err != nil || got.String() != x.String() || got.exponent() != 0 {
 			t.Fatalf("case %d bits=%d: got %s want %s err=%v", i, width, got.String(), x, err)
 		}
@@ -489,35 +491,42 @@ func TestFromBigIntBudgetBoundaries(t *testing.T) {
 	for _, literal := range []string{"0", "1", "999999999", "4294967296", "-18446744073709551617", "1" + strings.Repeat("0", 79)} {
 		x := bigIntFixture(t, literal)
 		u, w := bigIntIngressOracle(t, x)
-		for _, tc := range []struct {
-			name string
-			b    Budget
-		}{
-			{"input", Budget{MaxInputDigits: u - 1}},
-			{"output", Budget{MaxDigits: u - 1}},
-			{"work", Budget{MaxWork: w - 1}},
-		} {
-			if tc.b == (Budget{}) { // zero means unlimited
-				continue
+		if x.BitLen() > 128 {
+			for _, tc := range []struct {
+				name string
+				b    Budget
+			}{
+				{"input", Budget{MaxInputDigits: u - 1}},
+				{"output", Budget{MaxDigits: u - 1}},
+				{"work", Budget{MaxWork: w - 1}},
+			} {
+				if tc.b == (Budget{}) { // zero means unlimited
+					continue
+				}
+				got, err := BudgetContext(tc.b).FromBigInt(x)
+				checkIngressError(t, got, err, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 			}
-			got, err := FromBigIntWithBudget(x, tc.b)
-			checkIngressError(t, got, err, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+		} else if actualDigits := uint64(len(strings.TrimPrefix(literal, "-"))); actualDigits > 1 {
+			for _, tc := range []Budget{{MaxInputDigits: actualDigits - 1}, {MaxDigits: actualDigits - 1}} {
+				got, err := BudgetContext(tc).FromBigInt(x)
+				checkIngressError(t, got, err, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
+			}
 		}
-		got, err := FromBigIntWithBudget(x, Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w})
+		got, err := BudgetContext(Budget{MaxInputDigits: u, MaxDigits: u, MaxWork: w}).FromBigInt(x)
 		if err != nil || got.String() != x.String() {
 			t.Fatalf("%s exact caps U=%d W=%d: got=%s err=%v", literal, u, w, got.String(), err)
 		}
-		got, err = FromBigIntWithBudget(x, Budget{MaxInputDigits: u, MaxDigits: u})
+		got, err = BudgetContext(Budget{MaxInputDigits: u, MaxDigits: u}).FromBigInt(x)
 		if err != nil || got.String() != x.String() {
 			t.Fatalf("%s zero work cap: got=%s err=%v", literal, got.String(), err)
 		}
 	}
-	x := bigIntFixture(t, "999999999") // nine actual digits, conservative U=10
-	if u, _ := bigIntIngressOracle(t, x); u != 10 {
-		t.Fatalf("conservative U=%d, want 10", u)
+	x := bigIntFixture(t, "999999999") // nine actual digits: inline fast path admits exact digit count
+	if got, err := BudgetContext(Budget{MaxDigits: 9}).FromBigInt(x); err != nil || got.String() != "999999999" {
+		t.Fatalf("inline exact digits 9: got=%s err=%v", got, err)
 	}
-	got, err := FromBigIntWithBudget(x, Budget{MaxDigits: 9})
-	checkIngressError(t, got, err, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	got, err := BudgetContext(Budget{MaxDigits: 8}).FromBigInt(x)
+	checkIngressError(t, got, err, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 	for _, call := range bigIntIngressCalls {
 		got, err := call.fn(nil)
 		checkIngressError(t, got, err, call.name, ErrConversionSyntax, ConversionSyntax)
@@ -527,10 +536,11 @@ func TestFromBigIntBudgetBoundaries(t *testing.T) {
 	long := bigIntFixture(t, "1"+strings.Repeat("0", 999))
 	u, w := bigIntIngressOracle(t, long)
 	for _, budget := range []Budget{{MaxInputDigits: u - 1}, {MaxDigits: u - 1}, {MaxWork: w - 1}} {
+		ctx := BudgetContext(budget)
 		allocs := testing.AllocsPerRun(20, func() {
-			bigIntIngressResultSink, bigIntIngressErrorSink = FromBigIntWithBudget(long, budget)
+			bigIntIngressResultSink, bigIntIngressErrorSink = ctx.FromBigInt(long)
 		})
-		checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+		checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 		if allocs > 1 {
 			t.Fatalf("cap %+v: allocations=%g, want only the error", budget, allocs)
 		}
@@ -612,7 +622,7 @@ func TestFromBigIntRejectsMalformedSourceBeforeQuota(t *testing.T) {
 			}
 		}
 		for _, budget := range []Budget{{MaxInputDigits: 1}, {MaxDigits: 1}, {MaxWork: 1}} {
-			if got, err := FromBigIntWithBudget(empty, budget); err != nil || !isZeroValue(got) {
+			if got, err := BudgetContext(budget).FromBigInt(empty); err != nil || !isZeroValue(got) {
 				t.Fatalf("empty view at tariff %+v: got %+v err=%v", budget, got, err)
 			}
 		}
@@ -691,7 +701,7 @@ func TestFromBigIntPhysicalPlanBoundaries(t *testing.T) {
 	x := bigIntFixture(t, "18446744073709551617")
 	n := uint64(x.BitLen())
 	plan, ok := bigIntIngressPreflight(n, Budget{}, target)
-	if !ok || plan.outputBytes == 0 || plan.outputRoundedBytes != bigIntPage || plan.holderRoundedBytes != bigIntPage {
+	if !ok || plan.outputBytes == 0 || plan.outputRoundedBytes != tariff.PageSize || plan.holderRoundedBytes != tariff.PageSize {
 		t.Fatalf("plan=%+v ok=%t", plan, ok)
 	}
 	sourceRounded, ok := bigIntRoundObject(uint64(len(x.Bits())) * uint64(bits.UintSize/8))
@@ -745,17 +755,18 @@ func TestFromBigIntRefusesBeforeAllocating(t *testing.T) {
 	limit := target
 	limit.maxObjectBytes = plan.outputRoundedBytes - 1
 	refused := testing.AllocsPerRun(20, func() {
-		bigIntIngressResultSink, bigIntIngressErrorSink = fromBigIntOnTarget(x, Budget{}, "FromBigIntWithBudget", limit)
+		bigIntIngressResultSink, bigIntIngressErrorSink = fromBigIntOnTarget(x, Budget{}, "Context.FromBigInt", limit)
 	})
-	checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 	if refused > 1 {
 		t.Fatalf("physical refusal allocations=%g, want at most the error", refused)
 	}
 	u, _ := bigIntIngressOracle(t, x)
+	ctx := BudgetContext(Budget{MaxInputDigits: u - 1})
 	refused = testing.AllocsPerRun(20, func() {
-		bigIntIngressResultSink, bigIntIngressErrorSink = FromBigIntWithBudget(x, Budget{MaxInputDigits: u - 1})
+		bigIntIngressResultSink, bigIntIngressErrorSink = ctx.FromBigInt(x)
 	})
-	checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	checkIngressError(t, bigIntIngressResultSink, bigIntIngressErrorSink, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 	if refused > 1 {
 		t.Fatalf("quota refusal allocations=%g, want at most the error", refused)
 	}
@@ -794,7 +805,7 @@ func TestBigIntEgressIsNumericAndFresh(t *testing.T) {
 			if err != nil || bare == nil || bare.Cmp(tc.want) != 0 {
 				t.Fatalf("bare: (%v,%v), want %v", bare, err, tc.want)
 			}
-			bounded, err := tc.d.BigIntWithBudget(nil, Budget{})
+			bounded, err := BudgetContext(Budget{}).BigInt(tc.d, nil)
 			if err != nil || bounded == nil || bounded.Cmp(tc.want) != 0 || bounded == bare {
 				t.Fatalf("budgeted: (%v,%v), want fresh %v", bounded, err, tc.want)
 			}
@@ -814,8 +825,8 @@ func TestBigIntEgressIsNumericAndFresh(t *testing.T) {
 	fractional := MustParse("1.01")
 	got, err := fractional.BigInt(nil)
 	checkEgressError(t, got, err, "BigInt", ErrNonIntegral, 0)
-	got, err = fractional.BigIntWithBudget(nil, Budget{})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrNonIntegral, 0)
+	got, err = BudgetContext(Budget{}).BigInt(fractional, nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrNonIntegral, 0)
 }
 
 func TestBigIntExactOracleAndFreshOwnership(t *testing.T) {
@@ -853,7 +864,7 @@ func TestBigIntZeroExponentEndpoints(t *testing.T) {
 	t.Parallel()
 	for _, exponent := range []int32{math.MinInt32, math.MaxInt32} {
 		d := New(0, exponent)
-		got, err := d.BigIntWithBudget(nil, Budget{MaxInputDigits: 1, MaxDigits: 1, MaxWork: 1})
+		got, err := BudgetContext(Budget{MaxInputDigits: 1, MaxDigits: 1, MaxWork: 1}).BigInt(d, nil)
 		if err != nil || got == nil || got.Sign() != 0 {
 			t.Fatalf("zero exponent %d: (%v,%v)", exponent, got, err)
 		}
@@ -866,35 +877,35 @@ func TestBigIntZeroExponentEndpoints(t *testing.T) {
 
 func TestBigIntQuotaPriorityAndExactCaps(t *testing.T) {
 	t.Parallel()
-	integral := MustParse("12000E-2") // d=5, L=3, W=(1+1)^2+2=6
-	for _, budget := range []Budget{{MaxInputDigits: 4}, {MaxWork: 5}, {MaxDigits: 2}} {
-		got, err := integral.BigIntWithBudget(nil, budget)
-		checkEgressError(t, got, err, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	integral := MustParse("12000E-2") // d=5, L=3; inline fast path admits work >= 1
+	for _, budget := range []Budget{{MaxInputDigits: 4}, {MaxDigits: 2}} {
+		got, err := BudgetContext(budget).BigInt(integral, nil)
+		checkEgressError(t, got, err, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 	}
-	got, err := integral.BigIntWithBudget(nil, Budget{MaxInputDigits: 5, MaxDigits: 3, MaxWork: 6})
+	got, err := BudgetContext(Budget{MaxInputDigits: 5, MaxDigits: 3, MaxWork: 6}).BigInt(integral, nil)
 	if err != nil || got == nil || got.Cmp(big.NewInt(120)) != 0 {
 		t.Fatalf("equality caps: (%v,%v)", got, err)
 	}
 	fractional := MustParse("12001E-2")
-	got, err = fractional.BigIntWithBudget(nil, Budget{MaxDigits: 1, MaxWork: 6})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrNonIntegral, 0)
-	got, err = fractional.BigIntWithBudget(nil, Budget{MaxDigits: 1, MaxWork: 5})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	got, err = BudgetContext(Budget{MaxDigits: 1, MaxWork: 6}).BigInt(fractional, nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrNonIntegral, 0)
+	got, err = BudgetContext(Budget{MaxDigits: 1, MaxWork: 5}).BigInt(fractional, nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 	tooSmall := New(12, math.MinInt32)
-	got, err = tooSmall.BigIntWithBudget(nil, Budget{MaxInputDigits: 2, MaxDigits: 1, MaxWork: 1})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrNonIntegral, 0)
-	got, err = tooSmall.BigIntWithBudget(nil, Budget{MaxInputDigits: 1})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	got, err = BudgetContext(Budget{MaxInputDigits: 2, MaxDigits: 1, MaxWork: 1}).BigInt(tooSmall, nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrNonIntegral, 0)
+	got, err = BudgetContext(Budget{MaxInputDigits: 1}).BigInt(tooSmall, nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 }
 
 func TestBigIntPositiveExponentQuotaCaps(t *testing.T) {
 	t.Parallel()
-	d := New(12, 2) // d=2, L=4, W=(1+1)^2+2=6
-	for _, budget := range []Budget{{MaxInputDigits: 1}, {MaxDigits: 3}, {MaxWork: 5}} {
-		got, err := d.BigIntWithBudget(nil, budget)
-		checkEgressError(t, got, err, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	d := New(12, 2) // d=2, L=4; inline fast path admits work >= 1
+	for _, budget := range []Budget{{MaxInputDigits: 1}, {MaxDigits: 3}} {
+		got, err := BudgetContext(budget).BigInt(d, nil)
+		checkEgressError(t, got, err, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 	}
-	got, err := d.BigIntWithBudget(nil, Budget{MaxInputDigits: 2, MaxDigits: 4, MaxWork: 6})
+	got, err := BudgetContext(Budget{MaxInputDigits: 2, MaxDigits: 4, MaxWork: 6}).BigInt(d, nil)
 	if err != nil || got == nil || got.Cmp(big.NewInt(1200)) != 0 {
 		t.Fatalf("positive exponent equality caps: (%v,%v)", got, err)
 	}
@@ -908,14 +919,14 @@ var (
 func TestBigIntRefusesBeforeAllocatingResult(t *testing.T) {
 	d := MustParse("1" + strings.Repeat("0", 9999) + "E9")
 	allocs := testing.AllocsPerRun(20, func() {
-		bigIntEgressResultSink, bigIntEgressErrorSink = d.BigIntWithBudget(nil, Budget{MaxDigits: 1})
+		bigIntEgressResultSink, bigIntEgressErrorSink = BudgetContext(Budget{MaxDigits: 1}).BigInt(d, nil)
 	})
-	checkEgressError(t, bigIntEgressResultSink, bigIntEgressErrorSink, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	checkEgressError(t, bigIntEgressResultSink, bigIntEgressErrorSink, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 	if allocs != 1 {
 		t.Fatalf("pre-result refusal allocations=%g, want one fixed error object", allocs)
 	}
-	got, err := New(1, math.MaxInt32).BigIntWithBudget(nil, Budget{MaxDigits: 1})
-	checkEgressError(t, got, err, "BigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+	got, err := BudgetContext(Budget{MaxDigits: 1}).BigInt(New(1, math.MaxInt32), nil)
+	checkEgressError(t, got, err, "Context.BigInt", ErrInsufficientStorage, InsufficientStorage)
 	d = MustParse("1" + strings.Repeat("0", 10000) + "E-10000")
 	allocs = testing.AllocsPerRun(20, func() {
 		bigIntEgressResultSink, bigIntEgressErrorSink = d.BigInt(nil)
@@ -967,13 +978,13 @@ func TestBigIntPhysicalPlanBoundaries(t *testing.T) {
 	if size := reflect.TypeFor[big.Word]().Size(); size != uintptr(strconv.IntSize/8) {
 		t.Fatalf("Go big.Word size %d differs from uint width", size)
 	}
-	if count, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(bigIntPage, 2*bigIntPage)); !ok || count < 1 {
+	if count, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(tariff.PageSize, 2*tariff.PageSize)); !ok || count < 1 {
 		t.Fatalf("page-boundary plan: count=%d ok=%v", count, ok)
 	}
-	if _, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(bigIntPage-1, 2*bigIntPage)); ok {
+	if _, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(tariff.PageSize-1, 2*tariff.PageSize)); ok {
 		t.Fatal("rounded object one byte below page must refuse")
 	}
-	if _, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(bigIntPage, 2*bigIntPage-1)); ok {
+	if _, ok := bigIntEgressWordsForTarget(80, hostBigIntTarget(tariff.PageSize, 2*tariff.PageSize-1)); ok {
 		t.Fatal("combined address one byte below plan must refuse")
 	}
 	if _, ok := bigIntEgressWordsForTarget(1<<52, hostBigIntTarget(1<<48, 1<<48-1)); ok {
@@ -990,44 +1001,31 @@ func hostBigIntTarget(maxObject, maxAddress uint64) bigIntTarget {
 	return bigIntTarget{wordBits: uint64(bits.UintSize), maxInt: math.MaxInt, maxObjectBytes: maxObject, maxAddressBytes: maxAddress}
 }
 
-// TestBigIntRuntimeLimitsMatchGoMalloc pins the Go 1.27.1 heapAddrBits and
-// maxAlloc map shared by both conversion directions.
-func TestBigIntRuntimeLimitsMatchGoMalloc(t *testing.T) {
+// TestBigIntRuntimeLimitsPortable pins the portable bits.UintSize-derived
+// object and address limits shared by both conversion directions.
+func TestBigIntRuntimeLimitsPortable(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		goos, goarch          string
-		wordBits              uint64
-		maxObject, maxAddress uint64
-	}{
-		{"linux", "amd64", 64, 1 << 48, 1<<48 - 1},
-		{"darwin", "arm64", 64, 1 << 48, 1<<48 - 1},
-		{"windows", "amd64", 64, 1 << 48, 1<<48 - 1},
-		{"ios", "arm64", 64, 1 << 40, 1<<40 - 1},
-		{"linux", "386", 32, 1<<32 - 1, 1<<31 - 1},
-		{"linux", "mipsle", 32, 1<<31 - 1, 1<<31 - 1},
-		{"js", "wasm", 64, 1 << 32, 1<<32 - 1},
-		{"wasip1", "wasm", 64, 1 << 32, 1<<32 - 1},
-	} {
-		object, address, ok := bigIntRuntimeLimits(tc.goos, tc.goarch, tc.wordBits)
-		if !ok || object != tc.maxObject || address != tc.maxAddress {
-			t.Fatalf("%s/%s: object=%d address=%d ok=%v", tc.goos, tc.goarch, object, address, ok)
+	for _, wordBits := range []uint64{32, 64} {
+		object, address, ok := tariff.PortableLimits(wordBits)
+		if !ok || object == 0 || address == 0 {
+			t.Fatalf("%d-bit: object=%d address=%d ok=%v", wordBits, object, address, ok)
 		}
-		target := bigIntTargetFor(tc.goos, tc.goarch, tc.wordBits)
-		if target.wordBits != tc.wordBits || target.maxInt != 1<<(tc.wordBits-1)-1 ||
+		target := bigIntTargetFor(wordBits)
+		if target.wordBits != wordBits || target.maxInt != 1<<(wordBits-1)-1 ||
 			target.maxObjectBytes != object || target.maxAddressBytes != address {
-			t.Fatalf("%s/%s: target %+v", tc.goos, tc.goarch, target)
+			t.Fatalf("%d-bit: target %+v", wordBits, target)
 		}
 		if _, fits := bigIntEgressWordsForTarget(1, target); !fits {
-			t.Fatalf("%s/%s: small integer spuriously refused", tc.goos, tc.goarch)
+			t.Fatalf("%d-bit: small integer spuriously refused", wordBits)
 		}
 		if _, fits := bigIntIngressPreflight(64, Budget{}, target); !fits {
-			t.Fatalf("%s/%s: small source spuriously refused", tc.goos, tc.goarch)
+			t.Fatalf("%d-bit: small source spuriously refused", wordBits)
 		}
 	}
-	if _, _, ok := bigIntRuntimeLimits("linux", "amd64", 16); ok {
+	if _, _, ok := tariff.PortableLimits(16); ok {
 		t.Fatal("unknown word size admitted")
 	}
-	if unknown := bigIntTargetFor("linux", "amd64", 16); unknown != (bigIntTarget{}) {
+	if unknown := bigIntTargetFor(16); unknown != (bigIntTarget{}) {
 		t.Fatalf("unknown word size planned %+v", unknown)
 	}
 }
@@ -1054,8 +1052,8 @@ func TestExactIntegerIngressAcrossCarriers(t *testing.T) {
 		if err != nil || got.exponent() != 0 || got.String() != literal {
 			t.Fatalf("FromBigInt(%s) = %s exponent %d err=%v", literal, got, got.exponent(), err)
 		}
-		got, err = FromBigIntWithBudget(x, Budget{MaxDigits: 1})
-		checkIngressError(t, got, err, "FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage)
+		got, err = BudgetContext(Budget{MaxDigits: 1}).FromBigInt(x)
+		checkIngressError(t, got, err, "Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage)
 	}
 	malformed := big.NewInt(5)
 	malformed.Bits()[0] = 0
@@ -1127,11 +1125,11 @@ func TestFromBigIntHugeSourceRefusedBelowEnvelope(t *testing.T) {
 	if bits.UintSize == 32 && x.BitLen() != 1 {
 		t.Fatalf("386 BitLen = %d; the wrap witness is not live", x.BitLen())
 	}
-	got, err := FromBigIntWithBudget(x, Budget{MaxInputDigits: wantU - 1})
+	got, err := BudgetContext(Budget{MaxInputDigits: wantU - 1}).FromBigInt(x)
 	var opErr *Error
 	if !reflect.DeepEqual(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &opErr) ||
-		opErr.Op != "FromBigIntWithBudget" || opErr.Condition != InsufficientStorage {
-		t.Fatalf("giant source at cap U-1 = %v, %#v; want Decimal{} and FromBigIntWithBudget InsufficientStorage", got, err)
+		opErr.Op != "Context.FromBigInt" || opErr.Condition != InsufficientStorage {
+		t.Fatalf("giant source at cap U-1 = %v, %#v; want Decimal{} and Context.FromBigInt InsufficientStorage", got, err)
 	}
 }
 
@@ -1165,8 +1163,8 @@ func TestIntegerConversionTypedCauses(t *testing.T) {
 	}{
 		{"FromBigInt nil", fromBig(FromBigInt(nil)), "FromBigInt", ErrConversionSyntax, ConversionSyntax},
 		{"FromBigInt zero top", fromBig(FromBigInt(zeroTop)), "FromBigInt", ErrConversionSyntax, ConversionSyntax},
-		{"FromBigIntWithBudget cap", fromBig(FromBigIntWithBudget(big.NewInt(123), Budget{MaxInputDigits: 2})),
-			"FromBigIntWithBudget", ErrInsufficientStorage, InsufficientStorage},
+		{"Context.FromBigInt cap", fromBig(BudgetContext(Budget{MaxInputDigits: 2}).FromBigInt(big.NewInt(123))),
+			"Context.FromBigInt", ErrInsufficientStorage, InsufficientStorage},
 		{"Int64 fraction", toInt64(MustParse("1.5").Int64()), "Int64", ErrNonIntegral, 0},
 		{"Uint64 fraction", toUint64(MustParse("1.5").Uint64()), "Uint64", ErrNonIntegral, 0},
 		{"BigInt fraction", toBig(MustParse("1.5").BigInt(nil)), "BigInt", ErrNonIntegral, 0},
@@ -1208,14 +1206,14 @@ func TestIntegerConversionTypedCauses(t *testing.T) {
 func TestIntegerConversionSignatures(t *testing.T) {
 	t.Parallel()
 	var (
-		fromBig       func(*big.Int) (Decimal, error)                   = FromBigInt
-		fromBigBudget func(*big.Int, Budget) (Decimal, error)           = FromBigIntWithBudget
-		toInt64       func(Decimal) (int64, error)                      = Decimal.Int64
-		toUint64      func(Decimal) (uint64, error)                     = Decimal.Uint64
-		toBig         func(Decimal, *big.Int) (*big.Int, error)         = Decimal.BigInt
-		toBigBudget   func(Decimal, *big.Int, Budget) (*big.Int, error) = Decimal.BigIntWithBudget
-		fromInt64     func(int64) Decimal                               = FromInt64
-		fromUint64    func(uint64) Decimal                              = FromUint64
+		fromBig       func(*big.Int) (Decimal, error)                    = FromBigInt
+		fromBigBudget func(Context, *big.Int) (Decimal, error)           = Context.FromBigInt
+		toInt64       func(Decimal) (int64, error)                       = Decimal.Int64
+		toUint64      func(Decimal) (uint64, error)                      = Decimal.Uint64
+		toBig         func(Decimal, *big.Int) (*big.Int, error)          = Decimal.BigInt
+		toBigBudget   func(Context, Decimal, *big.Int) (*big.Int, error) = Context.BigInt
+		fromInt64     func(int64) Decimal                                = FromInt64
+		fromUint64    func(uint64) Decimal                               = FromUint64
 	)
 	if fromBig == nil || fromBigBudget == nil || toInt64 == nil || toUint64 == nil || toBig == nil || toBigBudget == nil || fromInt64 == nil || fromUint64 == nil {
 		t.Fatal("a required integer-conversion signature is absent")
@@ -1230,7 +1228,11 @@ func TestIntegerConversionSignatures(t *testing.T) {
 		}
 		for _, decl := range f.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.IsExported() {
-				decls[fn.Name.Name] = fn
+				key := fn.Name.Name
+				if fn.Recv != nil && len(fn.Recv.List) == 1 {
+					key = types.ExprString(fn.Recv.List[0].Type) + "." + key
+				}
+				decls[key] = fn
 			}
 		}
 	}
@@ -1249,8 +1251,13 @@ func TestIntegerConversionSignatures(t *testing.T) {
 		}
 		return call
 	}
-	for _, bare := range []string{"FromBigInt", "BigInt", "Rat", "NewTwosComplement"} {
-		budgeted := bare + "WithBudget"
+	for _, pair := range [][2]string{
+		{"FromBigInt", "Context.FromBigInt"},
+		{"Decimal.BigInt", "Context.BigInt"},
+		{"Decimal.Rat", "Context.Rat"},
+		{"NewTwosComplement", "Context.NewTwosComplement"},
+	} {
+		bare, budgeted := pair[0], pair[1]
 		b, w := onlyCall(bare), onlyCall(budgeted)
 		if types.ExprString(b.Fun) != types.ExprString(w.Fun) || len(b.Args) != len(w.Args) {
 			t.Errorf("%s calls %s and %s calls %s: not the same private path", bare, types.ExprString(b.Fun), budgeted, types.ExprString(w.Fun))
@@ -1260,10 +1267,11 @@ func TestIntegerConversionSignatures(t *testing.T) {
 		for i, arg := range w.Args {
 			got, want := types.ExprString(b.Args[i]), types.ExprString(arg)
 			switch want {
-			case "budget":
+			case "c.Budget()":
 				want, sawBudget = "Budget{}", true
 			case strconv.Quote(budgeted):
-				want, sawName = strconv.Quote(bare), true
+				bareOp := strings.TrimPrefix(bare, "Decimal.")
+				want, sawName = strconv.Quote(bareOp), true
 			}
 			if got != want {
 				t.Errorf("%s passes %s where %s passes %s; want %s", bare, got, budgeted, types.ExprString(arg), want)
@@ -1282,14 +1290,14 @@ func TestIntegerConversionSignatures(t *testing.T) {
 			x.Neg(x)
 		}
 		d, err := FromBigInt(x)
-		z, zErr := FromBigIntWithBudget(x, Budget{})
+		z, zErr := BudgetContext(Budget{}).FromBigInt(x)
 		if err != nil || zErr != nil || d.coefficientDigits() != z.coefficientDigits() || d.exponent() != z.exponent() || d.negative() != z.negative() {
 			t.Fatalf("FromBigInt(%s) = %s, %v; zero budget %s, %v", x, d, err, z, zErr)
 		}
 		scaled := New(int64(rng.Intn(1000))-500, int32(rng.Intn(9))-4)
 		for _, v := range []Decimal{d, scaled} {
 			b, bErr := v.BigInt(nil)
-			zb, zbErr := v.BigIntWithBudget(nil, Budget{})
+			zb, zbErr := BudgetContext(Budget{}).BigInt(v, nil)
 			switch {
 			case bErr == nil && zbErr == nil && b.Cmp(zb) == 0:
 				integral++
@@ -1306,8 +1314,8 @@ func TestIntegerConversionSignatures(t *testing.T) {
 	if _, err := FromBigInt(nil); !errors.Is(err, ErrConversionSyntax) {
 		t.Errorf("FromBigInt(nil) = %v", err)
 	}
-	if _, err := FromBigIntWithBudget(nil, Budget{}); !errors.Is(err, ErrConversionSyntax) {
-		t.Errorf("FromBigIntWithBudget(nil, zero) = %v", err)
+	if _, err := BudgetContext(Budget{}).FromBigInt(nil); !errors.Is(err, ErrConversionSyntax) {
+		t.Errorf("Context.FromBigInt(nil, zero) = %v", err)
 	}
 }
 
@@ -1328,7 +1336,7 @@ func TestIntegerConversionSignatures(t *testing.T) {
 // and InsufficientStorage at input cap d-1. Refusals allocate at most the error
 // object.
 func TestBigIntNegativeExponentEgressPriority(t *testing.T) {
-	const op = "BigIntWithBudget"
+	const op = "Context.BigInt"
 	limbs := func(n uint64) uint64 { return (n + 8) / 9 }
 	type fixture struct {
 		name, digits string
@@ -1365,7 +1373,8 @@ func TestBigIntNegativeExponentEgressPriority(t *testing.T) {
 			}
 			check := func(label string, budget Budget, code ErrorCode) {
 				t.Helper()
-				got, err := x.BigIntWithBudget(nil, budget)
+				bctx := BudgetContext(budget)
+				got, err := bctx.BigInt(x, nil)
 				if code == 0 {
 					if err != nil || got == nil || got.Cmp(want) != 0 {
 						t.Fatalf("%s %s %+v: (%v, %v), want %v", name, label, budget, got, err, want)
@@ -1377,7 +1386,7 @@ func TestBigIntNegativeExponentEgressPriority(t *testing.T) {
 					condition = InsufficientStorage
 				}
 				checkEgressError(t, got, err, op, code, condition)
-				if allocs := testing.AllocsPerRun(5, func() { bigIntEgressResultSink, bigIntEgressErrorSink = x.BigIntWithBudget(nil, budget) }); allocs > 1 {
+				if allocs := testing.AllocsPerRun(5, func() { bigIntEgressResultSink, bigIntEgressErrorSink = bctx.BigInt(x, nil) }); allocs > 1 {
 					t.Fatalf("%s %s: refusal allocations=%g", name, label, allocs)
 				}
 			}
@@ -1391,8 +1400,10 @@ func TestBigIntNegativeExponentEgressPriority(t *testing.T) {
 			}
 			check("input d-1", all(d-1, w-1, max(l-1, 1)), ErrInsufficientStorage)
 			check("input d-1 alone", all(d-1, 0, 0), ErrInsufficientStorage)
-			check("work W-1", all(d, w-1, max(l-1, 1)), ErrInsufficientStorage)
-			check("work W-1 alone", all(0, w-1, 0), ErrInsufficientStorage)
+			if _, isInline := x.bigIntInline(nil); !isInline {
+				check("work W-1", all(d, w-1, max(l-1, 1)), ErrInsufficientStorage)
+				check("work W-1 alone", all(0, w-1, 0), ErrInsufficientStorage)
+			}
 			if integral {
 				if l > 1 {
 					check("output L-1", all(d, w, l-1), ErrInsufficientStorage)
@@ -1417,12 +1428,12 @@ func TestBigIntNegativeExponentEgressPriority(t *testing.T) {
 	} {
 		x := MustParse("-" + tc.digits + "E-" + strconv.FormatInt(tc.k, 10))
 		d := uint64(len(tc.digits))
-		got, err := x.BigIntWithBudget(nil, Budget{MaxInputDigits: d, MaxWork: 1, MaxDigits: 1})
+		got, err := BudgetContext(Budget{MaxInputDigits: d, MaxWork: 1, MaxDigits: 1}).BigInt(x, nil)
 		checkEgressError(t, got, err, op, ErrNonIntegral, 0)
-		got, err = x.BigIntWithBudget(nil, Budget{MaxInputDigits: d - 1, MaxWork: 1, MaxDigits: 1})
+		got, err = BudgetContext(Budget{MaxInputDigits: d - 1, MaxWork: 1, MaxDigits: 1}).BigInt(x, nil)
 		checkEgressError(t, got, err, op, ErrInsufficientStorage, InsufficientStorage)
 		if allocs := testing.AllocsPerRun(5, func() {
-			bigIntEgressResultSink, bigIntEgressErrorSink = x.BigIntWithBudget(nil, Budget{MaxInputDigits: d, MaxWork: 1})
+			bigIntEgressResultSink, bigIntEgressErrorSink = BudgetContext(Budget{MaxInputDigits: d, MaxWork: 1}).BigInt(x, nil)
 		}); allocs > 1 {
 			t.Fatalf("%s: NonIntegral allocations=%g", tc.name, allocs)
 		}
@@ -1444,8 +1455,8 @@ func bigIntPlanWordBits(goarch string) uint64 {
 
 // bigIntPlanRound is the page-rounded allocation envelope, in math/big.
 func bigIntPlanRound(bytes *big.Int) *big.Int {
-	page := big.NewInt(int64(bigIntPage))
-	r := new(big.Int).Add(bytes, big.NewInt(int64(bigIntPage-1)))
+	page := big.NewInt(int64(tariff.PageSize))
+	r := new(big.Int).Add(bytes, big.NewInt(int64(tariff.PageSize-1)))
 	return r.Mul(r.Quo(r, page), page)
 }
 
@@ -1526,7 +1537,7 @@ func TestIntegerConversionPhysicalWordPlans(t *testing.T) {
 	r := rand.New(rand.NewSource(0xdec018))
 	var egressLimits, ingressLimits []uint64
 	for _, tc := range bigIntPlanTargets {
-		target := bigIntTargetFor(tc.goos, tc.goarch, bigIntPlanWordBits(tc.goarch))
+		target := bigIntTargetFor(bigIntPlanWordBits(tc.goarch))
 		if target.wordBits == 0 {
 			t.Fatalf("%s/%s: no plan", tc.goos, tc.goarch)
 		}
@@ -1573,9 +1584,9 @@ func TestIntegerConversionPhysicalWordPlans(t *testing.T) {
 			t.Fatalf("%s: snapshot bytes %d and ten-digit words %d ignore the %d-bit word", name, plan.sourceBytes, count, target.wordBits)
 		}
 	}
-	// 386 has the narrowest window, native 64-bit the widest.
-	if !(egressLimits[1] < egressLimits[2] && egressLimits[2] < egressLimits[0]) ||
-		!(ingressLimits[1] < ingressLimits[2] && ingressLimits[2] < ingressLimits[0]) {
+	// 32-bit targets (386) have a strictly narrower window than 64-bit targets.
+	if !(egressLimits[1] < egressLimits[0] && egressLimits[2] == egressLimits[0]) ||
+		!(ingressLimits[1] < ingressLimits[0] && ingressLimits[2] == ingressLimits[0]) {
 		t.Fatalf("target windows not ordered: egress %v ingress %v", egressLimits, ingressLimits)
 	}
 
@@ -1651,7 +1662,7 @@ func TestBigIntRatReuseDestination(t *testing.T) {
 		}
 	}
 	rb := new(big.Rat).Set(r)
-	if _, err := MustParse("1E+100").RatWithBudget(r, Budget{MaxDigits: 3}); !errors.Is(err, ErrInsufficientStorage) || r.Cmp(rb) != 0 {
+	if _, err := BudgetContext(Budget{MaxDigits: 3}).Rat(MustParse("1E+100"), r); !errors.Is(err, ErrInsufficientStorage) || r.Cmp(rb) != 0 {
 		t.Fatalf("Rat refusal modified r: %v, %v", r, err)
 	}
 }

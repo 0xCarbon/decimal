@@ -176,7 +176,7 @@ func TestExecutorDirectiveMapping(t *testing.T) {
 		// Each leg of check must be able to fail.
 		for _, wrong := range []expectation{
 			{c.want.Expected + "1", c.want.Conditions},
-			{c.want.Expected, append(slices.Clone(c.want.Conditions), "Clamped")},
+			{c.want.Expected, append(slices.Clone(c.want.Conditions), "Insufficient_storage")},
 		} {
 			if msg, _ := check(got, wrong); msg == "" {
 				t.Errorf("%s %v: check accepted the wrong expectation %v", c.op, c.operands, wrong)
@@ -295,27 +295,27 @@ func TestReplacementVectorsCoverExcludedFamilies(t *testing.T) {
 //
 // Operation mapping (GDA name → library):
 //
-//	add, subtract, multiply, divide  → {Add,Sub,Mul,Div}WithContext
-//	fma                              → FMAWithContext (one rounding)
-//	divideint, remainder, remaindernear → {Quo,Rem,RemNear}WithContext
-//	quantize                         → QuantizeWithContext(rhs exponent)
-//	rescale                          → QuantizeWithContext(rhs value)
-//	tointegralx                      → RoundToIntegralWithContext
-//	tointegral                       → RoundToIntegralWithContext, Inexact and
+//	add, subtract, multiply, divide  → Context.{Add,Sub,Mul,Div}
+//	fma                              → Context.FMA (one rounding)
+//	divideint, remainder, remaindernear → Context.{Quo,Rem,RemNear}
+//	quantize                         → Context.Quantize(x, rhs.Exponent())
+//	rescale                          → Context.Quantize(x, rhs value)
+//	tointegralx                      → Context.RoundToIntegral
+//	tointegral                       → Context.RoundToIntegral, Inexact and
 //	                                   Rounded not signalled (GDA round-to-integral-value)
-//	squareroot                       → SqrtWithContext
-//	power (integral rhs in int32)    → PowWithContext
-//	power (any other rhs)            → PowDecimalWithContext
-//	exp, ln, log10                   → {Exp,Ln,Log10}WithContext with the
+//	squareroot                       → Context.Sqrt
+//	power (integral rhs in int32)    → Context.Pow
+//	power (any other rhs)            → Context.PowDecimal
+//	exp, ln, log10                   → Context.{Exp,Ln,Log10} with the
 //	                                   mode forced to TiesToEven: GDA rounds
 //	                                   these half-even whatever the context
 //	                                   says
-//	plus                             → RoundToPrecisionWithContext
-//	minus, abs                       → Neg / Abs, then RoundToPrecisionWithContext
-//	reduce                           → RoundToPrecisionWithContext, then Reduce
-//	max, min                         → Max / Min, then RoundToPrecisionWithContext
+//	plus                             → Context.RoundToPrecision
+//	minus, abs                       → Neg / Abs, then Context.RoundToPrecision
+//	reduce                           → Context.RoundToPrecision, then Reduce
+//	max, min                         → Max / Min, then Context.RoundToPrecision
 //	compare                          → Compare as -1, 0 or 1
-//	tosci, apply                     → ParseWithContext, then canonical text
+//	tosci, apply                     → ParseContext, then canonical text
 //	copy, copyabs, copynegate        → the operand, Abs, Neg (exact; no context)
 //
 // A repository construction may expect "refused": the operation must fail,
@@ -336,8 +336,8 @@ var roundingModes = map[string]decimal.RoundingMode{
 }
 
 var conditionBits = map[string]decimal.Conditions{
-	"clamped": decimal.Clamped, "conversion_syntax": decimal.ConversionSyntax,
-	"division_by_zero": decimal.DivisionByZero, "division_impossible": decimal.DivisionImpossible,
+	"conversion_syntax": decimal.ConversionSyntax,
+	"division_by_zero":  decimal.DivisionByZero, "division_impossible": decimal.DivisionImpossible,
 	"division_undefined": decimal.DivisionUndefined, "inexact": decimal.Inexact,
 	"insufficient_storage": decimal.InsufficientStorage, "invalid_context": decimal.InvalidContext,
 	"invalid_operation": decimal.InvalidOperation, "overflow": decimal.Overflow,
@@ -380,7 +380,11 @@ func contextFor(d map[string]string) (decimal.Context, error) {
 		}
 		guards = &decimal.ExponentGuards{Emin: int32(emin), Emax: int32(emax)}
 	}
-	return decimal.NewContext(uint32(p), mode, guards, 0)
+	return decimal.NewContext(decimal.ContextConfig{
+		Precision: uint32(p),
+		Rounding:  mode,
+		Guards:    guards,
+	})
 }
 
 // execute runs one case through the mapped entry point. A harness problem
@@ -406,7 +410,7 @@ func execute(tc testCase) (outcome, error) {
 		return outcome{}, err
 	}
 	if op == "tosci" || op == "apply" {
-		v, c, err := decimal.ParseWithContext(tc.Operands[0], ctx)
+		v, c, err := decimal.ParseContext(ctx, tc.Operands[0])
 		return result(v, c, err), nil
 	}
 	ops := make([]decimal.Decimal, len(tc.Operands))
@@ -424,41 +428,41 @@ func execute(tc testCase) (outcome, error) {
 	)
 	switch op {
 	case "add":
-		v, c, err = x.AddWithContext(ops[1], ctx)
+		v, c, err = ctx.Add(x, ops[1])
 	case "subtract":
-		v, c, err = x.SubWithContext(ops[1], ctx)
+		v, c, err = ctx.Sub(x, ops[1])
 	case "fma":
-		v, c, err = x.FMAWithContext(ops[1], ops[2], ctx)
+		v, c, err = ctx.FMA(x, ops[1], ops[2])
 	case "multiply":
-		v, c, err = x.MulWithContext(ops[1], ctx)
+		v, c, err = ctx.Mul(x, ops[1])
 	case "divide":
-		v, c, err = x.DivWithContext(ops[1], ctx)
+		v, c, err = ctx.Div(x, ops[1])
 	case "divideint":
-		v, c, err = x.QuoWithContext(ops[1], ctx)
+		v, c, err = ctx.Quo(x, ops[1])
 	case "remainder":
-		v, c, err = x.RemWithContext(ops[1], ctx)
+		v, c, err = ctx.Rem(x, ops[1])
 	case "remaindernear":
-		v, c, err = x.RemNearWithContext(ops[1], ctx)
+		v, c, err = ctx.RemNear(x, ops[1])
 	case "quantize":
-		v, c, err = x.QuantizeWithContext(ops[1].Exponent(), ctx)
+		v, c, err = ctx.Quantize(x, ops[1].Exponent())
 	case "rescale":
 		n, nerr := int32Value(ops[1])
 		if nerr != nil {
 			return outcome{}, nerr
 		}
-		v, c, err = x.QuantizeWithContext(n, ctx)
+		v, c, err = ctx.Quantize(x, n)
 	case "tointegral", "tointegralx":
-		v, c, err = x.RoundToIntegralWithContext(ctx)
+		v, c, err = ctx.RoundToIntegral(x)
 		if op == "tointegral" {
 			c &^= decimal.Inexact | decimal.Rounded
 		}
 	case "squareroot":
-		v, c, err = x.SqrtWithContext(ctx)
+		v, c, err = ctx.Sqrt(x)
 	case "power":
 		if n, nerr := int32Value(ops[1]); nerr == nil {
-			v, c, err = x.PowWithContext(n, ctx)
+			v, c, err = ctx.Pow(x, n)
 		} else {
-			v, c, err = x.PowDecimalWithContext(ops[1], ctx)
+			v, c, err = ctx.PowDecimal(x, ops[1])
 		}
 	case "exp", "ln", "log10":
 		if ctx.Rounding() != decimal.TiesToEven {
@@ -470,25 +474,25 @@ func execute(tc testCase) (outcome, error) {
 		}
 		switch op {
 		case "exp":
-			v, c, err = x.ExpWithContext(ctx)
+			v, c, err = ctx.Exp(x)
 		case "ln":
-			v, c, err = x.LnWithContext(ctx)
+			v, c, err = ctx.Ln(x)
 		default:
-			v, c, err = x.Log10WithContext(ctx)
+			v, c, err = ctx.Log10(x)
 		}
 	case "plus":
-		v, c, err = x.RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x)
 	case "minus":
-		v, c, err = x.Neg().RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x.Neg())
 	case "abs":
-		v, c, err = x.Abs().RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x.Abs())
 	case "reduce":
-		v, c, err = x.RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x)
 		v = v.Reduce()
 	case "max":
-		v, c, err = x.Max(ops[1]).RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x.Max(ops[1]))
 	case "min":
-		v, c, err = x.Min(ops[1]).RoundToPrecisionWithContext(ctx)
+		v, c, err = ctx.RoundToPrecision(x.Min(ops[1]))
 	case "compare":
 		return outcome{Text: strconv.Itoa(x.Compare(ops[1]))}, nil
 	case "copy":
@@ -519,15 +523,6 @@ func int32Value(d decimal.Decimal) (int32, error) {
 
 // errorConditions is the condition set an error reports.
 func errorConditions(err error) decimal.Conditions {
-	if e, ok := errors.AsType[*decimal.Error](err); ok {
-		return e.Condition
-	}
-	if e, ok := errors.AsType[*decimal.Error](err); ok {
-		return e.Condition
-	}
-	if e, ok := errors.AsType[*decimal.Error](err); ok {
-		return e.Condition
-	}
 	if e, ok := errors.AsType[*decimal.Error](err); ok {
 		return e.Condition
 	}

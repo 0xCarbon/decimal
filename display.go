@@ -13,14 +13,14 @@ import (
 	"strings"
 
 	"github.com/0xCarbon/decimal/internal/codec"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
-// DisplayOptions selects rounding and a per-call budget. The zero value uses
-// TiesToEven with no caller limits.
-type DisplayOptions struct {
-	// Mode rounds the displayed digits.
-	Mode RoundingMode
-	// Budget bounds the call.
+// displayOptions is the internal display configuration combining rounding
+// mode and per-call budget. Public callers pass mode directly to Decimal
+// methods or attach a Budget to a Context.
+type displayOptions struct {
+	Mode   RoundingMode
 	Budget Budget
 }
 
@@ -28,9 +28,25 @@ func displayFailure(op string, cause ErrorCode) (string, error) {
 	return "", newError(op, cause)
 }
 
-// Fixed renders exactly fractionalDigits decimal places, rounding once with
-// TiesToEven. Zero fractional digits renders an integer.
-func (d Decimal) Fixed(fractionalDigits uint64) (string, error) {
+// Fixed renders exactly places decimal places, rounding once under mode.
+// Zero places renders an integer; negative places returns ErrInvalidContext.
+func (d Decimal) Fixed(places int32, mode RoundingMode) (string, error) {
+	if places < 0 {
+		return displayFailure("Fixed", ErrInvalidContext)
+	}
+	return d.fixedWithOptions(uint64(places), displayOptions{Mode: mode}, "Fixed")
+}
+
+// Fixed renders d with exactly places decimal places, rounding once under c's
+// rounding mode and bounded by c's Budget.
+func (c Context) Fixed(d Decimal, places int32) (string, error) {
+	if places < 0 {
+		return displayFailure("Context.Fixed", ErrInvalidContext)
+	}
+	return d.fixedWithOptions(uint64(places), displayOptions{Mode: c.rounding, Budget: c.Budget()}, "Context.Fixed")
+}
+
+func (d Decimal) fixedTiesToEvenFast(fractionalDigits uint64, op string) (string, error) {
 	// Fused one-word fast path matching fixedTiesToEvenRound's exact domain:
 	// one-word inline value, at most 19 places, scale shift in [-19, 19]
 	// with product fitting 64 bits. Everything else defers to fixedFallback.
@@ -122,35 +138,36 @@ func (d Decimal) Fixed(fractionalDigits uint64) (string, error) {
 			return string(buf[i:]), nil
 		}
 	}
-	return d.fixedFallback(fractionalDigits)
+	return d.fixedFallback(fractionalDigits, op)
 }
 
-func (d Decimal) fixedFallback(fractionalDigits uint64) (string, error) {
+func (d Decimal) fixedFallback(fractionalDigits uint64, op string) (string, error) {
 	var buf [inlineTextMax]byte
 	if i, ok := d.fixedInline(&buf, fractionalDigits, TiesToEven, displayLimits{}); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayFixed, fractionalDigits, DisplayOptions{}, "Fixed")
+	return d.display(displayFixed, fractionalDigits, displayOptions{}, op)
 }
 
-// FixedWithOptions renders a fixed number of decimal places with the selected
-// rounding mode and per-call budget.
-func (d Decimal) FixedWithOptions(fractionalDigits uint64, options DisplayOptions) (string, error) {
+func (d Decimal) fixedWithOptions(fractionalDigits uint64, options displayOptions, op string) (string, error) {
 	if options.Mode == TiesToEven {
+		if options.Budget == (Budget{}) {
+			return d.fixedTiesToEvenFast(fractionalDigits, op)
+		}
 		if text, ok := d.fixedTiesToEvenAdmitted(fractionalDigits, budgetDisplay(options.Budget)); ok {
 			return text, nil
 		}
 	}
-	return d.fixedWithOptionsFallback(fractionalDigits, options)
+	return d.fixedWithOptionsFallback(fractionalDigits, options, op)
 }
 
 //go:noinline
-func (d Decimal) fixedWithOptionsFallback(fractionalDigits uint64, options DisplayOptions) (string, error) {
+func (d Decimal) fixedWithOptionsFallback(fractionalDigits uint64, options displayOptions, op string) (string, error) {
 	var buf [inlineTextMax]byte
 	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayFixed, fractionalDigits, options, "FixedWithOptions")
+	return d.display(displayFixed, fractionalDigits, options, op)
 }
 
 // fixedTiesToEvenAdmitted serves FixedWithOptions under TiesToEven for a
@@ -264,20 +281,24 @@ const displayInlinePlaces = 38
 // registers through the inline paths.
 type displayLimits struct {
 	MaxOutputBytes uint64
+	MaxAllocBytes  uint64
 	MaxWork        uint64
 }
 
 // budgetDisplay returns b's display axes.
 func budgetDisplay(b Budget) displayLimits {
-	return displayLimits{MaxOutputBytes: b.MaxOutputBytes, MaxWork: b.MaxWork}
+	return displayLimits{MaxOutputBytes: b.MaxOutputBytes, MaxAllocBytes: b.MaxAllocBytes, MaxWork: b.MaxWork}
 }
 
 // admits reports whether l admits a rendering of size bytes from an
-// n-digit source coefficient: the planner's final checks, size against
-// MaxOutputBytes and n+size against MaxWork. Its earlier refusals are
-// implied, since they compare n alone with MaxWork and a lower bound of
-// size with MaxOutputBytes.
+// n-digit source coefficient.
 func (l displayLimits) admits(n, size uint64) bool {
+	if l.MaxAllocBytes != 0 {
+		var t tariff.Tally
+		if tariff.AllocBound(&t, size) > l.MaxAllocBytes || t.Overflow {
+			return false
+		}
+	}
 	return (l.MaxOutputBytes == 0 || size <= l.MaxOutputBytes) && (l.MaxWork == 0 || n+size <= l.MaxWork)
 }
 
@@ -339,43 +360,55 @@ func (d Decimal) fixedInline(buf *[inlineTextMax]byte, places uint64, mode Round
 	return i, true
 }
 
-// Scientific renders exactly significantDigits coefficient digits, one before
-// the point, an uppercase E, and an explicitly signed exponent.
-func (d Decimal) Scientific(significantDigits uint64) (string, error) {
+// Scientific renders exactly digits significant digits, one before the point,
+// an uppercase E, and an explicitly signed exponent, rounding once under mode.
+// Zero digits returns ErrInvalidContext.
+func (d Decimal) Scientific(digits uint32, mode RoundingMode) (string, error) {
+	return d.scientificWithOptions(uint64(digits), displayOptions{Mode: mode}, "Scientific")
+}
+
+// Scientific renders d with exactly digits significant digits under c's
+// rounding mode and Budget. Zero digits returns ErrInvalidContext.
+func (c Context) Scientific(d Decimal, digits uint32) (string, error) {
+	return d.scientificWithOptions(uint64(digits), displayOptions{Mode: c.rounding, Budget: c.Budget()}, "Context.Scientific")
+}
+
+func (d Decimal) scientificTiesToEvenFast(significantDigits uint64, op string) (string, error) {
 	var buf [scientificInlineMax]byte
 	if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok {
 		return string(buf[i:]), nil
 	}
-	return d.scientificFallback(significantDigits)
+	return d.scientificFallback(significantDigits, op)
 }
 
-func (d Decimal) scientificFallback(significantDigits uint64) (string, error) {
+func (d Decimal) scientificFallback(significantDigits uint64, op string) (string, error) {
 	var wide [inlineTextMax]byte
 	if i, ok := d.scientificInline(&wide, significantDigits, TiesToEven, displayLimits{}); ok {
 		return string(wide[i:]), nil
 	}
-	return d.display(displayScientific, significantDigits, DisplayOptions{}, "Scientific")
+	return d.display(displayScientific, significantDigits, displayOptions{}, op)
 }
 
-// ScientificWithOptions renders significantDigits coefficient digits with
-// explicit rounding and display budget.
-func (d Decimal) ScientificWithOptions(significantDigits uint64, options DisplayOptions) (string, error) {
+func (d Decimal) scientificWithOptions(significantDigits uint64, options displayOptions, op string) (string, error) {
 	if options.Mode == TiesToEven {
+		if options.Budget == (Budget{}) {
+			return d.scientificTiesToEvenFast(significantDigits, op)
+		}
 		var buf [scientificInlineMax]byte
 		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && budgetDisplay(options.Budget).admitsWord(d.words.lo, len(buf)-i) {
 			return string(buf[i:]), nil
 		}
 	}
-	return d.scientificWithOptionsFallback(significantDigits, options)
+	return d.scientificWithOptionsFallback(significantDigits, options, op)
 }
 
 //go:noinline
-func (d Decimal) scientificWithOptionsFallback(significantDigits uint64, options DisplayOptions) (string, error) {
+func (d Decimal) scientificWithOptionsFallback(significantDigits uint64, options displayOptions, op string) (string, error) {
 	var wide [inlineTextMax]byte
 	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return string(wide[i:]), nil
 	}
-	return d.display(displayScientific, significantDigits, options, "ScientificWithOptions")
+	return d.display(displayScientific, significantDigits, options, op)
 }
 
 // scientificInlineMax bounds scientificTiesToEven's text: a sign, 19 digits,
@@ -531,16 +564,17 @@ func (d Decimal) Engineering() (string, error) {
 	if i, ok := d.engineeringInline(&buf, displayLimits{}); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayEngineering, 0, DisplayOptions{}, "Engineering")
+	return d.display(displayEngineering, 0, displayOptions{}, "Engineering")
 }
 
-// EngineeringWithBudget renders engineering notation under a per-call budget.
-func (d Decimal) EngineeringWithBudget(budget Budget) (string, error) {
+// Engineering renders d in engineering notation bounded by c's Budget.
+func (c Context) Engineering(d Decimal) (string, error) {
+	b := c.Budget()
 	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, budgetDisplay(budget)); ok {
+	if i, ok := d.engineeringInline(&buf, budgetDisplay(b)); ok {
 		return string(buf[i:]), nil
 	}
-	return d.display(displayEngineering, 0, DisplayOptions{Budget: budget}, "EngineeringWithBudget")
+	return d.display(displayEngineering, 0, displayOptions{Budget: b}, "Context.Engineering")
 }
 
 // engineeringInline serves Engineering for an inline value under any
@@ -594,35 +628,45 @@ func appendInlineRoom(length int) bool {
 	return length <= math.MaxInt32-inlineTextMax
 }
 
-// AppendFixed appends FixedWithOptions's text to dst; DisplayOptions{} is
-// Fixed. On refusal it returns dst unchanged and the error.
-func (d Decimal) AppendFixed(dst []byte, fractionalDigits uint64, options DisplayOptions) ([]byte, error) {
+// AppendFixed appends c.Fixed(d, places)'s text to dst. On refusal it returns
+// dst unchanged and the error.
+func (c Context) AppendFixed(dst []byte, d Decimal, places int32) ([]byte, error) {
+	if places < 0 {
+		return dst, newError("Context.AppendFixed", ErrInvalidContext)
+	}
+	return d.appendFixed(dst, uint64(places), displayOptions{Mode: c.rounding, Budget: c.Budget()}, "Context.AppendFixed")
+}
+
+func (d Decimal) appendFixed(dst []byte, fractionalDigits uint64, options displayOptions, op string) ([]byte, error) {
 	if !appendInlineRoom(len(dst)) {
-		return d.appendDisplay(dst, displayFixed, fractionalDigits, options, "AppendFixed")
+		return d.appendDisplay(dst, displayFixed, fractionalDigits, options, op)
 	}
 	if options.Mode == TiesToEven {
 		if out, ok := d.appendFixedTiesToEven(dst, fractionalDigits, budgetDisplay(options.Budget)); ok {
 			return out, nil
 		}
 	}
-	return d.appendFixedFallback(dst, fractionalDigits, options)
+	return d.appendFixedFallback(dst, fractionalDigits, options, op)
 }
 
 //go:noinline
-func (d Decimal) appendFixedFallback(dst []byte, fractionalDigits uint64, options DisplayOptions) ([]byte, error) {
+func (d Decimal) appendFixedFallback(dst []byte, fractionalDigits uint64, options displayOptions, op string) ([]byte, error) {
 	var buf [inlineTextMax]byte
 	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return append(dst, buf[i:]...), nil
 	}
-	return d.appendDisplay(dst, displayFixed, fractionalDigits, options, "AppendFixed")
+	return d.appendDisplay(dst, displayFixed, fractionalDigits, options, op)
 }
 
-// AppendScientific appends ScientificWithOptions's text to dst;
-// DisplayOptions{} is Scientific. On refusal it returns dst unchanged and
-// the error.
-func (d Decimal) AppendScientific(dst []byte, significantDigits uint64, options DisplayOptions) ([]byte, error) {
+// AppendScientific appends c.Scientific(d, digits)'s text to dst. On refusal
+// it returns dst unchanged and the error.
+func (c Context) AppendScientific(dst []byte, d Decimal, digits uint32) ([]byte, error) {
+	return d.appendScientific(dst, uint64(digits), displayOptions{Mode: c.rounding, Budget: c.Budget()}, "Context.AppendScientific")
+}
+
+func (d Decimal) appendScientific(dst []byte, significantDigits uint64, options displayOptions, op string) ([]byte, error) {
 	if !appendInlineRoom(len(dst)) {
-		return d.appendDisplay(dst, displayScientific, significantDigits, options, "AppendScientific")
+		return d.appendDisplay(dst, displayScientific, significantDigits, options, op)
 	}
 	if options.Mode == TiesToEven {
 		var buf [scientificInlineMax]byte
@@ -630,26 +674,27 @@ func (d Decimal) AppendScientific(dst []byte, significantDigits uint64, options 
 			return append(dst, buf[i:]...), nil
 		}
 	}
-	return d.appendScientificFallback(dst, significantDigits, options)
+	return d.appendScientificFallback(dst, significantDigits, options, op)
 }
 
 //go:noinline
-func (d Decimal) appendScientificFallback(dst []byte, significantDigits uint64, options DisplayOptions) ([]byte, error) {
+func (d Decimal) appendScientificFallback(dst []byte, significantDigits uint64, options displayOptions, op string) ([]byte, error) {
 	var wide [inlineTextMax]byte
 	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return append(dst, wide[i:]...), nil
 	}
-	return d.appendDisplay(dst, displayScientific, significantDigits, options, "AppendScientific")
+	return d.appendDisplay(dst, displayScientific, significantDigits, options, op)
 }
 
-// AppendEngineering appends EngineeringWithBudget's text to dst; Budget{}
-// is Engineering. On refusal it returns dst unchanged and the error.
-func (d Decimal) AppendEngineering(dst []byte, budget Budget) ([]byte, error) {
+// AppendEngineering appends c.Engineering(d)'s text to dst. On refusal it
+// returns dst unchanged and the error.
+func (c Context) AppendEngineering(dst []byte, d Decimal) ([]byte, error) {
+	b := c.Budget()
 	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, budgetDisplay(budget)); ok && appendInlineRoom(len(dst)) {
+	if i, ok := d.engineeringInline(&buf, budgetDisplay(b)); ok && appendInlineRoom(len(dst)) {
 		return append(dst, buf[i:]...), nil
 	}
-	return d.appendDisplay(dst, displayEngineering, 0, DisplayOptions{Budget: budget}, "AppendEngineering")
+	return d.appendDisplay(dst, displayEngineering, 0, displayOptions{Budget: b}, "Context.AppendEngineering")
 }
 
 type displayKind uint8
@@ -690,15 +735,18 @@ func displayExponent(n uint64, e int32) (negative bool, magnitude uint64) {
 	return false, n - 1 - m
 }
 
-func (d Decimal) display(kind displayKind, places uint64, options DisplayOptions, op string) (string, error) {
+func (d Decimal) display(kind displayKind, places uint64, options displayOptions, op string) (string, error) {
 	p, err := d.planDisplay(kind, places, options, op)
 	if err != nil {
+		return "", err
+	}
+	if err := budgetCheckAlloc(options.Budget, op, p.size); err != nil {
 		return "", err
 	}
 	return p.render(), nil
 }
 
-func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, options DisplayOptions, op string) ([]byte, error) {
+func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, options displayOptions, op string) ([]byte, error) {
 	p, err := d.planDisplay(kind, places, options, op)
 	if err != nil {
 		return dst, err
@@ -707,6 +755,11 @@ func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, opti
 		_, err := displayFailure(op, ErrInsufficientStorage)
 		return dst, err
 	}
+	if options.Budget.MaxAllocBytes != 0 && int(p.size) > cap(dst)-len(dst) {
+		if err := budgetCheckAlloc(options.Budget, op, uint64(len(dst))+p.size); err != nil {
+			return dst, err
+		}
+	}
 	return p.appendTo(dst), nil
 }
 
@@ -714,10 +767,10 @@ func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, opti
 // length within the target's largest object. Beyond it an allocation
 // panics instead of failing.
 func displayLimit() uint64 {
-	return min(runtimeBigIntTarget.maxObjectBytes, uint64(math.MaxInt))
+	return tariff.DisplayLimit()
 }
 
-func (d Decimal) planDisplay(kind displayKind, places uint64, options DisplayOptions, op string) (displayPlan, error) {
+func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOptions, op string) (displayPlan, error) {
 	var p displayPlan
 	if options.Mode > Exact || kind == displayScientific && places == 0 {
 		_, err := displayFailure(op, ErrInvalidContext)
@@ -741,8 +794,7 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options DisplayOpt
 	p.kind, p.n, p.negative = kind, n, d.negative() && !d.isZero()
 	budget := options.Budget
 	if budget.MaxWork != 0 && n > budget.MaxWork {
-		_, err := displayFailure(op, ErrInsufficientStorage)
-		return p, err
+		return p, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	// These bounds need no coefficient scan and precede an Exact cut.
 	var lower uint64
@@ -769,8 +821,7 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options DisplayOpt
 		lower = 4
 	}
 	if budget.MaxOutputBytes != 0 && lower > budget.MaxOutputBytes {
-		_, err := displayFailure(op, ErrInsufficientStorage)
-		return p, err
+		return p, budgetError(op, AxisOutputBytes, budget.MaxOutputBytes)
 	}
 	p.zero = d.isZero()
 	if err := p.layout(d.exponent(), places, budget, op, func(cut uint64) error { return p.round(cut, options.Mode, op) }); err != nil {
@@ -855,10 +906,15 @@ func (p *displayPlan) layout(exponent int32, places uint64, budget Budget, op st
 			p.count = p.leading
 		}
 	}
-	if !p.measure() || budget.MaxOutputBytes != 0 && p.size > budget.MaxOutputBytes ||
-		!quantizeAdmitted(budget.MaxWork, quantizeCount{lo: n}.addUint(p.size)) {
+	if !p.measure() {
 		_, err := displayFailure(op, ErrInsufficientStorage)
 		return err
+	}
+	if budget.MaxOutputBytes != 0 && p.size > budget.MaxOutputBytes {
+		return budgetError(op, AxisOutputBytes, budget.MaxOutputBytes)
+	}
+	if !quantizeAdmitted(budget.MaxWork, quantizeCount{lo: n}.addUint(p.size)) {
+		return budgetError(op, AxisWork, budget.MaxWork)
 	}
 	return nil
 }
@@ -1103,7 +1159,7 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 			_, _ = io.WriteString(state, "%!decimal(unsupported format)")
 			return
 		}
-		text, err = d.Text(0)
+		text, err = d.Text()
 		if sharp && err == nil {
 			text = `decimal.MustParse("` + text + `")`
 		}
@@ -1115,7 +1171,7 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 				places = uint64(-int64(d.exponent()))
 			}
 		}
-		text, err = d.Fixed(places)
+		text, err = d.fixedTiesToEvenFast(places, "Fixed")
 	case 'e':
 		if explicit && precision == 0 {
 			_, _ = io.WriteString(state, "%!decimal(invalid precision)")
@@ -1133,7 +1189,7 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 				places, _ = checkedDigitCount(v.count, v.limb(v.count-1))
 			}
 		}
-		text, err = d.Scientific(places)
+		text, err = d.scientificTiesToEvenFast(places, "Scientific")
 	default:
 		_, _ = io.WriteString(state, "%!decimal(unsupported format)")
 		return

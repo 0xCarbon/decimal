@@ -635,7 +635,7 @@ func (ev *evaluator) classify(lo, hi evalNum, ctx *Context, etiny int64, ra, rb 
 		return nil, 0, 0, false, false
 	}
 	tPrime = adjA - int64(ctx.precision)
-	if ctx.guarded {
+	if ctx.guarded() {
 		tPrime = max(tPrime, etiny)
 	}
 	pa, ca := ev.cut(ra, a, tPrime)
@@ -740,7 +740,7 @@ func (ev *evaluator) overflow(neg bool, ctx *Context, op string) (Decimal, Condi
 	if width := 1 + (n-1)%9; width < 9 {
 		out[count-1] = decimalPowers[width] - 1
 	}
-	result := ev.publish(out, int64(ctx.guards.Emax)-int64(n)+1, neg)
+	result := ev.publish(out, int64(ctx.emax)-int64(n)+1, neg)
 	if !ev.ok() {
 		return ev.failure(op)
 	}

@@ -837,8 +837,8 @@ type textSeamValue struct {
 }
 
 func (v textSeamValue) Reduce() textSeamValue { return textSeamValue{v.d.Reduce(), v.addressLimit} }
-func (v textSeamValue) Text(maxBytes uint64) (string, error) {
-	return v.d.text(maxBytes, v.addressLimit)
+func (v textSeamValue) Text() (string, error) {
+	return v.d.text(0, v.addressLimit)
 }
 
 // mapKeysRecipe is the loop of ExampleDecimal_mapKeys over seam values; its
@@ -846,7 +846,7 @@ func (v textSeamValue) Text(maxBytes uint64) (string, error) {
 // (checkMapKeysRecipe), so the example and this test cannot drift.
 func mapKeysRecipe(entries map[string]int, values []textSeamValue) {
 	for i, value := range values {
-		key, err := value.Reduce().Text(0)
+		key, err := value.Reduce().Text()
 		if err != nil {
 			panic(err) // handle refusal before inserting or querying a key
 		}
@@ -956,8 +956,8 @@ func TestTextKeyRefusesBeforeMapUse(t *testing.T) {
 	var seam []textSeamValue
 	for _, v := range values {
 		seam = append(seam, textSeamValue{v, math.MaxInt})
-		public, err := v.Reduce().Text(0)
-		if got, seamErr := seam[len(seam)-1].Reduce().Text(0); got != public || seamErr != err {
+		public, err := v.Reduce().Text()
+		if got, seamErr := seam[len(seam)-1].Reduce().Text(); got != public || seamErr != err {
 			t.Fatalf("seam at math.MaxInt = %q, %v; public Reduce().Text(0) = %q, %v", got, seamErr, public, err)
 		}
 	}
@@ -970,7 +970,7 @@ func TestTextKeyRefusesBeforeMapUse(t *testing.T) {
 	}
 
 	refused := textSeamValue{wide, uint64(len(digits)) - 1}
-	key, err := refused.Reduce().Text(0)
+	key, err := refused.Reduce().Text()
 	if key != "" || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("reduced text = %q, %v; want \"\" with ErrInsufficientStorage", key, err)
 	}

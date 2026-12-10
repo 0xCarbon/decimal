@@ -6,13 +6,15 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // Rational interop: one scaled binary division at the math/big boundary
 // produces the truncated quotient and its half class, and the shared
 // division finishers round, guard, flag and publish it exactly as the Div family does.
 
-const ratRemedy = "non-terminating rational: supply a finite-precision context (FromRatWithContext) or an explicit exponent (FromRatToExponent)"
+const ratRemedy = "non-terminating rational: supply a finite-precision context (Context.FromRat) or an explicit exponent (Context.FromRatToExponent)"
 
 // FromRat converts a rational exactly. A terminating rational (reduced
 // denominator 2^a·5^b) is returned at the largest exponent not above zero
@@ -61,117 +63,32 @@ func ratWord(x *big.Int) (uint64, bool) {
 	return v, true
 }
 
-// FromRatWithContext rounds the rational once to the context precision
-// under its mode, guards and traps, as DivWithContext rounds a quotient.
-func FromRatWithContext(r *big.Rat, ctx Context) (Decimal, Conditions, error) {
-	return fromRatContext(r, ctx, ctx.arith, "FromRatWithContext")
+// FromRat rounds r once to c's precision under c's mode, guards, traps, and
+// budget, as Context.Div rounds a quotient. ExactContext behaves as FromRat.
+func (c Context) FromRat(r *big.Rat) (Decimal, Conditions, error) {
+	return fromRatContext(r, c, c.limits(), "Context.FromRat")
 }
 
-// FromRatToExponent rounds the rational once to exactly targetExponent under
-// mode, with unlimited precision and no guards or traps.
-func FromRatToExponent(r *big.Rat, targetExponent int32, mode RoundingMode) (Decimal, Conditions, error) {
-	if mode <= Exact {
+// FromRatToExponent rounds r once to exactly targetExponent under c's
+// rounding mode, traps, and budget (without applying c's precision or guards
+// to the target).
+func (c Context) FromRatToExponent(r *big.Rat, targetExponent int32) (Decimal, Conditions, error) {
+	limit := c.limits()
+	if c.rounding <= Exact && (limit.MaxWork == 0 || limit.MaxWork >= 1) {
 		if n, d, ok := ratInlineOperands(r); ok {
-			if result, events, refused, ok := inlineDivToExponent(n, d, targetExponent, mode); ok && !refused {
-				return result, events, nil
+			if result, events, refused, ok := inlineDivToExponent(n, d, targetExponent, c.rounding); ok && !refused {
+				if limit.MaxDigits != 0 && result.CoefficientDigits() > limit.MaxDigits {
+					return Decimal{}, 0, budgetError("Context.FromRatToExponent", AxisDigits, limit.MaxDigits)
+				}
+				return contextOutcome(result, events, c.traps, "Context.FromRatToExponent")
 			}
 		}
 	}
-	return fromRatToExponent(r, targetExponent, mode, limits{}, "FromRatToExponent")
-}
-
-// FromRatToExponentWithBudget is FromRatToExponent with checked quotas.
-func FromRatToExponentWithBudget(r *big.Rat, targetExponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	limit := budgetArith(budget)
-	if mode <= Exact {
-		if n, d, ok := ratInlineOperands(r); ok {
-			if result, events, refused, ok := inlineDivToExponent(n, d, targetExponent, mode); ok && !refused &&
-				(limit.admits(inlineResultDigits, inlineRatWork) || ratToExponentInlineAdmitted(n.words.lo, d.words.lo, targetExponent, result, limit)) {
-				return result, events, nil
-			}
-		}
+	result, events, err := fromRatToExponent(r, targetExponent, c.rounding, limit, "Context.FromRatToExponent")
+	if err != nil {
+		return Decimal{}, 0, err
 	}
-	return fromRatToExponent(r, targetExponent, mode, limit, "FromRatToExponentWithBudget")
-}
-
-// ratToExponentInlineAdmitted reports whether budget admits
-// fromRatToExponent's charges for a one-word numerator n over a one-word
-// denominator d at target, whose rounded result the word division
-// produced: the plan's precharge and physical admission from the bit
-// lengths, and the final N digits and W = B + 2N + 1 of the result. Those
-// caps imply the earlier ones: the precharge alone, and the refusal of a
-// quotient whose digit floor exceeds the digit cap, since the result has at
-// least that many digits.
-//
-//go:noinline
-func ratToExponentInlineAdmitted(n, d uint64, target int32, result Decimal, budget limits) bool {
-	s := ratSource{bn: uint64(bits.Len64(n)), bd: uint64(bits.Len64(d))}
-	p := s.plan(int64(target))
-	if !p.ok || !ratAdmitted(p.operandWords, p.quotientBound+1) {
-		return false
-	}
-	digits := uint64(1)
-	if !result.isZero() {
-		digits = inlineDigits(result.words)
-	}
-	work, ok := contextFinalCharge(p.charge, digits)
-	return ok && budget.admits(digits, work)
-}
-
-// ratExactInlineAdmitted reports whether budget admits fromRatExact's
-// charges for a one-word numerator n over a one-word denominator d whose
-// exact quotient is q: the bare tariff of the bit lengths and the
-// denominator's trailing zero bits, its physical admission, and the final
-// N digits and W = B + 2N + 1 of the quotient, which imply the earlier
-// caps.
-//
-//go:noinline
-func ratExactInlineAdmitted(n, d uint64, q Decimal, budget limits) bool {
-	bn, bd, a := uint64(bits.Len64(n)), uint64(bits.Len64(d)), uint64(bits.TrailingZeros64(d))
-	bMax := ratMaxFives(bd, a)
-	charge, words, bound, ok := ratExactTerms(bn, bd, bMax, max(a, bMax))
-	if !ok || !ratAdmitted(words, bound+1) {
-		return false
-	}
-	digits := inlineDigits(q.words)
-	work, ok := contextFinalCharge(charge, digits)
-	return ok && budget.admits(digits, work)
-}
-
-// ratContextInlineAdmitted reports whether budget certainly admits
-// fromRatContextGeneral's charges for a one-word numerator n over a
-// one-word denominator d under ctx: the exact attempt's charge when the
-// precision exceeds the bit lengths, the division plan's at the same t′,
-// their physical admissions, and the finisher's 2N+1 at N = p, the most
-// digits a context result has. A budget below that bound stays with the
-// general path, which may still admit a shorter or terminating result.
-//
-//go:noinline
-func ratContextInlineAdmitted(n, d uint64, ctx *Context, budget limits) bool {
-	s := ratSource{bn: uint64(bits.Len64(n)), bd: uint64(bits.Len64(d))}
-	aLow, ok := ratAdjustedLow(s.bn, s.bd)
-	if !ok {
-		return false
-	}
-	precision := int64(ctx.precision)
-	tPrime := aLow - precision + 1
-	if ctx.guarded {
-		tPrime = max(tPrime, int64(ctx.guards.Emin)-(precision-1))
-	}
-	var spent uint64
-	if uint64(ctx.precision) > s.bn+s.bd {
-		a := uint64(bits.TrailingZeros64(d))
-		bMax := ratMaxFives(s.bd, a)
-		charge, words, bound, ok := ratExactTerms(s.bn, s.bd, bMax, max(a, bMax))
-		if !ok || !ratAdmitted(words, bound+1) {
-			return false
-		}
-		spent = charge
-	}
-	p := s.plan(tPrime)
-	charge, ok := arithmeticAdd(spent, p.charge)
-	work, ok2 := contextFinalCharge(charge, uint64(ctx.precision))
-	return p.ok && ok && ok2 && ratAdmitted(p.operandWords, p.quotientBound+1) && budget.admits(uint64(ctx.precision), work)
+	return contextOutcome(result, events, c.traps, "Context.FromRatToExponent")
 }
 
 // ratSource is a validated rational n/d with d > 0. A nil d denotes
@@ -344,25 +261,24 @@ func (s *ratSource) quotientDigitsFloor(k int64) uint64 {
 }
 
 func ratAdmitted(operandWords, resultDigits uint64) bool {
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	maxAddress := runtimeBigIntTarget.maxAddressBytes
-	if maxObject == 0 {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 {
 		return false
 	}
 	scratch, ok := ratScratchBytes(operandWords)
-	if !ok || scratch > maxAddress {
+	if !ok || scratch > rt.MaxAddressBytes {
 		return false
 	}
 	limbs := 1 + (resultDigits-1)/9
 	if limbs > uint64(math.MaxInt)/4 {
 		return false
 	}
-	result, ok := bigIntRoundObject(limbs*4 + 64)
-	if !ok || result > maxObject {
+	result, ok := tariff.RoundPage(limbs*4 + 64)
+	if !ok || result > rt.MaxObjectBytes {
 		return false
 	}
 	total, ok := arithmeticAdd(scratch, result)
-	return ok && total <= maxAddress
+	return ok && total <= rt.MaxAddressBytes
 }
 
 // ratPlan is a planned scaled division at exponent t.
@@ -621,16 +537,21 @@ func ratAdjustedLow(bn, bd uint64) (int64, bool) {
 // shape and refusal stays with the general path.
 func fromRatContext(r *big.Rat, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if ctx.precision == 0 {
-		if n, d, ok := ratInlineOperands(r); ok {
-			if q, ok := inlineDivExact(n, d); ok && (budget == (limits{}) || ratExactInlineAdmitted(n.words.lo, d.words.lo, q, budget)) {
-				return q, 0, nil
+		if budget.MaxWork == 0 || budget.MaxWork >= 1 {
+			if n, d, ok := ratInlineOperands(r); ok {
+				if q, ok := inlineDivExact(n, d); ok {
+					if budget.MaxDigits != 0 && q.CoefficientDigits() > budget.MaxDigits {
+						return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+					}
+					return q, 0, nil
+				}
 			}
 		}
 		return fromRatExact(r, budget, op)
 	}
-	if ctx.precision <= inlineDivMaxPrecision {
-		if n, d, ok := ratInlineOperands(r); ok && (budget == (limits{}) || ratContextInlineAdmitted(n.words.lo, d.words.lo, &ctx, budget)) {
-			if result, conditions, err, ok := inlineDivContext(n, d, &ctx, op); ok {
+	if ctx.precision <= inlineDivMaxPrecision && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		if n, d, ok := ratInlineOperands(r); ok {
+			if result, conditions, err, ok := inlineDivContext(n, d, &ctx, budget.MaxDigits, op); ok {
 				return result, conditions, err
 			}
 		}
@@ -638,7 +559,7 @@ func fromRatContext(r *big.Rat, ctx Context, budget limits, op string) (Decimal,
 	return fromRatContextGeneral(r, ctx, budget, op)
 }
 
-// fromRatContextGeneral is the general FromRatWithContext path at a finite
+// fromRatContextGeneral is the general Context.FromRat path at a finite
 // precision: it owns every budget charge and refusal.
 func fromRatContextGeneral(r *big.Rat, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if r == nil {
@@ -659,8 +580,8 @@ func fromRatContextGeneral(r *big.Rat, ctx Context, budget limits, op string) (D
 	// With a_lo ≤ adjusted ≤ a_lo+1, q at t′ = a_lo−p+1 has p or p+1 digits.
 	tPrime := aLow - precision + 1
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 		tPrime = max(tPrime, etiny)
 	}
 	// Exact-first: a terminating value has at most bn+bd digits, so above
@@ -916,21 +837,39 @@ func (d Decimal) Rat(z *big.Rat) (*big.Rat, error) {
 	return d.ratWithBudget(z, Budget{}, "Rat")
 }
 
-// RatWithBudget is Rat with copied quotas: MaxInputDigits caps the
-// coefficient digits, MaxDigits caps the numerator's and the
-// denominator's decimal lengths, and MaxWork caps the conversion and
-// reduction work, all checked before allocating.
-func (d Decimal) RatWithBudget(z *big.Rat, budget Budget) (*big.Rat, error) {
-	return d.ratWithBudget(z, budget, "RatWithBudget")
+// Rat converts d to an exact *big.Rat under c's Budget (MaxInputDigits,
+// MaxDigits, MaxAllocBytes, MaxWork). When z is nonnil, its value is replaced
+// on success; on error z is unchanged.
+func (c Context) Rat(d Decimal, z *big.Rat) (*big.Rat, error) {
+	return d.ratWithBudget(z, c.Budget(), "Context.Rat")
 }
 
 func (d Decimal) ratWithBudget(dst *big.Rat, budget Budget, op string) (*big.Rat, error) {
 	if d.isZero() {
 		return ratDestination(dst).SetInt64(0), nil
 	}
-	if budget.MaxInputDigits|budget.MaxDigits|budget.MaxWork == 0 || d.ratInlineAdmitted(budget) {
-		if out, ok := d.ratInline(dst); ok {
-			return out, nil
+	if budget.MaxAllocBytes == 0 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		if d.slow == nil && d.words.hi == 0 && d.exponent() < 0 && d.exponent() >= -19 {
+			if budget.MaxInputDigits|budget.MaxDigits != 0 {
+				c := d.words.lo
+				digits := uint64(wordDigits(c))
+				if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+					return nil, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+				}
+				j := uint64(-int64(d.exponent()))
+				var z uint64
+				for z < j && c%10 == 0 {
+					c /= 10
+					z++
+				}
+				j -= z
+				if budget.MaxDigits != 0 && (digits-z > budget.MaxDigits || j+1 > budget.MaxDigits) {
+					return nil, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
+			}
+			if out, ok := d.ratInline(dst); ok {
+				return out, nil
+			}
 		}
 	}
 	return d.ratGeneral(dst, budget, op)
@@ -942,8 +881,11 @@ func (d Decimal) ratGeneral(dst *big.Rat, budget Budget, op string) (*big.Rat, e
 	refuse := func(code ErrorCode) (*big.Rat, error) { return nil, newError(op, code) }
 	v := coefficientViewOf(d)
 	digits, ok := arithmeticDigits(&v)
-	if !ok || budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+	if !ok {
 		return refuse(ErrInsufficientStorage)
+	}
+	if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+		return nil, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
 	}
 	if d.exponent() >= 0 {
 		// Integral: numerator c·10^e over 1, through the BigInt egress path
@@ -967,15 +909,21 @@ func (d Decimal) ratGeneral(dst *big.Rat, budget Budget, op string) (*big.Rat, e
 	j -= z
 	numeratorDigits := digits - z
 	if budget.MaxDigits != 0 && (numeratorDigits > budget.MaxDigits || j+1 > budget.MaxDigits) {
-		return refuse(ErrInsufficientStorage)
+		return nil, budgetError(op, AxisDigits, budget.MaxDigits)
 	}
 	work, wc, wj, ok := ratEgressCharge(digits, j, z)
-	if !ok || budget.MaxWork != 0 && work > budget.MaxWork || !ratAdmitted(wc+wj, numeratorDigits) {
+	if !ok {
+		return refuse(ErrInsufficientStorage)
+	}
+	if budget.MaxWork != 0 && work > budget.MaxWork {
+		return nil, budgetError(op, AxisWork, budget.MaxWork)
+	}
+	if !ratAdmitted(wc+wj, numeratorDigits) {
 		return refuse(ErrInsufficientStorage)
 	}
 	integral := d.withExponent(0).withNegative(false)
 	if z > 0 {
-		reduced, _, err := integral.QuantizeWithContext(int32(z), Context{})
+		reduced, _, err := ExactContext().Quantize(integral, int32(z))
 		if err != nil {
 			return nil, err
 		}
@@ -1044,40 +992,6 @@ func (d Decimal) ratInline(dst *big.Rat) (*big.Rat, bool) {
 	}
 	out.Denom().SetUint64(float64Fives[j-fives] << (j - twos))
 	return out, true
-}
-
-// ratInlineAdmitted reports whether budget admits the general Rat
-// conversion of a value of ratInline's shape, a nonzero one-word
-// coefficient c at exponent −j with 1 ≤ j ≤ 19: by the bound of every such
-// conversion's charges, or else by this one's, which are the input-digit
-// cap on its digits, the digit cap on the numerator left by the z stripped
-// zeros and on the j−z+1 digits of the denominator, the tariff of those
-// counts, and its physical admission. It is false for every other shape.
-//
-//go:noinline
-func (d Decimal) ratInlineAdmitted(budget Budget) bool {
-	c, e := d.words.lo, d.exponent()
-	if d.slow != nil || d.words.hi != 0 || c == 0 || e >= 0 || e < -19 {
-		return false
-	}
-	if budgetAdmitsConversion(&budget, inlineRatEgressDigits, inlineRatEgressWork) {
-		return true
-	}
-	j := uint64(-e)
-	digits := uint64(wordDigits(c))
-	var z uint64
-	for z < j && c%10 == 0 {
-		c /= 10
-		z++
-	}
-	j -= z
-	numeratorDigits := digits - z
-	if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits ||
-		budget.MaxDigits != 0 && (numeratorDigits > budget.MaxDigits || j+1 > budget.MaxDigits) {
-		return false
-	}
-	work, wc, wj, ok := ratEgressCharge(digits, j, z)
-	return ok && (budget.MaxWork == 0 || work <= budget.MaxWork) && ratAdmitted(wc+wj, numeratorDigits)
 }
 
 // ratDestination is dst, or a new *big.Rat for a nil dst; callers take it

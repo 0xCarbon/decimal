@@ -58,7 +58,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 			if got.coefficientDigits() != tc.digits || got.exponent() != tc.exponent || got.negative() != tc.negative {
 				t.Fatalf("cohort digits=%q exponent=%d negative=%v", got.coefficientDigits(), got.exponent(), got.negative())
 			}
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil || text != tc.canonical {
 				t.Fatalf("canonical text=%q, %v, want %q", text, err, tc.canonical)
 			}
@@ -69,7 +69,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 			if len(input) != 0 {
 				input[0] = '!'
 			}
-			after, err := got.Text(0)
+			after, err := got.Text()
 			if err != nil || after != tc.canonical {
 				t.Fatalf("caller byte mutation changed Decimal: %q, %v", after, err)
 			}
@@ -144,10 +144,10 @@ func TestInteropTextRawTextAndOwnership(t *testing.T) {
 		t.Fatalf("raw 1.10 cohort or replacement wrong: digits=%q exponent=%d negative=%v slow=%v", got.coefficientDigits(), got.exponent(), got.negative(), got.slow != nil)
 	}
 	raw[0] = '!'
-	if text, err := got.Text(0); err != nil || text != "1.10" {
+	if text, err := got.Text(); err != nil || text != "1.10" {
 		t.Fatalf("caller byte mutation changed accepted value: %q, %v", text, err)
 	}
-	if text, err := prior.Text(0); err != nil || text != strings.Repeat("9", 50)+".00" {
+	if text, err := prior.Text(); err != nil || text != strings.Repeat("9", 50)+".00" {
 		t.Fatalf("successful decode changed the old slow holder: %q, %v", text, err)
 	}
 

@@ -38,7 +38,7 @@ func BenchDecimalF1Parse(b *testing.B) {
 				if err != nil {
 					b.Fatalf("Parse(%q): %v", input, err)
 				}
-				text, err := value.Text(0)
+				text, err := value.Text()
 				if err != nil {
 					b.Fatalf("Text(Parse(%q)): %v", input, err)
 				}
@@ -97,7 +97,7 @@ func BenchDecimalF2Aggregate(b *testing.B) {
 		if err != nil {
 			b.Fatalf("F2 prefix %d Add: %v", i, err)
 		}
-		text, err := sum.Text(0)
+		text, err := sum.Text()
 		if err != nil {
 			b.Fatalf("F2 prefix %d Text: %v", i, err)
 		}
@@ -191,7 +191,7 @@ func F3MoneyLoop(lines []F3Line, feeRate decimal.Decimal, observe func(int, deci
 // F3Text renders a Decimal's canonical text or fails tb.
 func F3Text(tb testing.TB, value decimal.Decimal) string {
 	tb.Helper()
-	text, err := value.Text(0)
+	text, err := value.Text()
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -274,9 +274,9 @@ func BenchDecimalF3MoneyLoop(b *testing.B) {
 func F4FormatValue(variant string, value decimal.Decimal) (string, error) {
 	switch variant {
 	case "fixed2dp":
-		return value.Fixed(2)
+		return value.Fixed(2, decimal.TiesToEven)
 	case "scientific":
-		return value.Scientific(3)
+		return value.Scientific(3, decimal.TiesToEven)
 	default:
 		panic("unknown F4 display variant: " + variant)
 	}
@@ -297,7 +297,7 @@ func BenchDecimalF4Format(b *testing.B) {
 				if err != nil {
 					b.Fatalf("Parse(%q): %v", input, err)
 				}
-				got[i], err = values[i].Text(0)
+				got[i], err = values[i].Text()
 				if err != nil {
 					b.Fatalf("Text(Parse(%q)): %v", input, err)
 				}
@@ -314,7 +314,7 @@ func BenchDecimalF4Format(b *testing.B) {
 				i := 0
 				for b.Loop() {
 					var err error
-					SinkString, err = values[i].Text(0)
+					SinkString, err = values[i].Text()
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -529,7 +529,7 @@ func BenchDecimalF5MapKey(b *testing.B) {
 		}
 		want := F5ExpectedKey(pair.Base)
 		for _, value := range [...]decimal.Decimal{values[i], cohorts[i]} {
-			key, err := value.Reduce().Text(0)
+			key, err := value.Reduce().Text()
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -545,14 +545,14 @@ func BenchDecimalF5MapKey(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			for i, value := range values {
-				key, err := value.Reduce().Text(0)
+				key, err := value.Reduce().Text()
 				if err != nil {
 					b.Fatal(err)
 				}
 				m[key] = i
 			}
 			for i, value := range cohorts {
-				key, err := value.Reduce().Text(0)
+				key, err := value.Reduce().Text()
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -664,7 +664,7 @@ func BenchDecimalF6TightArith(b *testing.B) {
 			if err != nil {
 				b.Fatalf("F6 %s accuracy operation: %v", variant, err)
 			}
-			actual, err := result.Text(0)
+			actual, err := result.Text()
 			if err != nil {
 				b.Fatalf("F6 %s accuracy Text: %v", variant, err)
 			}
@@ -697,9 +697,10 @@ func BenchDecimalF6TightArith(b *testing.B) {
 		if !ok {
 			b.Fatalf("invalid F6 division inputs: %q, %q", pair[0], pair[1])
 		}
+		exactCtx := decimal.ExactContext()
 		var actual, expected string
 		if variant == "div2dp" {
-			result, _, err := left.DivToExponent(right, -2, decimal.TiesToEven)
+			result, _, err := exactCtx.DivToExponent(left, right, -2)
 			if err != nil {
 				b.Fatalf("F6 div2dp accuracy operation: %v", err)
 			}
@@ -721,7 +722,7 @@ func BenchDecimalF6TightArith(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				if variant == "div2dp" {
-					SinkDecimal, _, err = left.DivToExponent(right, -2, decimal.TiesToEven)
+					SinkDecimal, _, err = exactCtx.DivToExponent(left, right, -2)
 				} else {
 					SinkDecimal, err = left.Div(right)
 				}

@@ -136,7 +136,7 @@ func f1ValueCanonical(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return d.Text(0)
+	return d.Text()
 }
 
 func f1ValueCohortMatches(raw f1Symbolic, canonical string) bool {
@@ -188,11 +188,11 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 		if !f1ValueShapeValid(i%8, x, y, cmp) {
 			return nil, fmt.Errorf("F1ValueOps row %d shape mismatch", i)
 		}
-		xText, err := values[i].x.Text(0)
+		xText, err := values[i].x.Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d x Text: %w", i, err)
 		}
-		yText, err := values[i].y.Text(0)
+		yText, err := values[i].y.Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d y Text: %w", i, err)
 		}
@@ -208,7 +208,7 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Neg oracle: %w", i, err)
 		}
-		checks[0].got[i], err = values[i].x.Neg().Text(0)
+		checks[0].got[i], err = values[i].x.Neg().Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Neg Text: %w", i, err)
 		}
@@ -224,7 +224,7 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Abs oracle: %w", i, err)
 		}
-		checks[1].got[i], err = values[i].x.Abs().Text(0)
+		checks[1].got[i], err = values[i].x.Abs().Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Abs Text: %w", i, err)
 		}
@@ -240,7 +240,7 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 			minText = xText
 		}
 		checks[4].want[i] = minText
-		checks[4].got[i], err = values[i].x.Min(values[i].y).Text(0)
+		checks[4].got[i], err = values[i].x.Min(values[i].y).Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Min Text: %w", i, err)
 		}
@@ -249,7 +249,7 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 			maxText = xText
 		}
 		checks[5].want[i] = maxText
-		checks[5].got[i], err = values[i].x.Max(values[i].y).Text(0)
+		checks[5].got[i], err = values[i].x.Max(values[i].y).Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Max Text: %w", i, err)
 		}
@@ -260,7 +260,7 @@ func f1ValueAccuracy(pairs []f1ValuePair, values []f1ValueValues) ([]f1ValueChec
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Reduce oracle: %w", i, err)
 		}
-		checks[7].got[i], err = values[i].x.Reduce().Text(0)
+		checks[7].got[i], err = values[i].x.Reduce().Text()
 		if err != nil {
 			return nil, fmt.Errorf("F1ValueOps row %d Reduce Text: %w", i, err)
 		}

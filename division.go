@@ -5,13 +5,15 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // Division design: one exact-source kernel produces the truncated coefficient at a chosen
 // exponent plus the half class of the discarded part, and one finisher
 // applies the mode, guards, conditions, resources and traps.
 
-const divRemedy = "non-terminating quotient: supply a finite-precision context (DivWithContext) or an explicit exponent (DivToExponent)"
+const divRemedy = "non-terminating quotient: supply a finite-precision context (Context.Div) or an explicit exponent (Context.DivToExponent)"
 
 // Div returns the exact quotient at the ideal exponent (the dividend's
 // exponent minus the divisor's), or the nearest exponent below it that
@@ -23,24 +25,23 @@ func (d Decimal) Div(other Decimal) (Decimal, error) {
 	return d.divExact(other, limits{}, "Div")
 }
 
-// DivWithContext rounds the exact quotient once to the context precision
-// under its mode, guards and traps. An exact quotient keeps the exponent
-// closest to the ideal exponent that fits the precision. A context with
-// unlimited precision behaves as Div.
-func (d Decimal) DivWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.divContext(other, ctx, ctx.arith, "DivWithContext")
+// Div rounds the exact quotient a/b once to c's precision under its mode,
+// guards and traps. An exact quotient keeps the exponent closest to the ideal
+// exponent that fits the precision. ExactContext (precision 0) behaves as Div.
+func (c Context) Div(a, b Decimal) (Decimal, Conditions, error) {
+	return a.divContext(b, c, c.limits(), "Context.Div")
 }
 
-// DivToExponent rounds the exact quotient once to exactly targetExponent
-// under mode, with unlimited precision and no guards or traps. It is not
-// DivWithContext followed by Quantize, which could round twice.
-func (d Decimal) DivToExponent(other Decimal, targetExponent int32, mode RoundingMode) (Decimal, Conditions, error) {
-	return d.divToExponent(other, targetExponent, mode, limits{}, "DivToExponent")
-}
-
-// DivToExponentWithBudget is DivToExponent with checked quotas.
-func (d Decimal) DivToExponentWithBudget(other Decimal, targetExponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return d.divToExponent(other, targetExponent, mode, budgetArith(budget), "DivToExponentWithBudget")
+// DivToExponent rounds the exact quotient a/b once to exactly targetExponent
+// under c's rounding mode, traps, and budget (without applying c's precision
+// or guards to the target). It is not Context.Div followed by Quantize, which
+// could round twice.
+func (c Context) DivToExponent(a, b Decimal, targetExponent int32) (Decimal, Conditions, error) {
+	result, events, err := a.divToExponent(b, targetExponent, c.rounding, c.limits(), "Context.DivToExponent")
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return contextOutcome(result, events, c.traps, "Context.DivToExponent")
 }
 
 // divHalf classifies the discarded part of a truncated quotient against
@@ -137,8 +138,8 @@ func divUnlimitedTarget(dy uint64, ideal int64) (t int64, kMax uint64, code Erro
 func divContextTarget(dx, dy uint64, ideal int64, ctx Context) (tPrime, etiny int64) {
 	precision := int64(ctx.precision)
 	tPrime = int64(dx) - int64(dy) + ideal - precision
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 		tPrime = max(tPrime, etiny)
 	}
 	return tPrime, etiny
@@ -690,21 +691,20 @@ func divScratchHeap(limbs, stackLimit uint64) (uint64, bool) {
 	if limbs <= stackLimit {
 		return 0, true
 	}
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	if maxObject == 0 || limbs > uint64(math.MaxInt)/4 {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 || limbs > uint64(math.MaxInt)/4 {
 		return 0, false
 	}
-	bytes, ok := bigIntRoundObject(limbs * 4)
-	return bytes, ok && bytes <= maxObject
+	bytes, ok := tariff.RoundPage(limbs * 4)
+	return bytes, ok && bytes <= rt.MaxObjectBytes
 }
 
 // divAdmittedLive also includes a caller's independently checked live heap
 // arenas. Splitting Pow's power and division arenas must not bypass the
 // aggregate addressability limit.
 func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	maxAddress := runtimeBigIntTarget.maxAddressBytes
-	if maxObject == 0 {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 {
 		return false
 	}
 	scratchBytes, ok := divScratchHeap(scratchLimbs, divStackLimbs)
@@ -717,13 +717,13 @@ func divAdmittedLive(scratchLimbs, resultDigits, liveBytes uint64) bool {
 		if limbs > uint64(math.MaxInt)/4 {
 			return false
 		}
-		resultBytes, ok = bigIntRoundObject(limbs*4 + 64)
-		if !ok || resultBytes > maxObject {
+		resultBytes, ok = tariff.RoundPage(limbs*4 + 64)
+		if !ok || resultBytes > rt.MaxObjectBytes {
 			return false
 		}
 	}
 	total, ok := checkedSum(liveBytes, scratchBytes, resultBytes)
-	return ok && total <= maxAddress
+	return ok && total <= rt.MaxAddressBytes
 }
 
 // divOutcome carries a finished coefficient to publication.
@@ -741,14 +741,20 @@ func divPublish(o divOutcome, negative bool, charge uint64, budget limits, op st
 	}
 	r := trimLimbs(o.r)
 	n := max(limbsDigits(r), 1)
-	if !admitted(budget.MaxDigits, n, true) || !contextFinalWork(charge, n, budget.MaxWork) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, n, true); err != nil {
+		return Decimal{}, err
+	}
+	if !contextFinalWork(charge, n, budget.MaxWork) {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	if len(r) == 0 {
 		return zeroDecimal(int32(o.exponent)), nil
 	}
 	if n <= 38 {
 		return publishInlineArithmetic(r, int32(o.exponent), negative), nil
+	}
+	if err := publishAllocCheck(budget, n, uint64(len(r)), op); err != nil {
+		return Decimal{}, err
 	}
 	return publishScratch(r, int32(o.exponent), negative), nil
 }
@@ -766,37 +772,17 @@ func (d Decimal) divExact(other Decimal, budget limits, op string) (Decimal, err
 	return result, err
 }
 
-// divUnlimited is bare Div and a context with unlimited precision. The
-// inline quotient is returned under a budget that admits the bound of every
-// such division's charges, inlineDivExactWork, or else the general path's
-// own charges for this one (divExactInlineAdmitted).
+// divUnlimited is bare Div and a context with unlimited precision.
 func (d Decimal) divUnlimited(other Decimal, budget limits, op string) (Decimal, Conditions, error) {
-	if inlineDivOperands(d, other) {
-		if result, ok := inlineDivExact(d, other); ok && (budget.admits(inlineResultDigits, inlineDivExactWork) || divExactInlineAdmitted(d, other, result, budget)) {
+	if inlineDivOperands(d, other) && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		if result, ok := inlineDivExact(d, other); ok {
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
 			return result, 0, nil
 		}
 	}
 	return d.divUnlimitedLimbs(other, budget, op)
-}
-
-// divExactInlineAdmitted reports whether budget admits divUnlimitedLimbs's
-// charges for the inline shape whose exact quotient is result: the
-// precharge of its plan at the exact division exponent, the scratch that
-// plan sizes, and the final W = B + 2N + 1 over the quotient's N digits,
-// which implies the precharge's own cap. The inline quotient exists only at
-// an ideal exponent inside int32, where that division exponent has no
-// refusal, and its plan always divides: the numerator is the dividend with
-// more than three digits appended for each digit of the divisor.
-//
-//go:noinline
-func divExactInlineAdmitted(d, other, result Decimal, budget limits) bool {
-	s := divSource{dx: inlineDigits(d.words), dy: inlineDigits(other.words), ideal: int64(d.exponent()) - int64(other.exponent())}
-	t, _, _ := divUnlimitedTarget(s.dy, s.ideal)
-	p := s.plan(t)
-	num, den, quot := s.divScratch(p)
-	n := inlineDigits(result.words)
-	work, ok := contextFinalCharge(p.charge, n)
-	return p.ok && ok && budget.admits(n, work) && divAdmitted(num+den+quot, p.dn)
 }
 
 // divUnlimitedLimbs is the general exact-division path.
@@ -809,8 +795,11 @@ func (d Decimal) divUnlimitedLimbs(other Decimal, budget limits, op string) (Dec
 		if ideal < math.MinInt32 || ideal > math.MaxInt32 {
 			return contextFailure(op, ErrExponentRange)
 		}
-		if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(1, 1, budget.MaxWork) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if !contextFinalWork(1, 1, budget.MaxWork) {
+			return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 		}
 		return zeroDecimal(int32(ideal)), 0, nil
 	}
@@ -820,10 +809,18 @@ func (d Decimal) divUnlimitedLimbs(other Decimal, budget limits, op string) (Dec
 		return contextFailure(op, code)
 	}
 	p := s.plan(t)
-	if !p.ok || budget.MaxWork != 0 && p.charge > budget.MaxWork {
+	if !p.ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
+	if err := budget.checkWork(op, p.charge, true); err != nil {
+		return Decimal{}, 0, err
+	}
 	var stack [divStackLimbs]uint32
+	if total := s.scratchTotal(p); total > divStackLimbs {
+		if err := budget.checkAlloc(op, total*4); err != nil {
+			return Decimal{}, 0, err
+		}
+	}
 	num, den, quot, admittedPlan := divScratchBuffers(&stack, &s, p, p.dn)
 	if !admittedPlan {
 		return contextFailure(op, ErrInsufficientStorage)
@@ -847,10 +844,13 @@ func finishExact(r []uint32, t int64, maxStrip uint64, negative bool, charge uin
 }
 
 func (d Decimal) divToExponent(other Decimal, target int32, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {
-	if budget.admits(inlineResultDigits, inlineDivWork) && mode <= Exact && inlineDivShape(d, other) {
+	if (budget.MaxWork == 0 || budget.MaxWork >= 1) && mode <= Exact && inlineDivShape(d, other) {
 		if result, events, refused, ok := inlineDivToExponent(d, other, target, mode); ok {
 			if refused {
 				return contextExactRefusal(op)
+			}
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
 			}
 			return result, events, nil
 		}
@@ -892,8 +892,11 @@ func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint32, other Decimal,
 	s := newDivSource(d, other)
 	t := int64(target)
 	p := s.plan(t)
-	if !p.ok || budget.MaxWork != 0 && p.charge > budget.MaxWork {
+	if !p.ok {
 		return divOutcome{}, 0, 0, newError(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(op, p.charge, true); err != nil {
+		return divOutcome{}, 0, 0, err
 	}
 	resultDigits := uint64(1)
 	if p.path == divDivide && p.dn >= s.dy {
@@ -901,7 +904,12 @@ func (d Decimal) divToExponentRound(stack *[divStackLimbs]uint32, other Decimal,
 		// The quotient has at least dn-dy digits; refuse a result that
 		// cannot fit the digit quota before allocating the scratch.
 		if budget.MaxDigits != 0 && p.dn-s.dy > budget.MaxDigits {
-			return divOutcome{}, 0, 0, newError(op, ErrInsufficientStorage)
+			return divOutcome{}, 0, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+		}
+	}
+	if total := s.scratchTotal(p); total > divStackLimbs {
+		if err := budget.checkAlloc(op, total*4); err != nil {
+			return divOutcome{}, 0, 0, err
 		}
 	}
 	num, den, quot, admittedPlan := divScratchBuffers(stack, &s, p, resultDigits)
@@ -960,15 +968,15 @@ func (d Decimal) divContext(other Decimal, ctx Context, budget limits, op string
 	if ctx.precision == 0 {
 		return d.divUnlimited(other, budget, op)
 	}
-	if budget.admits(inlineResultDigits, inlineDivWork) && ctx.precision <= inlineDivMaxPrecision && inlineDivShape(d, other) {
-		if result, conditions, err, ok := inlineDivContext(d, other, &ctx, op); ok {
+	if (budget.MaxWork == 0 || budget.MaxWork >= 1) && ctx.precision <= inlineDivMaxPrecision && inlineDivShape(d, other) {
+		if result, conditions, err, ok := inlineDivContext(d, other, &ctx, budget.MaxDigits, op); ok {
 			return result, conditions, err
 		}
 	}
 	return d.divContextLimbs(other, ctx, budget, op)
 }
 
-// divContextLimbs is the general finite-precision DivWithContext path.
+// divContextLimbs is the general finite-precision Context.Div path.
 func (d Decimal) divContextLimbs(other Decimal, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if other.isZero() {
 		return Decimal{}, 0, divZero(d, op)
@@ -978,16 +986,22 @@ func (d Decimal) divContextLimbs(other Decimal, ctx Context, budget limits, op s
 		if ideal < math.MinInt32 || ideal > math.MaxInt32 {
 			return contextFailure(op, ErrExponentRange)
 		}
-		if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(1, 1, budget.MaxWork) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if !contextFinalWork(1, 1, budget.MaxWork) {
+			return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 		}
 		return zeroDecimal(int32(ideal)), 0, nil
 	}
 	s := newDivSource(d, other)
 	tPrime, etiny := divContextTarget(s.dx, s.dy, s.ideal, ctx)
 	p := s.plan(tPrime)
-	if !p.ok || budget.MaxWork != 0 && p.charge > budget.MaxWork {
+	if !p.ok {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(op, p.charge, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	return s.contextQuotient(p, tPrime, etiny, &ctx, p.charge, budget, op, nil, 0, true)
 }
@@ -1035,9 +1049,9 @@ func (s *divSource) probeResultDigits(p divPlan, ctx *Context) uint64 {
 	if p.dn >= s.dy {
 		n = p.dn - s.dy + 1
 	}
-	if ctx.guarded && ctx.rounding != Exact {
+	if ctx.guarded() && ctx.rounding != Exact {
 		adjusted, ok := subInt64(s.ideal, int64(s.dy)-int64(s.dx))
-		if !ok || adjusted > int64(ctx.guards.Emax) {
+		if !ok || adjusted > int64(ctx.emax) {
 			return uint64(ctx.precision)
 		}
 	}
@@ -1072,15 +1086,25 @@ func (s *divSource) tryExactContext(p divPlan, target, etiny int64, ctx *Context
 // precharge, target and finisher. probe is a test seam; production always
 // enables it.
 func (s *divSource) contextQuotient(p divPlan, target, etiny int64, ctx *Context, charge uint64, budget limits, op string, cnt *divCount, liveBytes uint64, probe bool) (Decimal, Conditions, error) {
-	if !p.ok || !admitted(budget.MaxWork, charge, true) {
+	if !p.ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
+	if err := budget.checkWork(op, charge, true); err != nil {
+		return Decimal{}, 0, err
+	}
 	if trial, t, ok := s.exactProbe(p, target); probe && ok {
-		if v, c, err, done := s.tryExactContext(trial, t, etiny, ctx, charge, budget, op, cnt, liveBytes); done {
-			return v, c, err
+		if total := s.scratchTotal(trial); total <= divStackLimbs || budget.checkAlloc(op, total*4) == nil {
+			if v, c, err, done := s.tryExactContext(trial, t, etiny, ctx, charge, budget, op, cnt, liveBytes); done {
+				return v, c, err
+			}
 		}
 	}
 	bound := uint64(ctx.precision) + 1
+	if total := s.scratchTotal(p); total > divStackLimbs {
+		if err := budget.checkAlloc(op, total*4); err != nil {
+			return Decimal{}, 0, err
+		}
+	}
 	if !divAdmittedLive(s.scratchTotal(p), bound, liveBytes) {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
@@ -1138,14 +1162,14 @@ func roundContext(r []uint32, class divHalf, tPrime, etiny, ideal int64, negativ
 	}
 	var tiny bool
 	t := adjusted - precision + 1
-	if ctx.guarded {
-		if adjusted > int64(ctx.guards.Emax) {
+	if ctx.guarded() {
+		if adjusted > int64(ctx.emax) {
 			if ctx.rounding == Exact {
 				return divOutcome{}, contextRefusesExact
 			}
 			return divOutcome{}, contextOverflows
 		}
-		tiny = adjusted < int64(ctx.guards.Emin)
+		tiny = adjusted < int64(ctx.emin)
 		t = max(t, etiny)
 	}
 	drop, ok := subInt64(t, tPrime)
@@ -1191,8 +1215,8 @@ func roundContext(r []uint32, class divHalf, tPrime, etiny, ideal int64, negativ
 			t++
 		}
 	}
-	if ctx.guarded {
-		if len(r) > 0 && t+int64(limbsDigits(r))-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() {
+		if len(r) > 0 && t+int64(limbsDigits(r))-1 > int64(ctx.emax) {
 			return divOutcome{}, contextOverflows
 		}
 		if tiny {
@@ -1580,7 +1604,7 @@ func inlineStripWide(q uint128, limit int64) (uint128, int64) {
 // arithmetic, published inline. ok is false, deferring to finishContext,
 // for an overflow, an Exact refusal, a drop of more than 19 digits or of
 // every digit, and an exponent outside int32.
-func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context, op string) (Decimal, Conditions, error, bool) {
+func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, negative bool, ctx *Context, maxDigits uint64, op string) (Decimal, Conditions, error, bool) {
 	if q == (uint128{}) || q.hi>>63 != 0 {
 		return Decimal{}, 0, nil, false
 	}
@@ -1589,11 +1613,11 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 	adjusted := tPrime + n - 1
 	t := adjusted - precision + 1
 	tiny := false
-	if ctx.guarded {
-		if adjusted > int64(ctx.guards.Emax) {
+	if ctx.guarded() {
+		if adjusted > int64(ctx.emax) {
 			return Decimal{}, 0, nil, false
 		}
-		tiny = adjusted < int64(ctx.guards.Emin)
+		tiny = adjusted < int64(ctx.emin)
 		t = max(t, etiny)
 	}
 	drop := t - tPrime
@@ -1661,8 +1685,8 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 			t++
 		}
 	}
-	if ctx.guarded {
-		if up && q != (uint128{}) && t+int64(inlineDigits(q))-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() {
+		if up && q != (uint128{}) && t+int64(inlineDigits(q))-1 > int64(ctx.emax) {
 			return Decimal{}, 0, nil, false
 		}
 		if tiny {
@@ -1675,6 +1699,9 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 	if t < math.MinInt32 || t > math.MaxInt32 {
 		return Decimal{}, 0, nil, false
 	}
+	if maxDigits != 0 && inlineDigits(q) > maxDigits {
+		return Decimal{}, 0, budgetError(op, AxisDigits, maxDigits), true
+	}
 	result, conditions, err := contextOutcome(inlineDecimal(q, int32(t), negative), events, ctx.traps, op)
 	return result, conditions, err, true
 }
@@ -1685,7 +1712,7 @@ func finishContextInline(q uint128, class divHalf, tPrime, etiny, ideal int64, n
 // R′, class, t′ and Etiny, or publishes an exact-first probe that
 // TestDivExactProbeMatchesGeneral pins to it; unbudgeted charges never
 // refuse.
-func inlineDivContext(d, other Decimal, ctx *Context, op string) (Decimal, Conditions, error, bool) {
+func inlineDivContext(d, other Decimal, ctx *Context, maxDigits uint64, op string) (Decimal, Conditions, error, bool) {
 	ideal := int64(d.exponent()) - int64(other.exponent())
 	tPrime, etiny := divContextTarget(inlineDigits(d.words), inlineDigits(other.words), ideal, *ctx)
 	var q uint128
@@ -1700,7 +1727,7 @@ func inlineDivContext(d, other Decimal, ctx *Context, op string) (Decimal, Condi
 		return Decimal{}, 0, nil, false
 	}
 	negative := d.negative() != other.negative()
-	if result, conditions, err, ok := finishContextInline(q, class, tPrime, etiny, ideal, negative, ctx, op); ok {
+	if result, conditions, err, ok := finishContextInline(q, class, tPrime, etiny, ideal, negative, ctx, maxDigits, op); ok {
 		return result, conditions, err, true
 	}
 	var buf [6]uint32
@@ -1712,6 +1739,6 @@ func inlineDivContext(d, other Decimal, ctx *Context, op string) (Decimal, Condi
 		buf[n] = uint32(digit)
 		n++
 	}
-	result, conditions, err := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, ctx, 0, limits{}, op)
+	result, conditions, err := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, ctx, 0, limits{MaxDigits: maxDigits}, op)
 	return result, conditions, err, true
 }

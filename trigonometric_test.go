@@ -336,31 +336,31 @@ func trigOracleLnRat(r *big.Rat, prec uint) (lo, hi *big.Rat) {
 func trigCall(kind evalKind, x, y Decimal, ctx Context) (Decimal, Conditions, error) {
 	switch kind {
 	case evalSin:
-		return x.SinWithContext(ctx)
+		return ctx.Sin(x)
 	case evalCos:
-		return x.CosWithContext(ctx)
+		return ctx.Cos(x)
 	case evalTan:
-		return x.TanWithContext(ctx)
+		return ctx.Tan(x)
 	case evalAsin:
-		return x.AsinWithContext(ctx)
+		return ctx.Asin(x)
 	case evalAcos:
-		return x.AcosWithContext(ctx)
+		return ctx.Acos(x)
 	case evalAtan:
-		return x.AtanWithContext(ctx)
+		return ctx.Atan(x)
 	case evalAtan2:
-		return y.Atan2WithContext(x, ctx)
+		return ctx.Atan2(y, x)
 	case evalSinh:
-		return x.SinhWithContext(ctx)
+		return ctx.Sinh(x)
 	case evalCosh:
-		return x.CoshWithContext(ctx)
+		return ctx.Cosh(x)
 	case evalTanh:
-		return x.TanhWithContext(ctx)
+		return ctx.Tanh(x)
 	case evalAsinh:
-		return x.AsinhWithContext(ctx)
+		return ctx.Asinh(x)
 	case evalAcosh:
-		return x.AcoshWithContext(ctx)
+		return ctx.Acosh(x)
 	default:
-		return x.AtanhWithContext(ctx)
+		return ctx.Atanh(x)
 	}
 }
 
@@ -470,7 +470,7 @@ func TestTrigonometricExactCasesAndDomains(t *testing.T) {
 		{evalCosh, zero, zero, "1"}, {evalTanh, zero, zero, "0"}, {evalAsinh, zero, zero, "0"},
 		{evalAcosh, one, zero, "0"}, {evalAtanh, zero, zero, "0"},
 	} {
-		for _, ctx := range []Context{{}, mustContext(t, 3, Exact), Decimal64Context()} {
+		for _, ctx := range []Context{{}, mustContext(t, 3, Exact), Decimal64()} {
 			got, c, err := trigCall(tc.kind, tc.x, tc.y, ctx)
 			if err != nil || got.String() != tc.want || got.Exponent() != 0 || c != 0 {
 				t.Fatalf("kind %d exact: %s E%d %v %v", tc.kind, got, got.Exponent(), c, err)
@@ -525,7 +525,7 @@ func TestTrigonometricExactCasesAndDomains(t *testing.T) {
 	}{
 		{zero, New(-5, 0), "3.141592653589793"}, {New(3, 0), zero, "1.570796326794897"}, {New(-3, 0), zero, "-1.570796326794897"},
 	} {
-		got, c, err := tc.y.Atan2WithContext(tc.x, mustContext(t, 16, TiesToEven))
+		got, c, err := mustContext(t, 16, TiesToEven).Atan2(tc.y, tc.x)
 		if err != nil || got.String() != tc.want || c&Inexact == 0 {
 			t.Fatalf("atan2(%s, %s) = %s %v %v", tc.y, tc.x, got, c, err)
 		}
@@ -573,9 +573,9 @@ func TestTrigonometricTinyArguments(t *testing.T) {
 	for _, tc := range []struct {
 		x   string
 		ctx Context
-	}{{"1E-200", Decimal64Context()}, {"-1E-500", mustContext(t, 16, TiesToEven)}, {"1E-6000", Decimal128Context()}, {"1E-2147483648", mustContext(t, 16, TowardZero)}} {
+	}{{"1E-200", Decimal64()}, {"-1E-500", mustContext(t, 16, TiesToEven)}, {"1E-6000", Decimal128()}, {"1E-2147483648", mustContext(t, 16, TowardZero)}} {
 		x, _ := Parse(tc.x)
-		got, c, err := x.AcosWithContext(tc.ctx)
+		got, c, err := tc.ctx.Acos(x)
 		p := int64(tc.ctx.Precision())
 		want := oracleDecide(t, func(prec uint) (*big.Rat, *big.Rat) {
 			pl, ph := trigOraclePi(prec + 16)
@@ -588,10 +588,10 @@ func TestTrigonometricTinyArguments(t *testing.T) {
 		oracleMatch(t, "Acos("+tc.x+")", got, c, err, want)
 	}
 	// Unguarded, a p-digit result below 1E−2147483648 has no stored exponent.
-	if _, _, err := New(1, -2147483648).SinWithContext(mustContext(t, 16, TiesToEven)); !errors.Is(err, ErrExponentRange) {
+	if _, _, err := mustContext(t, 16, TiesToEven).Sin(New(1, -2147483648)); !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("Sin(1E-2147483648): %v", err)
 	}
-	got, c, err := New(1, -2147483648).SinWithContext(Decimal64Context())
+	got, c, err := Decimal64().Sin(New(1, -2147483648))
 	if err != nil || !got.isZero() || c != Subnormal|Underflow|Inexact|Rounded|Decreased {
 		t.Fatalf("guarded tiny: %s %v %v", got, c, err)
 	}
@@ -634,7 +634,7 @@ func TestTrigonometricLargeArgumentsAndSaturation(t *testing.T) {
 	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var err error
 	used := coldAllocatedWithin(func() {
-		_, _, err = huge.SinWithContext(mustContext(t, 16, TiesToEven).WithBudget(Budget{MaxWork: w}))
+		_, _, err = mustContext(t, 16, TiesToEven).WithBudget(Budget{MaxWork: w}).Sin(huge)
 	}, bound.HeapBytes)
 	var limit *Error
 	if !errors.As(err, &limit) || limit.Resource == 0 || used > 1<<20 {
@@ -648,7 +648,7 @@ func TestTrigonometricLargeArgumentsAndSaturation(t *testing.T) {
 		// 1E+9 stays in exp's range; 1E+11 and beyond saturate from the
 		// range filter.
 		for _, x := range []Decimal{New(1, 9), New(1, 11), New(1, 2147483647)} {
-			got, c, err := x.TanhWithContext(mustContext(t, 16, tc.mode))
+			got, c, err := mustContext(t, 16, tc.mode).Tanh(x)
 			if err != nil || got.String() != tc.want || c != tc.c {
 				t.Fatalf("Tanh(%s) %v = %s %v %v", x, tc.mode, got, c, err)
 			}
@@ -670,7 +670,7 @@ func TestTrigonometricLargeArgumentsAndSaturation(t *testing.T) {
 	}
 	// Sinh and Cosh beyond the range filter overflow under guards.
 	for _, kind := range []evalKind{evalSinh, evalCosh} {
-		got, c, err := trigCall(kind, New(-1, 12), Zero(), Decimal64Context())
+		got, c, err := trigCall(kind, New(-1, 12), Zero(), Decimal64())
 		wantSign := kind == evalSinh
 		if err != nil || c&Overflow == 0 || got.negative() != wantSign {
 			t.Fatalf("kind %d at -1E+12: %s %v %v", kind, got, c, err)
@@ -818,7 +818,7 @@ func TestCosineEnclosesWideReducedIntervals(t *testing.T) {
 				want := oracleDecide(t, func(prec uint) (*big.Rat, *big.Rat) {
 					return trigOracle(evalCos, xr, nil, prec)
 				}, int64(p), mode)
-				got, c, err := x.CosWithContext(mustContext(t, p, mode))
+				got, c, err := mustContext(t, p, mode).Cos(x)
 				oracleMatch(t, fmt.Sprintf("Cos(%s) p=%d %v", x, p, mode), got, c, err, want)
 			}
 		}

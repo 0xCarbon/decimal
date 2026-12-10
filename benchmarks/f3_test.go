@@ -94,7 +94,7 @@ func TestF3MoneyLoopExecutesChain(t *testing.T) {
 	_, _, totals := workloads.F3MoneyLoopAccuracy(t, prices, quantities)
 	workloads.SinkDecimal = decimal.Zero()
 	testing.Benchmark(BenchmarkF3MoneyLoop)
-	text, err := workloads.SinkDecimal.Text(0)
+	text, err := workloads.SinkDecimal.Text()
 	if err != nil || text != totals.Net {
 		t.Fatalf("F3 benchmark net %q, %v; want %q", text, err, totals.Net)
 	}

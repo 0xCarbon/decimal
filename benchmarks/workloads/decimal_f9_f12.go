@@ -20,15 +20,14 @@ import (
 func F9Context(prec uint32) decimal.Context {
 	switch prec {
 	case 16:
-		return decimal.Decimal64Context()
+		return decimal.Decimal64()
 	case 34:
-		return decimal.Decimal128Context()
+		return decimal.Decimal128()
 	default:
-		ctx, err := decimal.NewContext(prec, decimal.TiesToEven, nil, 0)
-		if err != nil {
-			panic(err)
-		}
-		return ctx
+		return decimal.MustNewContext(decimal.ContextConfig{
+			Precision: prec,
+			Rounding:  decimal.TiesToEven,
+		})
 	}
 }
 
@@ -37,43 +36,43 @@ func evalDecimalF9(op string, a, b decimal.Decimal, n int32, ctx decimal.Context
 	var err error
 	switch op {
 	case "exp":
-		d, _, err = a.ExpWithContext(ctx)
+		d, _, err = ctx.Exp(a)
 	case "ln":
-		d, _, err = a.LnWithContext(ctx)
+		d, _, err = ctx.Ln(a)
 	case "log10":
-		d, _, err = a.Log10WithContext(ctx)
+		d, _, err = ctx.Log10(a)
 	case "pow":
-		d, _, err = a.PowWithContext(n, ctx)
+		d, _, err = ctx.Pow(a, n)
 	case "powdec":
-		d, _, err = a.PowDecimalWithContext(b, ctx)
+		d, _, err = ctx.PowDecimal(a, b)
 	case "sin":
-		d, _, err = a.SinWithContext(ctx)
+		d, _, err = ctx.Sin(a)
 	case "cos":
-		d, _, err = a.CosWithContext(ctx)
+		d, _, err = ctx.Cos(a)
 	case "tan":
-		d, _, err = a.TanWithContext(ctx)
+		d, _, err = ctx.Tan(a)
 	case "asin":
-		d, _, err = a.AsinWithContext(ctx)
+		d, _, err = ctx.Asin(a)
 	case "acos":
-		d, _, err = a.AcosWithContext(ctx)
+		d, _, err = ctx.Acos(a)
 	case "atan":
-		d, _, err = a.AtanWithContext(ctx)
+		d, _, err = ctx.Atan(a)
 	case "atan2":
-		d, _, err = a.Atan2WithContext(b, ctx)
+		d, _, err = ctx.Atan2(a, b)
 	case "sinh":
-		d, _, err = a.SinhWithContext(ctx)
+		d, _, err = ctx.Sinh(a)
 	case "cosh":
-		d, _, err = a.CoshWithContext(ctx)
+		d, _, err = ctx.Cosh(a)
 	case "tanh":
-		d, _, err = a.TanhWithContext(ctx)
+		d, _, err = ctx.Tanh(a)
 	case "asinh":
-		d, _, err = a.AsinhWithContext(ctx)
+		d, _, err = ctx.Asinh(a)
 	case "acosh":
-		d, _, err = a.AcoshWithContext(ctx)
+		d, _, err = ctx.Acosh(a)
 	case "atanh":
-		d, _, err = a.AtanhWithContext(ctx)
+		d, _, err = ctx.Atanh(a)
 	case "sqrt":
-		d, _, err = a.SqrtWithContext(ctx)
+		d, _, err = ctx.Sqrt(a)
 	default:
 		return decimal.Decimal{}, fmt.Errorf("unknown F9 op %q", op)
 	}
@@ -165,7 +164,7 @@ func BenchDecimalF9Transcendentals(b *testing.B) {
 					i := 0
 					for b.Loop() {
 						var err error
-						SinkDecimal, _, err = bases[i].PowWithContext(exps[i], ctx)
+						SinkDecimal, _, err = ctx.Pow(bases[i], exps[i])
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -184,7 +183,7 @@ func BenchDecimalF9Transcendentals(b *testing.B) {
 					i := 0
 					for b.Loop() {
 						var err error
-						SinkDecimal, _, err = as[i].PowDecimalWithContext(bs[i], ctx)
+						SinkDecimal, _, err = ctx.PowDecimal(as[i], bs[i])
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -203,7 +202,7 @@ func BenchDecimalF9Transcendentals(b *testing.B) {
 					i := 0
 					for b.Loop() {
 						var err error
-						SinkDecimal, _, err = ys[i].Atan2WithContext(xs[i], ctx)
+						SinkDecimal, _, err = ctx.Atan2(ys[i], xs[i])
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -249,7 +248,7 @@ type F10Row struct {
 func DecimalF10Rows() []F10Row {
 	var rows []F10Row
 
-	// 1. DivWithContext at p=16, 34, 100
+	// 1. Context.Div at p=16, 34, 100
 	for _, prec := range []uint32{16, 34, 100} {
 		p := int(prec)
 		ctx := F9Context(prec)
@@ -263,7 +262,7 @@ func DecimalF10Rows() []F10Row {
 			Variant: "div-p" + strconv.Itoa(p),
 			Check: func() error {
 				return EachIndex(len(pairs), func(i int) error {
-					got, _, err := xs[i].DivWithContext(ys[i], ctx)
+					got, _, err := ctx.Div(xs[i], ys[i])
 					if err != nil {
 						return err
 					}
@@ -276,7 +275,7 @@ func DecimalF10Rows() []F10Row {
 				i := 0
 				for b.Loop() {
 					var err error
-					SinkDecimal, _, err = xs[i].DivWithContext(ys[i], ctx)
+					SinkDecimal, _, err = ctx.Div(xs[i], ys[i])
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -345,7 +344,7 @@ func DecimalF10Rows() []F10Row {
 	}
 
 	// 3. ContextAddGap (1E+40 + 0, 1.5 + 0E-40)
-	d128 := decimal.Decimal128Context()
+	d128 := decimal.Decimal128()
 	for _, tc := range []struct {
 		variant string
 		xs, ys  string
@@ -359,7 +358,7 @@ func DecimalF10Rows() []F10Row {
 		rows = append(rows, F10Row{
 			Variant: tc.variant,
 			Check: func() error {
-				got, cond, err := x.AddWithContext(y, d128)
+				got, cond, err := d128.Add(x, y)
 				if err != nil {
 					return err
 				}
@@ -376,7 +375,7 @@ func DecimalF10Rows() []F10Row {
 			Bench: func(b *testing.B) {
 				for b.Loop() {
 					var err error
-					SinkDecimal, _, err = x.AddWithContext(y, d128)
+					SinkDecimal, _, err = d128.Add(x, y)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -385,14 +384,14 @@ func DecimalF10Rows() []F10Row {
 		})
 	}
 
-	// 4. MulWithContext at 200d (control) and 1500d (>128 base-10^9 limbs cliff)
+	// 4. Context.Mul at 200d (control) and 1500d (>128 base-10^9 limbs cliff)
 	for _, digits := range []int{200, 1500} {
 		xs, ys := F10MulContextPair(digits)
 		x, y := decimal.MustParse(xs), decimal.MustParse(ys)
 		rows = append(rows, F10Row{
 			Variant: "mulctx-" + strconv.Itoa(digits) + "d",
 			Check: func() error {
-				got, _, err := x.MulWithContext(y, d128)
+				got, _, err := d128.Mul(x, y)
 				if err != nil {
 					return err
 				}
@@ -403,7 +402,7 @@ func DecimalF10Rows() []F10Row {
 			Bench: func(b *testing.B) {
 				for b.Loop() {
 					var err error
-					SinkDecimal, _, err = x.MulWithContext(y, d128)
+					SinkDecimal, _, err = d128.Mul(x, y)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -731,7 +730,7 @@ func DecimalF11Rows() []F11Row {
 			Variant: "fixed-slow",
 			Check: func() error {
 				return EachIndex(len(slowVals), func(i int) error {
-					got, err := slowVals[i].Fixed(20)
+					got, err := slowVals[i].Fixed(20, decimal.TiesToEven)
 					if err != nil {
 						return err
 					}
@@ -746,7 +745,7 @@ func DecimalF11Rows() []F11Row {
 				i := 0
 				for b.Loop() {
 					var err error
-					SinkString, err = slowVals[i].Fixed(20)
+					SinkString, err = slowVals[i].Fixed(20, decimal.TiesToEven)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -760,7 +759,7 @@ func DecimalF11Rows() []F11Row {
 			Variant: "scientific-slow",
 			Check: func() error {
 				return EachIndex(len(slowVals), func(i int) error {
-					got, err := slowVals[i].Scientific(50)
+					got, err := slowVals[i].Scientific(50, decimal.TiesToEven)
 					if err != nil {
 						return err
 					}
@@ -775,7 +774,7 @@ func DecimalF11Rows() []F11Row {
 				i := 0
 				for b.Loop() {
 					var err error
-					SinkString, err = slowVals[i].Scientific(50)
+					SinkString, err = slowVals[i].Scientific(50, decimal.TiesToEven)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -821,8 +820,8 @@ func DecimalF11Rows() []F11Row {
 		},
 	})
 
-	// 5. FromFloat64WithContext (1e-6, normal-min)
-	d128 := decimal.Decimal128Context()
+	// 5. Context.FromFloat64 (1e-6, normal-min)
+	d128 := decimal.Decimal128()
 	for _, tc := range []struct {
 		variant string
 		val     float64
@@ -833,7 +832,7 @@ func DecimalF11Rows() []F11Row {
 		rows = append(rows, F11Row{
 			Variant: tc.variant,
 			Check: func() error {
-				got, _, err := decimal.FromFloat64WithContext(tc.val, d128)
+				got, _, err := d128.FromFloat64(tc.val)
 				if err != nil {
 					return err
 				}
@@ -843,7 +842,7 @@ func DecimalF11Rows() []F11Row {
 			Bench: func(b *testing.B) {
 				for b.Loop() {
 					var err error
-					SinkDecimal, _, err = decimal.FromFloat64WithContext(tc.val, d128)
+					SinkDecimal, _, err = d128.FromFloat64(tc.val)
 					if err != nil {
 						b.Fatal(err)
 					}

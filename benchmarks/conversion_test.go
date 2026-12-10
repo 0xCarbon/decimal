@@ -116,7 +116,8 @@ func conversionRows(tb testing.TB) []oracleRow {
 	for i, c := range centText {
 		centValues[i] = decimal.MustParse(c + "E-2")
 	}
-	d128 := decimal.Decimal128Context()
+	d128 := decimal.Decimal128()
+	exactCtx := decimal.ExactContext()
 	scratch := make([]byte, 0, 16)
 
 	// exactRat checks a result's value against a rational and, for FromRat
@@ -224,7 +225,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 			check: func() error {
 				inexact := 0
 				err := eachEntry(256, func(i int) error {
-					got, c, err := decimal.FromRatToExponent(ratios[i], -2, decimal.TiesToEven)
+					got, c, err := exactCtx.FromRatToExponent(ratios[i], -2)
 					if err != nil {
 						return err
 					}
@@ -243,7 +244,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 				return err
 			},
 			run: func(i int) (err error) {
-				sinkDecimal, _, err = decimal.FromRatToExponent(ratios[i], -2, decimal.TiesToEven)
+				sinkDecimal, _, err = exactCtx.FromRatToExponent(ratios[i], -2)
 				return
 			},
 		},
@@ -308,7 +309,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 			variant: "twos-complement16-out", size: 256,
 			check: func() error {
 				return eachEntry(256, func(i int) error {
-					got, err := centValues[i].AppendTwosComplement(nil, 16, binary.BigEndian)
+					got, err := decimal.AppendTwosComplement(nil, centValues[i], 16, binary.BigEndian)
 					if err != nil {
 						return err
 					}
@@ -319,7 +320,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 				})
 			},
 			run: func(i int) (err error) {
-				sinkBytes, err = centValues[i].AppendTwosComplement(scratch[:0], 16, binary.BigEndian)
+				sinkBytes, err = decimal.AppendTwosComplement(scratch[:0], centValues[i], 16, binary.BigEndian)
 				return
 			},
 		},
@@ -347,7 +348,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 			variant: "int128-out", size: 256,
 			check: func() error {
 				return eachEntry(256, func(i int) error {
-					hi, lo, ok := centValues[i].CoefficientInt128()
+					hi, lo, ok := decimal.CoefficientInt128(centValues[i])
 					if !ok || hi != his[i] || lo != los[i] {
 						return fmt.Errorf("got %d:%d %t, want %d:%d", hi, lo, ok, his[i], los[i])
 					}
@@ -355,7 +356,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 				})
 			},
 			run: func(i int) error {
-				hi, lo, _ := centValues[i].CoefficientInt128()
+				hi, lo, _ := decimal.CoefficientInt128(centValues[i])
 				sinkUint64 = uint64(hi) ^ lo
 				return nil
 			},
@@ -365,7 +366,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 			variant: "parse-to-exponent-2dp", size: 256,
 			check: func() error {
 				return eachEntry(256, func(i int) error {
-					got, c, err := decimal.ParseToExponent(literals[i], -2, decimal.TiesToEven)
+					got, c, err := decimal.ParseToExponent(exactCtx, literals[i], -2)
 					if err != nil {
 						return err
 					}
@@ -377,7 +378,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 				})
 			},
 			run: func(i int) (err error) {
-				sinkDecimal, _, err = decimal.ParseToExponent(literals[i], -2, decimal.TiesToEven)
+				sinkDecimal, _, err = decimal.ParseToExponent(exactCtx, literals[i], -2)
 				return
 			},
 		},
@@ -385,7 +386,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 			variant: "parse-with-context-d128", size: 256,
 			check: func() error {
 				return eachEntry(256, func(i int) error {
-					got, c, err := decimal.ParseWithContext(big40[i], d128)
+					got, c, err := decimal.ParseContext(d128, big40[i])
 					if err != nil {
 						return err
 					}
@@ -396,7 +397,7 @@ func conversionRows(tb testing.TB) []oracleRow {
 					return checkInexact(c, cut, inexact)
 				})
 			},
-			run: func(i int) (err error) { sinkDecimal, _, err = decimal.ParseWithContext(big40[i], d128); return },
+			run: func(i int) (err error) { sinkDecimal, _, err = decimal.ParseContext(d128, big40[i]); return },
 		},
 	}
 }

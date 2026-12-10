@@ -522,7 +522,7 @@ func fitsOrInvalid(e expect, p int) expect {
 }
 
 func ctx(p int, m decimal.RoundingMode) decimal.Context {
-	c, err := decimal.NewContext(uint32(p), m, nil, 0)
+	c, err := decimal.NewContext(decimal.ContextConfig{Precision: uint32(p), Rounding: m})
 	if err != nil {
 		panic(err)
 	}

@@ -20,28 +20,28 @@ import (
 
 func TestDisplaySignaturesAndVectors(t *testing.T) {
 	t.Parallel()
-	var _ func(Decimal, uint64) (string, error) = Decimal.Fixed
-	var _ func(Decimal, uint64, DisplayOptions) (string, error) = Decimal.FixedWithOptions
-	var _ func(Decimal, uint64) (string, error) = Decimal.Scientific
-	var _ func(Decimal, uint64, DisplayOptions) (string, error) = Decimal.ScientificWithOptions
+	var _ func(Decimal, int32, RoundingMode) (string, error) = Decimal.Fixed
+	var _ func(Context, Decimal, int32) (string, error) = Context.Fixed
+	var _ func(Decimal, uint32, RoundingMode) (string, error) = Decimal.Scientific
+	var _ func(Context, Decimal, uint32) (string, error) = Context.Scientific
 	var _ func(Decimal) (string, error) = Decimal.Engineering
-	var _ func(Decimal, Budget) (string, error) = Decimal.EngineeringWithBudget
+	var _ func(Context, Decimal) (string, error) = Context.Engineering
 	var _ fmt.Formatter = Decimal{}
 	for _, tc := range []struct {
 		name string
 		call func() (string, error)
 		want string
 	}{
-		{"fixed even", func() (string, error) { return MustParse("1.005").Fixed(2) }, "1.00"},
+		{"fixed even", func() (string, error) { return MustParse("1.005").Fixed(2, TiesToEven) }, "1.00"},
 		{"fixed away", func() (string, error) {
-			return MustParse("1.005").FixedWithOptions(2, DisplayOptions{Mode: TiesAwayFromZero})
+			return (Context{rounding: TiesAwayFromZero}).Fixed(MustParse("1.005"), int32(2))
 		}, "1.01"},
-		{"fixed integral", func() (string, error) { return MustParse("12.5").Fixed(0) }, "12"},
-		{"fixed carry", func() (string, error) { return MustParse("999.995").Fixed(2) }, "1000.00"},
-		{"scientific", func() (string, error) { return MustParse("1234.5").Scientific(3) }, "1.23E+3"},
-		{"scientific carry", func() (string, error) { return MustParse("9.995").Scientific(3) }, "1.00E+1"},
-		{"scientific zero one", func() (string, error) { return New(0, 17).Scientific(1) }, "0E+0"},
-		{"scientific zeros", func() (string, error) { return New(0, 17).Scientific(4) }, "0.000E+0"},
+		{"fixed integral", func() (string, error) { return MustParse("12.5").Fixed(0, TiesToEven) }, "12"},
+		{"fixed carry", func() (string, error) { return MustParse("999.995").Fixed(2, TiesToEven) }, "1000.00"},
+		{"scientific", func() (string, error) { return MustParse("1234.5").Scientific(3, TiesToEven) }, "1.23E+3"},
+		{"scientific carry", func() (string, error) { return MustParse("9.995").Scientific(3, TiesToEven) }, "1.00E+1"},
+		{"scientific zero one", func() (string, error) { return New(0, 17).Scientific(1, TiesToEven) }, "0E+0"},
+		{"scientific zeros", func() (string, error) { return New(0, 17).Scientific(4, TiesToEven) }, "0.000E+0"},
 		{"engineering", func() (string, error) { return MustParse("12345").Engineering() }, "12.345E+3"},
 		{"engineering cohort", func() (string, error) { return New(1, 2).Engineering() }, "100E+0"},
 		{"engineering negative exponent", func() (string, error) { return New(1, -1).Engineering() }, "100E-3"},
@@ -55,18 +55,18 @@ func TestDisplaySignaturesAndVectors(t *testing.T) {
 		})
 	}
 	d := MustParse("1.005")
-	for _, call := range []func() (string, error){func() (string, error) { return d.Fixed(2) }, func() (string, error) { return d.FixedWithOptions(2, DisplayOptions{}) }} {
+	for _, call := range []func() (string, error){func() (string, error) { return d.Fixed(2, TiesToEven) }, func() (string, error) { return ExactContext().Fixed(d, int32(2)) }} {
 		if got, err := call(); err != nil || got != "1.00" {
 			t.Fatalf("shared Fixed policy: %q %v", got, err)
 		}
 	}
-	for _, call := range []func() (string, error){func() (string, error) { return d.Scientific(3) }, func() (string, error) { return d.ScientificWithOptions(3, DisplayOptions{}) }} {
+	for _, call := range []func() (string, error){func() (string, error) { return d.Scientific(3, TiesToEven) }, func() (string, error) { return ExactContext().Scientific(d, uint32(3)) }} {
 		if got, err := call(); err != nil || got != "1.00E+0" {
 			t.Fatalf("shared Scientific policy: %q %v", got, err)
 		}
 	}
 	a, ea := d.Engineering()
-	b, eb := d.EngineeringWithBudget(Budget{})
+	b, eb := BudgetContext(Budget{}).Engineering(d)
 	if ea != nil || eb != nil || a != b {
 		t.Fatalf("shared Engineering policy: %q %v; %q %v", a, ea, b, eb)
 	}
@@ -83,21 +83,23 @@ func displayCheckError(t *testing.T, got string, err error, op string, cause err
 func TestDisplayErrorsAndPrecedence(t *testing.T) {
 	t.Parallel()
 	d := MustParse("1.005")
-	got, err := d.FixedWithOptions(2, DisplayOptions{Mode: Exact})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInexact)
-	got, err = d.ScientificWithOptions(3, DisplayOptions{Mode: Exact})
-	displayCheckError(t, got, err, "ScientificWithOptions", ErrInexact)
-	got, err = d.FixedWithOptions(math.MaxUint64, DisplayOptions{Mode: RoundingMode(255), Budget: Budget{MaxWork: 1}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInvalidContext)
-	got, err = d.Scientific(0)
+	got, err := (Context{rounding: Exact}).Fixed(d, 2)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInexact)
+	got, err = (Context{rounding: Exact}).Scientific(d, 3)
+	displayCheckError(t, got, err, "Context.Scientific", ErrInexact)
+	got, err = (Context{rounding: RoundingMode(255)}).WithBudget(Budget{MaxWork: 1}).Fixed(d, math.MaxInt32)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInvalidContext)
+	got, err = d.Fixed(-1, TiesToEven)
+	displayCheckError(t, got, err, "Fixed", ErrInvalidContext)
+	got, err = d.Scientific(0, TiesToEven)
 	displayCheckError(t, got, err, "Scientific", ErrInvalidContext)
-	got, err = d.FixedWithOptions(math.MaxUint64, DisplayOptions{Mode: Exact, Budget: Budget{MaxWork: 1}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
-	got, err = d.FixedWithOptions(2, DisplayOptions{Mode: Exact, Budget: Budget{MaxOutputBytes: 4}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInexact)
-	got, err = d.FixedWithOptions(2, DisplayOptions{Mode: Exact, Budget: Budget{MaxOutputBytes: 3}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
-	if got, err := MustParse("1.000").FixedWithOptions(2, DisplayOptions{Mode: Exact}); err != nil || got != "1.00" {
+	got, err = (Context{rounding: Exact}).WithBudget(Budget{MaxWork: 1}).Fixed(d, math.MaxInt32)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
+	got, err = (Context{rounding: Exact}).WithBudget(Budget{MaxOutputBytes: 4}).Fixed(d, 2)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInexact)
+	got, err = (Context{rounding: Exact}).WithBudget(Budget{MaxOutputBytes: 3}).Fixed(d, 2)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
+	if got, err := (Context{rounding: Exact}).Fixed(MustParse("1.000"), int32(2)); err != nil || got != "1.00" {
 		t.Fatalf("zero-only Exact cut: %q %v", got, err)
 	}
 	var nilError *Error
@@ -122,26 +124,26 @@ func TestDisplayBudgetBoundaries(t *testing.T) {
 		{Budget{MaxWork: 11}, true},
 		{Budget{MaxWork: 12}, false},
 	} {
-		got, err := d.FixedWithOptions(2, DisplayOptions{Budget: tc.budget})
+		got, err := BudgetContext(tc.budget).Fixed(d, 2)
 		if tc.wantError {
-			displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
+			displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
 		} else if err != nil || got != "-123.45" {
 			t.Fatalf("budget %+v: %q %v", tc.budget, got, err)
 		}
 	}
-	got, err := New(1, math.MinInt32).FixedWithOptions(math.MaxUint64, DisplayOptions{Budget: Budget{MaxOutputBytes: 32}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
-	got, err = New(1, math.MaxInt32).FixedWithOptions(0, DisplayOptions{Budget: Budget{MaxOutputBytes: 32}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
+	got, err := BudgetContext(Budget{MaxOutputBytes: 32}).Fixed(New(1, math.MinInt32), math.MaxInt32)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
+	got, err = BudgetContext(Budget{MaxOutputBytes: 32}).Fixed(New(1, math.MaxInt32), 0)
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
 	for _, tc := range []struct {
 		name string
 		call func(Budget) (string, error)
 		want string
 	}{
-		{"ScientificWithOptions", func(b Budget) (string, error) {
-			return New(12345, -2).ScientificWithOptions(5, DisplayOptions{Budget: b})
+		{"Context.Scientific", func(b Budget) (string, error) {
+			return BudgetContext(b).Scientific(New(12345, -2), 5)
 		}, "1.2345E+2"},
-		{"EngineeringWithBudget", func(b Budget) (string, error) { return New(12345, -2).EngineeringWithBudget(b) }, "123.45E+0"},
+		{"Context.Engineering", func(b Budget) (string, error) { return BudgetContext(b).Engineering(New(12345, -2)) }, "123.45E+0"},
 	} {
 		length := uint64(len(tc.want))
 		for _, budget := range []Budget{{MaxOutputBytes: length - 1}, {MaxWork: length + 4}} {
@@ -156,10 +158,10 @@ func TestDisplayBudgetBoundaries(t *testing.T) {
 		}
 	}
 	long := MustParse(strings.Repeat("1234567890", 1_000))
-	got, err = long.ScientificWithOptions(1, DisplayOptions{Budget: Budget{MaxWork: 9_999}})
-	displayCheckError(t, got, err, "ScientificWithOptions", ErrInsufficientStorage)
-	got, err = long.EngineeringWithBudget(Budget{MaxWork: 9_999})
-	displayCheckError(t, got, err, "EngineeringWithBudget", ErrInsufficientStorage)
+	got, err = BudgetContext(Budget{MaxWork: 9_999}).Scientific(long, uint32(1))
+	displayCheckError(t, got, err, "Context.Scientific", ErrInsufficientStorage)
+	got, err = BudgetContext(Budget{MaxWork: 9_999}).Engineering(long)
+	displayCheckError(t, got, err, "Context.Engineering", ErrInsufficientStorage)
 }
 
 func TestDisplayRoundModesAgainstBigRat(t *testing.T) {
@@ -174,9 +176,9 @@ func TestDisplayRoundModesAgainstBigRat(t *testing.T) {
 				}
 				d := MustParse(source + "E-" + strconv.Itoa(len(digits)))
 				want, exact := displayRatFixedOracle(t, source, -len(digits), 2, mode)
-				got, err := d.FixedWithOptions(2, DisplayOptions{Mode: mode})
+				got, err := (Context{rounding: mode}).Fixed(d, int32(2))
 				if !exact {
-					displayCheckError(t, got, err, "FixedWithOptions", ErrInexact)
+					displayCheckError(t, got, err, "Context.Fixed", ErrInexact)
 				} else if err != nil || got != want {
 					t.Fatalf("%s mode %d: %q %v, want %q", source, mode, got, err, want)
 				}
@@ -201,7 +203,7 @@ func TestDisplayFixedRoundsFromEmptyQuotient(t *testing.T) {
 		{"-0.01", 0, TowardNegativeInfinity, "-1"},
 		{"-0.01", 0, TowardPositiveInfinity, "0"},
 	} {
-		got, err := MustParse(tc.input).FixedWithOptions(tc.fractional, DisplayOptions{Mode: tc.mode})
+		got, err := (Context{rounding: tc.mode}).Fixed(MustParse(tc.input), int32(tc.fractional))
 		if err != nil || got != tc.want {
 			t.Fatalf("%s mode %d: %q %v, want %q", tc.input, tc.mode, got, err, tc.want)
 		}
@@ -243,9 +245,9 @@ func TestDisplayScientificModesAgainstBigRat(t *testing.T) {
 				}
 				d := MustParse(source + "E-" + strconv.Itoa(len(coefficient)))
 				want, exact := displayRatScientificOracle(t, source, -len(coefficient), 2, mode)
-				got, err := d.ScientificWithOptions(2, DisplayOptions{Mode: mode})
+				got, err := (Context{rounding: mode}).Scientific(d, uint32(2))
 				if !exact {
-					displayCheckError(t, got, err, "ScientificWithOptions", ErrInexact)
+					displayCheckError(t, got, err, "Context.Scientific", ErrInexact)
 				} else if err != nil || got != want {
 					t.Fatalf("%s mode %d: %q %v, want %q", source, mode, got, err, want)
 				}
@@ -268,16 +270,16 @@ func TestDisplayRandomSmallAgainstBigRat(t *testing.T) {
 		d := MustParse(coefficient + "E" + strconv.Itoa(exponent))
 		for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact} {
 			wantFixed, exactFixed := displayRatFixedOracle(t, coefficient, exponent, fractional, mode)
-			gotFixed, fixedErr := d.FixedWithOptions(uint64(fractional), DisplayOptions{Mode: mode})
+			gotFixed, fixedErr := (Context{rounding: mode}).Fixed(d, int32(uint64(fractional)))
 			if !exactFixed {
-				displayCheckError(t, gotFixed, fixedErr, "FixedWithOptions", ErrInexact)
+				displayCheckError(t, gotFixed, fixedErr, "Context.Fixed", ErrInexact)
 			} else if fixedErr != nil || gotFixed != wantFixed {
 				t.Fatalf("case %d fixed %sE%d f=%d mode=%d: %q %v, want %q", i, coefficient, exponent, fractional, mode, gotFixed, fixedErr, wantFixed)
 			}
 			wantScientific, exactScientific := displayRatScientificOracle(t, coefficient, exponent, precision, mode)
-			gotScientific, scientificErr := d.ScientificWithOptions(uint64(precision), DisplayOptions{Mode: mode})
+			gotScientific, scientificErr := (Context{rounding: mode}).Scientific(d, uint32(uint64(precision)))
 			if !exactScientific {
-				displayCheckError(t, gotScientific, scientificErr, "ScientificWithOptions", ErrInexact)
+				displayCheckError(t, gotScientific, scientificErr, "Context.Scientific", ErrInexact)
 			} else if scientificErr != nil || gotScientific != wantScientific {
 				t.Fatalf("case %d scientific %sE%d p=%d mode=%d: %q %v, want %q", i, coefficient, exponent, precision, mode, gotScientific, scientificErr, wantScientific)
 			}
@@ -414,7 +416,7 @@ func TestDisplayEngineeringNumericAndImmutable(t *testing.T) {
 	limbs := []uint32{123456789, 123456789, 123456789, 123456789, 123456789}
 	d := slowDecimal(&slowCoefficient{limbs: limbs}, -2, true)
 	before := append([]uint32(nil), limbs...)
-	for _, call := range []func() (string, error){d.Engineering, func() (string, error) { return d.Fixed(2) }, func() (string, error) { return d.Scientific(20) }} {
+	for _, call := range []func() (string, error){d.Engineering, func() (string, error) { return d.Fixed(2, TiesToEven) }, func() (string, error) { return d.Scientific(20, TiesToEven) }} {
 		if _, err := call(); err != nil {
 			t.Fatal(err)
 		}
@@ -429,7 +431,7 @@ func TestDisplayEngineeringNumericAndImmutable(t *testing.T) {
 		{New(1, math.MaxInt32), "1E+2147483647", "10E+2147483646"},
 		{New(1, math.MinInt32), "1E-2147483648", "10E-2147483649"},
 	} {
-		if got, err := tc.d.Scientific(1); err != nil || got != tc.scientific {
+		if got, err := tc.d.Scientific(1, TiesToEven); err != nil || got != tc.scientific {
 			t.Fatalf("endpoint Scientific: %q %v, want %q", got, err, tc.scientific)
 		}
 		if got, err := tc.d.Engineering(); err != nil || got != tc.engineering {
@@ -442,22 +444,22 @@ func TestDisplayLongCoefficientsAndCarryWidths(t *testing.T) {
 	t.Parallel()
 	for _, n := range []int{38, 39, 40} {
 		d := MustParse(strings.Repeat("9", n) + "E-" + strconv.Itoa(n-1))
-		if got, err := d.Fixed(0); err != nil || got != "10" {
+		if got, err := d.Fixed(0, TiesToEven); err != nil || got != "10" {
 			t.Fatalf("%d-digit fixed carry: %q %v", n, got, err)
 		}
 		want := "1." + strings.Repeat("0", n-2) + "E+1"
-		if got, err := d.Scientific(uint64(n - 1)); err != nil || got != want {
+		if got, err := d.Scientific(uint32(n-1), TiesToEven); err != nil || got != want {
 			t.Fatalf("%d-digit scientific carry: %q %v, want %q", n, got, err, want)
 		}
 	}
 	for _, n := range []int{1_000, 10_000} {
 		coefficient := strings.Repeat("1234567890", n/10)
 		d := MustParse(coefficient)
-		if got, err := d.Fixed(0); err != nil || got != coefficient {
+		if got, err := d.Fixed(0, TiesToEven); err != nil || got != coefficient {
 			t.Fatalf("%d-digit Fixed: length %d, %v", n, len(got), err)
 		}
 		want := coefficient[:1] + "." + coefficient[1:] + "E+" + strconv.Itoa(n-1)
-		if got, err := d.Scientific(uint64(n)); err != nil || got != want {
+		if got, err := d.Scientific(uint32(n), TiesToEven); err != nil || got != want {
 			t.Fatalf("%d-digit Scientific: length %d, %v", n, len(got), err)
 		}
 		got, err := d.Engineering()
@@ -474,7 +476,7 @@ func TestDisplayLongCoefficientsAndCarryWidths(t *testing.T) {
 func TestDisplayConcurrentSharedReaders(t *testing.T) {
 	t.Parallel()
 	d := MustParse(strings.Repeat("1234567890", 100))
-	before, err := d.Text(0)
+	before, err := d.Text()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,11 +485,11 @@ func TestDisplayConcurrentSharedReaders(t *testing.T) {
 	for range 24 {
 		wg.Go(func() {
 			for range 20 {
-				if s, err := d.Fixed(0); err != nil || s != before {
+				if s, err := d.Fixed(0, TiesToEven); err != nil || s != before {
 					errorsSeen <- fmt.Errorf("Fixed: %d bytes, %v", len(s), err)
 					return
 				}
-				if s, err := d.Scientific(10); err != nil || s != "1.234567890E+999" {
+				if s, err := d.Scientific(10, TiesToEven); err != nil || s != "1.234567890E+999" {
 					errorsSeen <- fmt.Errorf("Scientific: %q, %v", s, err)
 					return
 				}
@@ -503,7 +505,7 @@ func TestDisplayConcurrentSharedReaders(t *testing.T) {
 	for err := range errorsSeen {
 		t.Error(err)
 	}
-	if after, err := d.Text(0); err != nil || after != before {
+	if after, err := d.Text(); err != nil || after != before {
 		t.Fatalf("shared Decimal changed: %v", err)
 	}
 }
@@ -563,7 +565,7 @@ func TestDisplayBoundedRefusalAllocations(t *testing.T) {
 	for _, digits := range []int{1_000, 10_000} {
 		d := MustParse(strings.Repeat("1234567890", digits/10))
 		allocations := testing.AllocsPerRun(10, func() {
-			got, err := d.ScientificWithOptions(1, DisplayOptions{Budget: Budget{MaxWork: 1}})
+			got, err := BudgetContext(Budget{MaxWork: 1}).Scientific(d, uint32(1))
 			if got != "" || !errors.Is(err, ErrInsufficientStorage) {
 				panic("missing preflight refusal")
 			}
@@ -573,7 +575,7 @@ func TestDisplayBoundedRefusalAllocations(t *testing.T) {
 		}
 	}
 	allocations := testing.AllocsPerRun(10, func() {
-		got, err := New(1, -2).FixedWithOptions(math.MaxUint64, DisplayOptions{Budget: Budget{MaxOutputBytes: 8}})
+		got, err := BudgetContext(Budget{MaxOutputBytes: 8}).Fixed(New(1, -2), math.MaxInt32)
 		if got != "" || !errors.Is(err, ErrInsufficientStorage) {
 			panic("missing extreme-size refusal")
 		}
@@ -689,29 +691,30 @@ func TestDisplayDirectivesTotalOverExtremeCorpus(t *testing.T) {
 	limit := Budget{MaxOutputBytes: budget}
 	for _, d := range corpus {
 		guard("Text/String", d, func() {
-			out, err := d.Text(budget)
+			out, err := BudgetContext(Budget{MaxOutputBytes: budget}).Text(d)
 			check("Text", d, out, err, TiesToEven, true)
 			if s := d.String(); err == nil && s != out {
 				t.Fatalf("String %q differs from Text %q", s, out)
 			}
 		})
-		guard("EngineeringWithBudget", d, func() {
-			out, err := d.EngineeringWithBudget(limit)
-			check("EngineeringWithBudget", d, out, err, TiesToEven, true)
+		guard("Context.Engineering", d, func() {
+			out, err := BudgetContext(limit).Engineering(d)
+			check("Context.Engineering", d, out, err, TiesToEven, true)
 		})
 		for mode := TiesToEven; mode <= Exact; mode++ {
-			options := DisplayOptions{Mode: mode, Budget: limit}
-			for _, places := range []uint64{0, 2, 40, 5000, math.MaxUint64} {
-				guard("FixedWithOptions", d, func() {
-					out, err := d.FixedWithOptions(places, options)
-					check(fmt.Sprintf("FixedWithOptions(%d, %v)", places, mode), d, out, err, mode, false)
+			ctx := (Context{rounding: mode}).WithBudget(limit)
+			for _, places := range []int32{0, 2, 40, 5000, math.MaxInt32} {
+				guard("Context.Fixed", d, func() {
+					out, err := ctx.Fixed(d, places)
+					check(fmt.Sprintf("Context.Fixed(%d, %v)", places, mode), d, out, err, mode, false)
 				})
-				if places == 0 {
-					places = 1
+				digits := uint32(places)
+				if digits == 0 {
+					digits = 1
 				}
-				guard("ScientificWithOptions", d, func() {
-					out, err := d.ScientificWithOptions(places, options)
-					check(fmt.Sprintf("ScientificWithOptions(%d, %v)", places, mode), d, out, err, mode, false)
+				guard("Context.Scientific", d, func() {
+					out, err := ctx.Scientific(d, digits)
+					check(fmt.Sprintf("Context.Scientific(%d, %v)", digits, mode), d, out, err, mode, false)
 				})
 			}
 		}
@@ -747,9 +750,9 @@ func TestDisplayDirectivesTotalOverExtremeCorpus(t *testing.T) {
 // every display directive.
 func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 	t.Parallel()
-	var _ func(Decimal, uint64) (string, error) = Decimal.Fixed
+	var _ func(Decimal, int32, RoundingMode) (string, error) = Decimal.Fixed
 	d := MustParse("1.234")
-	out, err := d.Fixed(2)
+	out, err := d.Fixed(2, TiesToEven)
 	if out != "1.23" || err != nil {
 		t.Fatalf("1.234.Fixed(2) = %q, %v; want 1.23", out, err)
 	}
@@ -762,8 +765,8 @@ func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 	}
 	limbs, text := append([]uint32(nil), slow.slow.limbs...), slow.String()
 	for _, call := range []func() (string, error){
-		func() (string, error) { return slow.Fixed(2) },
-		func() (string, error) { return slow.Scientific(3) },
+		func() (string, error) { return slow.Fixed(2, TiesToEven) },
+		func() (string, error) { return slow.Scientific(3, TiesToEven) },
 		slow.Engineering,
 		func() (string, error) { return fmt.Sprintf("%.1f", slow), nil },
 	} {
@@ -771,7 +774,7 @@ func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, _ := slow.Fixed(2); got != "1.23" {
+	if got, _ := slow.Fixed(2, TiesToEven); got != "1.23" {
 		t.Fatalf("slow Fixed(2) = %q, want 1.23", got)
 	}
 	if !reflect.DeepEqual(slow.slow.limbs, limbs) || slow.String() != text {
@@ -857,7 +860,7 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 	outputs := make([][]byte, len(corpus))
 	for i, input := range corpus {
 		values[i] = MustParse(input)
-		got, err := values[i].Fixed(2)
+		got, err := values[i].Fixed(2, TiesToEven)
 		if want := fixedRatOracle(t, input, 2); err != nil || got != want {
 			t.Fatalf("Fixed(2) of %q = %q, %v; want %q", input, got, err, want)
 		}
@@ -878,7 +881,7 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 	fixed := allocatedBytes(func() {
 		for range passes {
 			for _, v := range values {
-				sinkDisplayText, _ = v.Fixed(2)
+				sinkDisplayText, _ = v.Fixed(2, TiesToEven)
 			}
 		}
 	})
@@ -892,14 +895,14 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 	excess("F4 fixed2dp corpus", fixed, exact, passes*len(values))
 	for _, tc := range []struct{ input, want string }{{"0.001", "0.00"}, {"12.3449", "12.34"}} {
 		v := MustParse(tc.input)
-		if got, err := v.Fixed(2); err != nil || got != tc.want || got != fixedRatOracle(t, tc.input, 2) {
+		if got, err := v.Fixed(2, TiesToEven); err != nil || got != tc.want || got != fixedRatOracle(t, tc.input, 2) {
 			t.Fatalf("Fixed(2) of %q = %q, %v; want %q", tc.input, got, err, tc.want)
 		}
 		const calls = 4096
 		text := []byte(tc.want)
 		fixed := allocatedBytes(func() {
 			for range calls {
-				sinkDisplayText, _ = v.Fixed(2)
+				sinkDisplayText, _ = v.Fixed(2, TiesToEven)
 			}
 		})
 		exact := allocatedBytes(func() {
@@ -913,7 +916,7 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 
 // plannedFixed is the general Fixed path: planDisplay plus render.
 func plannedFixed(d Decimal, places uint64) (string, error) {
-	p, err := d.planDisplay(displayFixed, places, DisplayOptions{}, "Fixed")
+	p, err := d.planDisplay(displayFixed, places, displayOptions{}, "Fixed")
 	if err != nil {
 		return "", err
 	}
@@ -932,7 +935,7 @@ func plannedFixed(d Decimal, places uint64) (string, error) {
 func TestFixedFastPathMatchesPlanner(t *testing.T) {
 	{
 		v := MustParse("-123.456")
-		if allocs := testing.AllocsPerRun(100, func() { _, _ = v.Fixed(2) }); allocs != 1 {
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = v.Fixed(2, TiesToEven) }); allocs != 1 {
 			t.Fatalf("Fixed allocates %.0f times, want 1", allocs)
 		}
 	}
@@ -951,7 +954,7 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 		{"7", 3, "7.000"}, {"-7E+1", 1, "-70.0"}, {"0.00", 2, "0.00"},
 	} {
 		d := MustParse(tc.input)
-		got, err := d.Fixed(tc.places)
+		got, err := d.Fixed(int32(tc.places), TiesToEven)
 		general, generalErr := plannedFixed(d, tc.places)
 		if err != nil || got != tc.want || generalErr != nil || general != tc.want || fixedRatOracle(t, tc.input, int(tc.places)) != tc.want {
 			t.Fatalf("Fixed(%d) of %s = %q, %v; planner %q, %v; want %q", tc.places, tc.input, got, err, general, generalErr, tc.want)
@@ -966,12 +969,12 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 	check := func(w uint64, e int32, negative bool, places uint64) {
 		t.Helper()
 		d := inlineDecimal(uint128{lo: w}, e, negative)
-		got, err := d.Fixed(places)
+		got, err := d.Fixed(int32(places), TiesToEven)
 		general, generalErr := plannedFixed(d, places)
 		if err != nil || generalErr != nil || got != general {
 			t.Fatalf("Fixed(%d) of %v = %q, %v; planner %q, %v", places, d, got, err, general, generalErr)
 		}
-		withOptions, err := d.FixedWithOptions(places, DisplayOptions{})
+		withOptions, err := ExactContext().Fixed(d, int32(places))
 		if err != nil || withOptions != general {
 			t.Fatalf("FixedWithOptions(%d, zero) of %v = %q, %v; want %q", places, d, withOptions, err, general)
 		}
@@ -1058,16 +1061,16 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 
 	// A mode or a budget keeps the planner's results and error identities.
 	d := MustParse("0.125")
-	if got, err := d.FixedWithOptions(2, DisplayOptions{Mode: TiesAwayFromZero}); err != nil || got != "0.13" {
+	if got, err := (Context{rounding: TiesAwayFromZero}).Fixed(d, int32(2)); err != nil || got != "0.13" {
 		t.Fatalf("TiesAwayFromZero: %q, %v", got, err)
 	}
-	got, err := MustParse("1.005").FixedWithOptions(2, DisplayOptions{Mode: Exact})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInexact)
-	got, err = MustParse("12.34").FixedWithOptions(2, DisplayOptions{Budget: Budget{MaxOutputBytes: 4}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
-	got, err = MustParse("12.34").FixedWithOptions(2, DisplayOptions{Budget: Budget{MaxWork: 8}})
-	displayCheckError(t, got, err, "FixedWithOptions", ErrInsufficientStorage)
-	if got, err := MustParse("12.34").FixedWithOptions(2, DisplayOptions{Budget: Budget{MaxOutputBytes: 5, MaxWork: 9}}); err != nil || got != "12.34" {
+	got, err := (Context{rounding: Exact}).Fixed(MustParse("1.005"), int32(2))
+	displayCheckError(t, got, err, "Context.Fixed", ErrInexact)
+	got, err = BudgetContext(Budget{MaxOutputBytes: 4}).Fixed(MustParse("12.34"), int32(2))
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
+	got, err = BudgetContext(Budget{MaxWork: 8}).Fixed(MustParse("12.34"), int32(2))
+	displayCheckError(t, got, err, "Context.Fixed", ErrInsufficientStorage)
+	if got, err := BudgetContext(Budget{MaxOutputBytes: 5, MaxWork: 9}).Fixed(MustParse("12.34"), int32(2)); err != nil || got != "12.34" {
 		t.Fatalf("admitted budget: %q, %v", got, err)
 	}
 }
@@ -1087,15 +1090,15 @@ func TestDisplayRenderAllocatesExactBytes(t *testing.T) {
 		want   string
 	}{
 		{"Engineering", MustParse("12.5E+3").Engineering, "12.5E+3"},
-		{"Scientific", func() (string, error) { return MustParse("123456").Scientific(3) }, "1.23E+5"},
+		{"Scientific", func() (string, error) { return MustParse("123456").Scientific(3, TiesToEven) }, "1.23E+5"},
 		{"Fixed mode", func() (string, error) {
-			return MustParse("1.5").FixedWithOptions(1, DisplayOptions{Mode: TiesAwayFromZero})
+			return (Context{rounding: TiesAwayFromZero}).Fixed(MustParse("1.5"), int32(1))
 		}, "1.5"},
 		{"Fixed planner", func() (string, error) {
-			return MustParse("1.5").display(displayFixed, 1, DisplayOptions{Mode: TiesAwayFromZero}, "FixedWithOptions")
+			return MustParse("1.5").display(displayFixed, 1, displayOptions{Mode: TiesAwayFromZero}, "Context.Fixed")
 		}, "1.5"},
 		{"Engineering planner", func() (string, error) {
-			return MustParse("12.5E+3").display(displayEngineering, 0, DisplayOptions{}, "Engineering")
+			return MustParse("12.5E+3").display(displayEngineering, 0, displayOptions{}, "Engineering")
 		}, "12.5E+3"},
 	} {
 		got, err := tc.render()
@@ -1123,15 +1126,15 @@ func TestDisplayRenderAllocatesExactBytes(t *testing.T) {
 		}
 	}
 	d := MustParse("-12345.678")
-	for places := uint64(40); places <= 140; places++ {
-		got, err := d.Fixed(places)
+	for places := int32(40); places <= 140; places++ {
+		got, err := d.Fixed(places, TiesToEven)
 		if want := fixedRatOracle(t, "-12345.678", int(places)); err != nil || got != want {
 			t.Fatalf("Fixed(%d) = %q, %v; want %q", places, got, err, want)
 		}
 	}
 	long := MustParse("1" + strings.Repeat("0", 70) + "1")
-	for digits := uint64(55); digits <= 75; digits++ {
-		got, err := long.Scientific(digits)
+	for digits := uint32(55); digits <= 75; digits++ {
+		got, err := long.Scientific(digits, TiesToEven)
 		want := "1." + strings.Repeat("0", int(digits)-1) + "E+71"
 		if digits >= 72 {
 			want = "1." + strings.Repeat("0", 70) + "1" + strings.Repeat("0", int(digits)-72) + "E+71"
@@ -1214,16 +1217,16 @@ func TestDisplayAppendFormsMatchStrings(t *testing.T) {
 		for _, places := range []uint64{0, 1, 2, 5, 19, 25} {
 			for _, mode := range modes {
 				for _, budget := range []Budget{{}, {MaxOutputBytes: 6}, {MaxWork: 8}} {
-					opts := DisplayOptions{Mode: mode, Budget: budget}
-					want, wantErr := d.FixedWithOptions(places, opts)
-					got, gotErr := d.AppendFixed(slices.Clone(prefix), places, opts)
-					checkAppended(t, "AppendFixed", d, prefix, got, gotErr, want, wantErr)
+					ctx := (Context{rounding: mode}).WithBudget(budget)
+					want, wantErr := ctx.Fixed(d, int32(places))
+					got, gotErr := ctx.AppendFixed(slices.Clone(prefix), d, int32(places))
+					checkAppended(t, "Context.AppendFixed", d, prefix, got, gotErr, want, wantErr)
 					if places != 0 {
-						want, wantErr = d.ScientificWithOptions(places, opts)
-						got, gotErr = d.AppendScientific(slices.Clone(prefix), places, opts)
-						checkAppended(t, "AppendScientific", d, prefix, got, gotErr, want, wantErr)
+						want, wantErr = ctx.Scientific(d, uint32(places))
+						got, gotErr = ctx.AppendScientific(slices.Clone(prefix), d, uint32(places))
+						checkAppended(t, "Context.AppendScientific", d, prefix, got, gotErr, want, wantErr)
 					}
-					if opts == (DisplayOptions{}) {
+					if mode == TiesToEven && budget == (Budget{}) {
 						if _, ok := d.fixedTiesToEvenAdmitted(places, displayLimits{}); ok {
 							directPaths++
 						}
@@ -1232,9 +1235,9 @@ func TestDisplayAppendFormsMatchStrings(t *testing.T) {
 			}
 		}
 		for _, budget := range []Budget{{}, {MaxOutputBytes: 4}} {
-			want, wantErr := d.EngineeringWithBudget(budget)
-			got, gotErr := d.AppendEngineering(slices.Clone(prefix), budget)
-			checkAppended(t, "AppendEngineering", d, prefix, got, gotErr, want, wantErr)
+			want, wantErr := BudgetContext(budget).Engineering(d)
+			got, gotErr := BudgetContext(budget).AppendEngineering(slices.Clone(prefix), d)
+			checkAppended(t, "Context.AppendEngineering", d, prefix, got, gotErr, want, wantErr)
 		}
 	}
 	if directPaths < 100 {
@@ -1243,9 +1246,9 @@ func TestDisplayAppendFormsMatchStrings(t *testing.T) {
 	buf := make([]byte, 0, 256)
 	for _, d := range []Decimal{MustParse("123.456"), MustParse("12345678901234567890123456789012345678901234567890E-20")} {
 		if allocs := testing.AllocsPerRun(20, func() {
-			buf, _ = d.AppendFixed(buf[:0], 2, DisplayOptions{})
-			buf, _ = d.AppendScientific(buf[:0], 5, DisplayOptions{Mode: TowardZero})
-			buf, _ = d.AppendEngineering(buf[:0], Budget{})
+			buf, _ = ExactContext().AppendFixed(buf[:0], d, int32(2))
+			buf, _ = (Context{rounding: TowardZero}).AppendScientific(buf[:0], d, uint32(5))
+			buf, _ = BudgetContext(Budget{}).AppendEngineering(buf[:0], d)
 		}); allocs != 0 {
 			t.Fatalf("appending %v into a buffer with room allocated %v times", d, allocs)
 		}
@@ -1306,13 +1309,13 @@ func TestScientificInlineMatchesPlanner(t *testing.T) {
 		if rng.IntN(50) == 0 {
 			places = uint64(rng.IntN(25))
 		}
-		got, gerr := d.Scientific(places)
-		want, werr := d.display(displayScientific, places, DisplayOptions{}, "ScientificWithOptions")
+		got, gerr := d.Scientific(uint32(places), TiesToEven)
+		want, werr := d.display(displayScientific, places, displayOptions{}, "Context.Scientific")
 		if (gerr == nil) != (werr == nil) || got != want {
 			t.Fatalf("%v Scientific(%d): %q, %v; planner %q, %v", d, places, got, gerr, want, werr)
 		}
-		got2, gerr2 := d.ScientificWithOptions(places, DisplayOptions{})
-		got3, gerr3 := d.AppendScientific([]byte("ab"), places, DisplayOptions{})
+		got2, gerr2 := ExactContext().Scientific(d, uint32(places))
+		got3, gerr3 := ExactContext().AppendScientific([]byte("ab"), d, uint32(places))
 		if got2 != want || (gerr2 == nil) != (werr == nil) || (gerr3 == nil) != (werr == nil) || werr == nil && string(got3) != "ab"+want || werr != nil && string(got3) != "ab" {
 			t.Fatalf("%v Scientific(%d): options %q, append %q; planner %q, %v", d, places, got2, got3, want, werr)
 		}
@@ -1344,18 +1347,30 @@ func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
 	for _, places := range []uint64{displayLimit() - 1, displayLimit(), 1 << 49, 1 << 62, math.MaxInt - 2} {
 		for _, d := range []Decimal{one, one.Neg(), slow, Zero()} {
 			for name, call := range map[string]func() (int, error){
-				"Fixed": func() (int, error) { s, err := d.Fixed(places); return len(s), err },
-				"FixedWithOptions": func() (int, error) {
-					s, err := d.FixedWithOptions(places, DisplayOptions{Mode: TowardZero})
+				"Fixed": func() (int, error) {
+					s, err := d.display(displayFixed, places, displayOptions{}, "Fixed")
 					return len(s), err
 				},
-				"Scientific": func() (int, error) { s, err := d.Scientific(places); return len(s), err },
-				"ScientificWithOptions": func() (int, error) {
-					s, err := d.ScientificWithOptions(places, DisplayOptions{})
+				"Context.Fixed": func() (int, error) {
+					s, err := d.display(displayFixed, places, displayOptions{Mode: TowardZero}, "Context.Fixed")
 					return len(s), err
 				},
-				"AppendFixed":      func() (int, error) { b, err := d.AppendFixed(nil, places, DisplayOptions{}); return len(b), err },
-				"AppendScientific": func() (int, error) { b, err := d.AppendScientific(nil, places, DisplayOptions{}); return len(b), err },
+				"Scientific": func() (int, error) {
+					s, err := d.display(displayScientific, places, displayOptions{}, "Scientific")
+					return len(s), err
+				},
+				"Context.Scientific": func() (int, error) {
+					s, err := d.display(displayScientific, places, displayOptions{}, "Context.Scientific")
+					return len(s), err
+				},
+				"Context.AppendFixed": func() (int, error) {
+					b, err := d.appendDisplay(nil, displayFixed, places, displayOptions{}, "Context.AppendFixed")
+					return len(b), err
+				},
+				"Context.AppendScientific": func() (int, error) {
+					b, err := d.appendDisplay(nil, displayScientific, places, displayOptions{}, "Context.AppendScientific")
+					return len(b), err
+				},
 			} {
 				var detail *Error
 				if n, err := call(); !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &detail) || detail.Op != name || n != 0 {
@@ -1366,7 +1381,7 @@ func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
 	}
 	// A prefix counts against the same limit.
 	prefix := make([]byte, 16)
-	if out, err := one.AppendFixed(prefix, displayLimit()-10, DisplayOptions{}); !errors.Is(err, ErrInsufficientStorage) || len(out) != len(prefix) {
+	if out, err := one.appendDisplay(prefix, displayFixed, displayLimit()-10, displayOptions{}, "Context.AppendFixed"); !errors.Is(err, ErrInsufficientStorage) || len(out) != len(prefix) {
 		t.Fatalf("AppendFixed onto a prefix = %d bytes, %v", len(out), err)
 	}
 }
@@ -1405,8 +1420,8 @@ func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
 		neg := i%2 == 1
 		d := inlineDecimal(uint128{lo: w}, e, neg)
 		for _, places := range []uint64{0, 2, 3} {
-			got, err := d.Fixed(places)
-			want, werr := d.display(displayFixed, places, DisplayOptions{}, "Fixed")
+			got, err := d.Fixed(int32(places), TiesToEven)
+			want, werr := d.display(displayFixed, places, displayOptions{}, "Fixed")
 			if err != nil || werr != nil || got != want {
 				t.Fatalf("Fixed(%d) of %v = %q, %v; planner %q, %v", places, d, got, err, want, werr)
 			}
@@ -1435,8 +1450,8 @@ func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
 		MustParse("-0.001"), MustParse("-0.004"), MustParse("-0.005"),
 		MustParse("-0.0001"), MustParse("-0.0049"), MustParse("-0.0005"),
 	} {
-		got, err := tc.Fixed(2)
-		want, werr := tc.display(displayFixed, 2, DisplayOptions{}, "Fixed")
+		got, err := tc.Fixed(2, TiesToEven)
+		want, werr := tc.display(displayFixed, 2, displayOptions{}, "Fixed")
 		if err != nil || werr != nil || got != want || got != "0.00" {
 			t.Fatalf("Fixed(2) of %v = %q, %v; planner %q, %v", tc, got, err, want, werr)
 		}
@@ -1455,8 +1470,8 @@ func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
 			for _, neg := range []bool{false, true} {
 				d := inlineDecimal(uint128{lo: w}, e, neg)
 				for _, places := range []uint64{1, 3, 8, 9, 19} {
-					got, err := d.Scientific(places)
-					want, werr := d.display(displayScientific, places, DisplayOptions{}, "Scientific")
+					got, err := d.Scientific(uint32(places), TiesToEven)
+					want, werr := d.display(displayScientific, places, displayOptions{}, "Scientific")
 					if err != nil || werr != nil || got != want {
 						t.Fatalf("Scientific(%d) of %v = %q, %v; planner %q, %v", places, d, got, err, want, werr)
 					}

@@ -496,7 +496,7 @@ func BenchmarkF9Transcendentals(b *testing.B) {
 // ------------------------------------------------------------ F10 WideArith
 
 func init() {
-	// 1. DivWithContext at p=16, 34, 100
+	// 1. Context.Div at p=16, 34, 100
 	for _, prec := range []uint32{16, 34, 100} {
 		p := int(prec)
 		variant := "div-p" + strconv.Itoa(p)
@@ -749,7 +749,7 @@ func init() {
 		}
 	}
 
-	// 4. MulWithContext 200d & 1500d
+	// 4. Context.Mul 200d & 1500d
 	for _, digits := range []int{200, 1500} {
 		variant := "mulctx-" + strconv.Itoa(digits) + "d"
 		xs, ys := workloads.F10MulContextPair(digits)

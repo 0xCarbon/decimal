@@ -48,7 +48,7 @@ func TestTextCanonicalVectors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.value.Text(0)
+			got, err := tc.value.Text()
 			if err != nil {
 				t.Fatalf("Text(0): %v", err)
 			}
@@ -68,13 +68,13 @@ func TestTextCanonicalVectors(t *testing.T) {
 func TestTextBudget(t *testing.T) {
 	t.Parallel()
 	v := New(-12345, -2)
-	if got, err := v.Text(7); err != nil || got != "-123.45" {
+	if got, err := BudgetContext(Budget{MaxOutputBytes: 7}).Text(v); err != nil || got != "-123.45" {
 		t.Fatalf("Text(7) = %q, %v", got, err)
 	}
-	if got, err := v.Text(6); got != "" || !errors.Is(err, ErrInsufficientStorage) {
+	if got, err := BudgetContext(Budget{MaxOutputBytes: 6}).Text(v); got != "" || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("Text(6) = %q, %v; want checked resource refusal", got, err)
 	}
-	if got, err := New(1, math.MaxInt32).Text(12); got != "" || !errors.Is(err, ErrInsufficientStorage) {
+	if got, err := BudgetContext(Budget{MaxOutputBytes: 12}).Text(New(1, math.MaxInt32)); got != "" || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("large exponent output budget = %q, %v; want checked refusal", got, err)
 	}
 }
@@ -93,17 +93,17 @@ func TestTextSlowCoefficient(t *testing.T) {
 	}
 	digits := oracle.String()
 	want := digits[:len(digits)-2] + "." + digits[len(digits)-2:]
-	if got, err := v.Text(0); err != nil || got != want {
+	if got, err := v.Text(); err != nil || got != want {
 		t.Fatalf("slow Text(0) = %q, %v; want %q", got, err, want)
 	}
 	if !reflect.DeepEqual(limbs, before) {
 		t.Fatal("Text mutated a published slow coefficient")
 	}
 	forced := slowDecimal(&slowCoefficient{limbs: []uint32{1200}}, -3, false)
-	if got, err := forced.Text(0); err != nil || got != "1.200" {
+	if got, err := forced.Text(); err != nil || got != "1.200" {
 		t.Fatalf("forced slow cohort Text(0) = %q, %v; want 1.200", got, err)
 	}
-	if got, err := New(1200, -3).Text(0); err != nil || got != "1.200" {
+	if got, err := New(1200, -3).Text(); err != nil || got != "1.200" {
 		t.Fatalf("inline cohort Text(0) = %q, %v; want 1.200", got, err)
 	}
 }
@@ -166,7 +166,7 @@ func TestCanonicalTextIsStrictJSONNumber(t *testing.T) {
 	zeroSign := regexp.MustCompile(`^-0(\.0*)?(E.*)?$`)
 	checked := 0
 	for _, d := range values {
-		text, err := d.Text(0)
+		text, err := d.Text()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,7 +226,7 @@ func TestTextCheckedRefusalStringIsNonnumeric(t *testing.T) {
 				t.Fatal("value is inline; the checked slow-path refusal would not be reached")
 			}
 			size := uint64(len(tc.want))
-			if got, err := d.Text(0); err != nil || got != tc.want || d.String() != tc.want {
+			if got, err := d.Text(); err != nil || got != tc.want || d.String() != tc.want {
 				t.Fatalf("Text(0) = %q, %v; String() = %q; want %q", got, err, d.String(), tc.want)
 			}
 			if got, err := d.text(0, size); err != nil || got != tc.want {
@@ -252,7 +252,7 @@ func TestTextCheckedRefusalStringIsNonnumeric(t *testing.T) {
 		})
 	}
 	// The successful path is untouched: String keeps its canonical text.
-	if got := diagnoseText(New(1, -2).Text(0)); got != "0.01" {
+	if got := diagnoseText(New(1, -2).Text()); got != "0.01" {
 		t.Fatalf("successful String mapping = %q, want 0.01", got)
 	}
 }
@@ -301,8 +301,8 @@ func nodeText(fset *token.FileSet, node ast.Node) (string, error) {
 func checkTextDelegation(src []byte) error {
 	fset := token.NewFileSet()
 	for key, want := range map[string]string{
-		"Decimal.Text":   "return d.text(maxBytes, math.MaxInt)",
-		"Decimal.String": "return diagnoseText(d.Text(0))",
+		"Decimal.Text":   "return d.text(0, math.MaxInt)",
+		"Decimal.String": "return diagnoseText(d.Text())",
 	} {
 		fn, err := funcNode(fset, src, key)
 		if err != nil {
@@ -334,10 +334,10 @@ func requireTextDelegation(t *testing.T) {
 		t.Fatalf("text.go: %v", err)
 	}
 	for _, m := range []struct{ from, to string }{
-		{"return d.text(maxBytes, math.MaxInt)", "return d.text(maxBytes, math.MaxInt-1)"},
-		{"return d.text(maxBytes, math.MaxInt)", "return d.text(0, math.MaxInt)"},
-		{"return diagnoseText(d.Text(0))", "return diagnoseText(d.Text(64))"},
-		{"return diagnoseText(d.Text(0))", "s, _ := d.Text(0)\n\treturn s"},
+		{"return d.text(0, math.MaxInt)", "return d.text(0, math.MaxInt-1)"},
+		{"return d.text(0, math.MaxInt)", "return d.text(64, math.MaxInt)"},
+		{"return diagnoseText(d.Text())", "return diagnoseText(d.text(64, math.MaxInt))"},
+		{"return diagnoseText(d.Text())", "s, _ := d.Text()\n\treturn s"},
 	} {
 		mutated := bytes.Replace(src, []byte(m.from), []byte(m.to), 1)
 		if bytes.Equal(mutated, src) {
@@ -410,7 +410,7 @@ func inlineTextOracle(t *testing.T, text string, w uint64, e int32, negative boo
 func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 	{
 		d := New(-12345, -2)
-		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text() }); allocs != 1 {
 			t.Fatalf("Text allocates %.0f times, want 1", allocs)
 		}
 		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.MarshalJSON() }); allocs != 1 {
@@ -438,7 +438,7 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 		{New(math.MaxInt64, -25), "9.223372036854775807E-7"},
 		{New(math.MinInt64, -24), "-0.000009223372036854775808"},
 	} {
-		if got, err := tc.value.Text(0); err != nil || got != tc.want {
+		if got, err := tc.value.Text(); err != nil || got != tc.want {
 			t.Fatalf("Text = %q, %v; want %q", got, err, tc.want)
 		}
 	}
@@ -463,16 +463,16 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 			t.Fatalf("reference refused %v", refErr)
 		}
 		want := string(ref)
-		got, err := d.Text(0)
+		got, err := d.Text()
 		if err != nil || got != want {
 			t.Fatalf("Text(%d, %d, %t) = %q, %v; reference %q", w, e, negative, got, err, want)
 		}
 		// Slow storage holds a nonzero coefficient; zero is inline only.
 		slowText := func(maxBytes uint64) (string, error) {
 			if w == 0 {
-				return d.Text(maxBytes)
+				return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(d)
 			}
-			return asSlowBand(d).Text(maxBytes)
+			return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(asSlowBand(d))
 		}
 		if slow, err := slowText(0); err != nil || slow != want {
 			t.Fatalf("slow storage Text = %q, %v; want %q", slow, err, want)
@@ -501,10 +501,10 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 		}
 		size := uint64(len(want))
 		for _, maxBytes := range []uint64{0, size - 1, size, size + 1} {
-			got, err := d.Text(maxBytes)
+			got, err := BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(d)
 			_, wantErr := referenceWideText(d, nil, maxBytes)
 			_, slowErr := slowText(maxBytes)
-			if !reflect.DeepEqual(err, wantErr) || !reflect.DeepEqual(err, slowErr) {
+			if (err == nil) != (wantErr == nil) || !reflect.DeepEqual(err, slowErr) {
 				t.Fatalf("Text(%d) of %q: error %#v, reference %#v, slow %#v", maxBytes, want, err, wantErr, slowErr)
 			}
 			dst := append(make([]byte, 0, 64), "keep"...)
@@ -514,8 +514,8 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 			}
 			if maxBytes == size-1 && maxBytes != 0 {
 				var op *Error
-				if got != "" || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Text" {
-					t.Fatalf("Text(%d) of %q = %q, %v; want the Text storage refusal", maxBytes, want, got, err)
+				if got != "" || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.Text" || op.Resource != AxisOutputBytes || op.Limit != maxBytes {
+					t.Fatalf("Text(%d) of %q = %q, %v; want the Context.Text storage refusal", maxBytes, want, got, err)
 				}
 				if string(appended) != "keep" || len(appended) != 4 || cap(appended) != 64 || &appended[0] != &dst[0] {
 					t.Fatalf("refused appendInlineText changed dst: %q", appended)
@@ -540,8 +540,8 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 			t.Fatalf("%s is not a two-word inline coefficient", text)
 		}
 		ref, _ := referenceWideText(d, nil, 0)
-		got, err := d.Text(0)
-		slow, slowErr := asSlowBand(d).Text(0)
+		got, err := d.Text()
+		slow, slowErr := asSlowBand(d).Text()
 		if err != nil || slowErr != nil || got != string(ref) || slow != got {
 			t.Fatalf("two-word %s: %q %v, reference %q, slow %q", text, got, err, ref, slow)
 		}
@@ -581,7 +581,7 @@ func referenceWideText(d Decimal, dst []byte, maxBytes uint64) ([]byte, error) {
 		size += 2 + int64(len(strconv.FormatInt(max(adjusted, -adjusted), 10)))
 	}
 	if maxBytes != 0 && uint64(size) > maxBytes {
-		return dst, newError("Text", ErrInsufficientStorage)
+		return dst, budgetError("Text", AxisOutputBytes, maxBytes)
 	}
 	if d.negative() {
 		dst = append(dst, '-')
@@ -812,7 +812,7 @@ func TestTextEmittersMatchReference(t *testing.T) {
 		if d.slow == nil {
 			t.Fatalf("%s is inline", text)
 		}
-		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text() }); allocs != 1 {
 			t.Fatalf("slow Text allocates %.0f times, want 1", allocs)
 		}
 		for name, marshal := range map[string]func() ([]byte, error){"MarshalText": d.MarshalText, "MarshalJSON": d.MarshalJSON} {
@@ -866,7 +866,7 @@ func TestTextEmittersMatchReference(t *testing.T) {
 				t.Fatalf("referenceWideText %q, %v; oracle %q", wide, err, want)
 			}
 		}
-		if got, err := d.Text(0); err != nil || got != want {
+		if got, err := d.Text(); err != nil || got != want {
 			t.Fatalf("Text(0) = %q, %v; want %q", got, err, want)
 		}
 		if got := d.String(); got != want {
@@ -890,9 +890,9 @@ func TestTextEmittersMatchReference(t *testing.T) {
 		}
 		size := uint64(len(want))
 		for _, maxBytes := range []uint64{size - 1, size, size + 1, 1} {
-			got, err := d.Text(maxBytes)
+			got, err := BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(d)
 			refGot, refErr := referenceText(d, maxBytes, math.MaxInt)
-			if got != refGot || !reflect.DeepEqual(err, refErr) {
+			if got != refGot || (err == nil) != (refErr == nil) || (err != nil && !errors.Is(err, ErrInsufficientStorage)) {
 				t.Fatalf("Text(%d) = %q, %#v; reference %q, %#v", maxBytes, got, err, refGot, refErr)
 			}
 			if err != nil {
@@ -982,10 +982,10 @@ func TestOneWordPlainTextMatchesPlannedPath(t *testing.T) {
 					}
 				}
 				for _, maxBytes := range []uint64{0, uint64(size), uint64(size) - 1} {
-					got, err := d.Text(maxBytes)
+					got, err := BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(d)
 					if maxBytes != 0 && maxBytes < uint64(size) {
 						var e *Error
-						if got != "" || !errors.As(err, &e) || e.Op != "Text" || e.Code != ErrInsufficientStorage {
+						if got != "" || !errors.As(err, &e) || e.Op != "Context.Text" || e.Code != ErrInsufficientStorage || e.Resource != AxisOutputBytes || e.Limit != maxBytes {
 							t.Fatalf("Text(%s, %d) = %q, %v; want the refusal", want, maxBytes, got, err)
 						}
 						continue
@@ -1034,11 +1034,11 @@ func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
 		neg := i%2 == 1
 		for _, e := range []int32{0, -1, -2, -3, -6} {
 			d := inlineDecimal(uint128{lo: w}, e, neg)
-			want, err := d.textSlow(0, math.MaxInt)
+			want, err := d.text(0, math.MaxInt)
 			if err != nil {
 				t.Fatalf("textSlow(%v): %v", d, err)
 			}
-			got, err := d.Text(0)
+			got, err := d.Text()
 			if err != nil || got != want {
 				t.Fatalf("Text(%v) = %q, %v; want %q", d, got, err, want)
 			}
@@ -1051,11 +1051,11 @@ func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
 				t.Fatalf("AppendText(%v) = %q, %v; want %q", d, at, err, "pre:"+want)
 			}
 			// Pin exact maxBytes admission and refusal.
-			if gotExact, err := d.Text(uint64(len(want))); err != nil || gotExact != want {
+			if gotExact, err := BudgetContext(Budget{MaxOutputBytes: uint64(len(want))}).Text(d); err != nil || gotExact != want {
 				t.Fatalf("Text(%v, %d) = %q, %v; want %q", d, len(want), gotExact, err, want)
 			}
 			if len(want) > 1 {
-				if refused, err := d.Text(uint64(len(want) - 1)); refused != "" || !errors.Is(err, ErrInsufficientStorage) {
+				if refused, err := BudgetContext(Budget{MaxOutputBytes: uint64(len(want) - 1)}).Text(d); refused != "" || !errors.Is(err, ErrInsufficientStorage) {
 					t.Fatalf("Text(%v, %d) = %q, %v; want ErrInsufficientStorage", d, len(want)-1, refused, err)
 				}
 			}

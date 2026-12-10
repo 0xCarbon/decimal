@@ -7,6 +7,8 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // Exact coefficient interchange: every form exchanges the constructed cohort,
@@ -30,11 +32,11 @@ func NewInt128(hi int64, lo uint64, exponent int32) Decimal {
 	return inlineDecimal(uint128{lo, high}, exponent, negative)
 }
 
-// CoefficientInt128 returns the coefficient as signed 128-bit
+// CoefficientInt128 returns d's coefficient as signed 128-bit
 // two's-complement words. ok is false, with zero words, exactly when the
 // coefficient lies outside [−2^127, 2^127−1]. The exponent is reported
-// separately by Exponent. It never allocates.
-func (d Decimal) CoefficientInt128() (hi int64, lo uint64, ok bool) {
+// separately by d.Exponent(). It never allocates.
+func CoefficientInt128(d Decimal) (hi int64, lo uint64, ok bool) {
 	if d.slow != nil {
 		// Published slow coefficients are at least 2^128 (the canonical
 		// band); the limbs decide rather than the band.
@@ -102,17 +104,14 @@ func (d *Decimal) Compose(form byte, negative bool, coefficient []byte, exponent
 	return d.compose(form, negative, coefficient, exponent, Budget{}, "Compose")
 }
 
-// ComposeWithBudget is Compose with the copied digit and work quotas of a
-// Budget, applied to the conservative envelope of the raw coefficient
-// length.
-func (d *Decimal) ComposeWithBudget(form byte, negative bool, coefficient []byte, exponent int32, budget Budget) error {
-	// As Compose: 1 to 16 bytes are the inline coefficient as they are,
-	// under a budget that admits their envelope.
-	if n := len(coefficient); d != nil && form == 0 && n >= 1 && n <= 16 && binaryInlineAdmitted(n, budget) {
-		*d = inlineDecimal(bigEndian128(coefficient), exponent, negative)
-		return nil
+// Compose constructs a Decimal from the database/sql decompose convention
+// under c's Budget (MaxInputDigits, MaxDigits, MaxAllocBytes, MaxWork).
+func (c Context) Compose(form byte, negative bool, coefficient []byte, exponent int32) (Decimal, error) {
+	var d Decimal
+	if err := d.compose(form, negative, coefficient, exponent, c.Budget(), "Context.Compose"); err != nil {
+		return Decimal{}, err
 	}
-	return d.compose(form, negative, coefficient, exponent, budget, "ComposeWithBudget")
+	return d, nil
 }
 
 func (d *Decimal) compose(form byte, negative bool, coefficient []byte, exponent int32, budget Budget, op string) error {
@@ -136,20 +135,17 @@ func (d *Decimal) compose(form byte, negative bool, coefficient []byte, exponent
 
 // NewTwosComplement constructs coefficient·10^exponent from a
 // two's-complement coefficient of any width with sign extension, in the
-// given byte order (binary.BigEndian as in Parquet, binary.LittleEndian as
-// in Arrow and storage lanes, or binary.NativeEndian). Empty input returns
-// ErrConversionSyntax; any other ByteOrder returns ErrInvalidOperation; an
-// input beyond the addressable window returns ErrInsufficientStorage. The
-// input is neither mutated nor retained.
+// given byte order (binary.BigEndian, binary.LittleEndian, or
+// binary.NativeEndian).
 func NewTwosComplement(b []byte, order binary.ByteOrder, exponent int32) (Decimal, error) {
 	return newTwosComplement(b, order, exponent, Budget{}, "NewTwosComplement")
 }
 
-// NewTwosComplementWithBudget is NewTwosComplement with the copied quotas
-// of a Budget, checked against the conservative envelope
-// of the raw input length before any conversion.
-func NewTwosComplementWithBudget(b []byte, order binary.ByteOrder, exponent int32, budget Budget) (Decimal, error) {
-	return newTwosComplement(b, order, exponent, budget, "NewTwosComplementWithBudget")
+// NewTwosComplement constructs coefficient·10^exponent from a two's-complement
+// byte slice under c's Budget (MaxInputDigits, MaxDigits, MaxAllocBytes,
+// MaxWork).
+func (c Context) NewTwosComplement(b []byte, order binary.ByteOrder, exponent int32) (Decimal, error) {
+	return newTwosComplement(b, order, exponent, c.Budget(), "Context.NewTwosComplement")
 }
 
 func newTwosComplement(b []byte, order binary.ByteOrder, exponent int32, budget Budget, op string) (Decimal, error) {
@@ -193,31 +189,21 @@ func (r binaryReader) at(i int) byte {
 }
 
 // fromBinary converts a two's-complement (signed) or unsigned magnitude
-// coefficient. Admission uses the raw length; sizing uses the length after
-// sign-padding bytes are skipped.
+// coefficient. Inputs of at most 16 bytes run on the 0-alloc inline fast path
+// whenever physical digit and fast-path work (1) caps admit them.
 func fromBinary(b []byte, little, signed, negativeFlag bool, exponent int32, budget Budget, op string) (Decimal, error) {
-	// At most 16 bytes fit the inline coefficient and every target's address
-	// window: an unbudgeted conversion has nothing to plan or strip, and a
-	// budgeted one only the envelope of its raw length to admit, as the
-	// general conversion admits it before it strips the sign padding.
-	if len(b) <= 16 && (budget.MaxInputDigits|budget.MaxDigits|budget.MaxWork == 0 || binaryInlineAdmitted(len(b), budget)) {
-		return inlineBinary(b, little, signed, negativeFlag, exponent), nil
+	if len(b) <= 16 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		d := inlineBinary(b, little, signed, negativeFlag, exponent)
+		digits := d.CoefficientDigits()
+		if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+			return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+		}
+		if budget.MaxDigits != 0 && digits > budget.MaxDigits {
+			return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+		}
+		return d, nil
 	}
 	return fromBinaryGeneral(b, little, signed, negativeFlag, exponent, budget, op)
-}
-
-// binaryInlineAdmitted reports whether budget admits the general
-// conversion of n ≤ 16 raw bytes: by the envelope of 16 bytes, which bounds
-// every such length's, or else by the envelope of n bytes, its digit bound
-// against both digit caps and its work bound.
-//
-//go:noinline
-func binaryInlineAdmitted(n int, budget Budget) bool {
-	if budgetAdmitsConversion(&budget, inlineBinaryDigits, inlineBinaryWork) {
-		return true
-	}
-	u, w, ok := binaryEnvelope(uint64(n) * 8)
-	return ok && admitted(budget.MaxInputDigits, u, true) && admitted(budget.MaxDigits, u, true) && admitted(budget.MaxWork, w, true)
 }
 
 // fromBinaryGeneral is the general conversion: it owns every refusal and
@@ -237,9 +223,23 @@ func fromBinaryGeneral(b []byte, little, signed, negativeFlag bool, exponent int
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
 	u, w, ok := binaryEnvelope(rawBits)
-	if !ok || !admitted(budget.MaxInputDigits, u, true) || !admitted(budget.MaxDigits, u, true) ||
-		!admitted(budget.MaxWork, w, true) || !binaryAdmitted(uint64(len(b)), u) {
+	if !ok {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
+	}
+	if budget.MaxInputDigits != 0 && u > budget.MaxInputDigits {
+		return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+	}
+	if budget.MaxDigits != 0 && u > budget.MaxDigits {
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+	}
+	if budget.MaxWork != 0 && w > budget.MaxWork {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
+	}
+	if !binaryAdmitted(uint64(len(b)), u) {
+		return Decimal{}, newError(op, ErrInsufficientStorage)
+	}
+	if err := publishAllocCheck(budgetArith(budget), u, 1+(u-1)/9, op); err != nil {
+		return Decimal{}, err
 	}
 	start := 0
 	for start < len(b) && r.at(start) == pad {
@@ -514,41 +514,40 @@ func binaryEnvelope(n uint64) (u, w uint64, ok bool) {
 // binaryAdmitted checks the combined live bytes of the caller's source and
 // the planned coefficient against the target's address window.
 func binaryAdmitted(sourceBytes, digits uint64) bool {
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	maxAddress := runtimeBigIntTarget.maxAddressBytes
-	if maxObject == 0 {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 {
 		return false
 	}
 	limbs := 1 + (digits-1)/9
 	if limbs > uint64(math.MaxInt)/4 {
 		return false
 	}
-	result, ok := bigIntRoundObject(limbs*4 + 64)
-	if !ok || result > maxObject {
+	result, ok := tariff.RoundPage(limbs*4 + 64)
+	if !ok || result > rt.MaxObjectBytes {
 		return false
 	}
-	source, ok := bigIntRoundObject(sourceBytes)
+	source, ok := tariff.RoundPage(sourceBytes)
 	if !ok {
 		return false
 	}
 	total, ok := arithmeticAdd(result, source)
-	return ok && total <= maxAddress
+	return ok && total <= rt.MaxAddressBytes
 }
 
-// AppendTwosComplement appends the coefficient (not the value; the exponent
+// AppendTwosComplement appends d's coefficient (not the value; the exponent
 // is separate) as exactly width sign-extended two's-complement bytes in the
 // given byte order. width < 1 or an unknown order returns
 // ErrInvalidOperation; a width beyond the addressable window returns
 // ErrInsufficientStorage; a coefficient outside [−2^(8w−1), 2^(8w−1)−1]
 // returns ErrIntegerRange. dst is returned unchanged on every error.
-func (d Decimal) AppendTwosComplement(dst []byte, width int, order binary.ByteOrder) ([]byte, error) {
+func AppendTwosComplement(dst []byte, d Decimal, width int, order binary.ByteOrder) ([]byte, error) {
 	const op = "AppendTwosComplement"
 	little, ok := byteOrderLittle(order)
 	if !ok || width < 1 {
 		return dst, newError(op, ErrInvalidOperation)
 	}
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	if maxObject == 0 || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > maxObject {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > rt.MaxObjectBytes {
 		return dst, newError(op, ErrInsufficientStorage)
 	}
 	if d.slow == nil {

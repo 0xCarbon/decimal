@@ -18,7 +18,7 @@ import (
 func ExampleDecimal_mapKeys() {
 	entries := make(map[string]int)
 	for i, value := range []decimal.Decimal{decimal.MustParse("1.2300"), decimal.MustParse("1.23")} {
-		key, err := value.Reduce().Text(0)
+		key, err := value.Reduce().Text()
 		if err != nil {
 			panic(err) // handle refusal before inserting or querying a key
 		}
@@ -124,24 +124,24 @@ func ExampleRoundingMode_monetary() {
 	// -2.15
 }
 
-func ExampleDecimal_AddWithContext() {
-	ctx := decimal.Decimal64Context() // 16 digits, TiesToEven
+func ExampleContext_Add() {
+	ctx := decimal.Decimal64() // 16 digits, TiesToEven
 	third := decimal.MustParse("0.3333333333333333")
-	sum, conditions, err := third.AddWithContext(decimal.MustParse("0.00000000000000005"), ctx)
+	sum, conditions, err := ctx.Add(third, decimal.MustParse("0.00000000000000005"))
 	fmt.Println(sum, conditions, err)
 
 	trapping, _ := ctx.WithTraps(decimal.Inexact)
-	_, _, err = third.AddWithContext(decimal.MustParse("0.00000000000000005"), trapping)
+	_, _, err = trapping.Add(third, decimal.MustParse("0.00000000000000005"))
 	fmt.Println(err, errors.Is(err, decimal.ErrInexact))
 	// Output:
 	// 0.3333333333333334 Inexact|Rounded|Increased <nil>
-	// decimal: AddWithContext: condition Inexact true
+	// decimal: Context.Add: condition Inexact true
 }
 
 func ExampleDecimal_Fixed() {
 	d := decimal.MustParse("-1234.5678")
-	fixed, _ := d.Fixed(2)
-	scientific, _ := d.Scientific(3)
+	fixed, _ := d.Fixed(2, decimal.TiesToEven)
+	scientific, _ := d.Scientific(3, decimal.TiesToEven)
 	engineering, _ := decimal.MustParse("12345").Engineering()
 	fmt.Println(fixed, scientific, engineering)
 	fmt.Printf("%v|%.1f|%.2e|%12s|\n", d, d, d, d)
@@ -164,9 +164,9 @@ func ExampleDecimal_MarshalJSON() {
 }
 
 func ExampleParseToExponent() {
-	price, conditions, _ := decimal.ParseToExponent("19.995", -2, decimal.TiesToEven)
+	price, conditions, _ := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}), "19.995", -2)
 	fmt.Println(price, conditions)
-	tiny, _, _ := decimal.ParseToExponent([]byte("1e-99999999999"), -2, decimal.TowardPositiveInfinity)
+	tiny, _, _ := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardPositiveInfinity}), []byte("1e-99999999999"), -2)
 	fmt.Println(tiny)
 	_, err := decimal.Parse("1e-99999999999")
 	fmt.Println(errors.Is(err, decimal.ErrExponentRange))
@@ -176,10 +176,10 @@ func ExampleParseToExponent() {
 	// true
 }
 
-func ExampleDecimal_DivToExponent() {
+func ExampleContext_DivToExponent() {
 	total := decimal.MustParse("100.00")
 	count := decimal.FromInt64(3)
-	avg, conditions, _ := total.DivToExponent(count, -6, decimal.TiesToEven)
+	avg, conditions, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).DivToExponent(total, count, -6)
 	fmt.Println(avg, conditions)
 	_, err := total.Div(count)
 	fmt.Println(errors.Is(err, decimal.ErrInexact))
@@ -194,20 +194,20 @@ func ExampleDecimal_Rem() {
 	r, _ := x.Rem(y)
 	near, _ := x.RemNear(y)
 	fmt.Println(q, r, near)
-	p2, _ := decimal.NewContext(2, decimal.TiesToEven, nil, 0)
-	_, _, err := decimal.MustParse("1234").RemWithContext(y, p2)
+	p2, _ := decimal.NewContext(decimal.ContextConfig{Precision: 2, Rounding: decimal.TiesToEven, Guards: nil, Traps: 0})
+	_, _, err := p2.Rem(decimal.MustParse("1234"), y)
 	fmt.Println(errors.Is(err, decimal.ErrDivisionImpossible))
 	// Output:
 	// 3 1.5 -1.5
 	// true
 }
 
-func ExampleFromRatWithContext() {
+func ExampleContext_FromRat() {
 	third := big.NewRat(1, 3)
-	down, _ := decimal.NewContext(7, decimal.TowardNegativeInfinity, nil, 0)
-	up, _ := decimal.NewContext(7, decimal.TowardPositiveInfinity, nil, 0)
-	lo, lc, _ := decimal.FromRatWithContext(third, down)
-	hi, hc, _ := decimal.FromRatWithContext(third, up)
+	down, _ := decimal.NewContext(decimal.ContextConfig{Precision: 7, Rounding: decimal.TowardNegativeInfinity, Guards: nil, Traps: 0})
+	up, _ := decimal.NewContext(decimal.ContextConfig{Precision: 7, Rounding: decimal.TowardPositiveInfinity, Guards: nil, Traps: 0})
+	lo, lc, _ := down.FromRat(third)
+	hi, hc, _ := up.FromRat(third)
 	fmt.Println(lo, lc, hi, hc)
 	_, err := decimal.FromRat(third)
 	fmt.Println(errors.Is(err, decimal.ErrInexact))
@@ -220,16 +220,16 @@ func ExampleFromRatWithContext() {
 	// 0.075 3/40
 }
 
-func ExampleDecimal_Float64Rounded() {
+func ExampleContext_Float64() {
 	d := decimal.MustParse("0.1")
-	lo, lc, _ := d.Float64Rounded(decimal.TowardNegativeInfinity)
-	hi, hc, _ := d.Float64Rounded(decimal.TowardPositiveInfinity)
+	lo, lc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardNegativeInfinity}).Float64(d)
+	hi, hc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardPositiveInfinity}).Float64(d)
 	fmt.Println(lo, lc)
 	fmt.Println(hi, hc)
-	cmp, _ := d.CompareFloat64(0.1)
+	cmp, _ := decimal.CompareFloat64(d, 0.1)
 	fmt.Println(cmp)
 	exact, _ := decimal.FromFloat64Exact(0.1)
-	cast, _, _ := decimal.FromFloat64ToExponent(2.675, -2, decimal.TiesToEven)
+	cast, _, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).FromFloat64ToExponent(2.675, -2)
 	fmt.Println(exact, cast)
 	// Output:
 	// 0.09999999999999999 Inexact|Rounded|Decreased
@@ -260,7 +260,7 @@ func ExampleNewTwosComplement() {
 	lane := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x2e}
 	d, _ := decimal.NewTwosComplement(lane, binary.BigEndian, -2)
 	fmt.Println(d)
-	out, _ := d.AppendTwosComplement(nil, 4, binary.LittleEndian)
+	out, _ := decimal.AppendTwosComplement(nil, d, 4, binary.LittleEndian)
 	fmt.Printf("% x\n", out)
 	// Output:
 	// -12.34
@@ -354,12 +354,12 @@ func ExampleNullDecimal_driverDecimal() {
 // so one call rounds to the scale and refuses a value that needs more digits.
 func ExampleContext_sqlDecimal() {
 	// NUMERIC(5,2): five digits, two after the point, ties away from zero.
-	column, err := decimal.NewContext(5, decimal.TiesAwayFromZero, nil, 0)
+	column, err := decimal.NewContext(decimal.ContextConfig{Precision: 5, Rounding: decimal.TiesAwayFromZero, Guards: nil, Traps: 0})
 	if err != nil {
 		panic(err)
 	}
 	for _, text := range []string{"123.456", "7", "-0.005", "999.995", "1234.5"} {
-		stored, conditions, err := decimal.MustParse(text).QuantizeWithContext(-2, column)
+		stored, conditions, err := column.Quantize(decimal.MustParse(text), -2)
 		if err != nil {
 			fmt.Println(text, "->", err, errors.Is(err, decimal.ErrInvalidOperation))
 			continue
@@ -370,23 +370,23 @@ func ExampleContext_sqlDecimal() {
 	// Arithmetic is exact; the assignment rounds once.
 	price, quantity := decimal.MustParse("19.99"), decimal.MustParse("0.333")
 	line, _ := price.Mul(quantity) // exact: 6.65667
-	stored, conditions, _ := line.QuantizeWithContext(-2, column)
+	stored, conditions, _ := column.Quantize(line, -2)
 	fmt.Println(line, "->", stored, conditions)
 
 	// A quotient at MySQL's division scale (the dividend's scale 2 plus
 	// div_precision_increment 4), then assigned to the column: two roundings,
 	// as the engine performs them.
 	sum, _ := decimal.Sum(decimal.MustParse("10.00"), decimal.MustParse("20.00"), decimal.MustParse("20.00"))
-	quotient, conditions, _ := sum.DivToExponent(decimal.FromInt64(3), -2-4, decimal.TiesAwayFromZero)
+	quotient, conditions, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesAwayFromZero}).DivToExponent(sum, decimal.FromInt64(3), -2-4)
 	fmt.Println(sum, "/ 3 ->", quotient, conditions)
-	stored, conditions, _ = quotient.QuantizeWithContext(-2, column)
+	stored, conditions, _ = column.Quantize(quotient, -2)
 	fmt.Println(quotient, "->", stored, conditions)
 	// Output:
 	// 123.456 -> 123.46 Inexact|Rounded|Increased
 	// 7 -> 7.00 0
 	// -0.005 -> -0.01 Inexact|Rounded|Decreased
-	// 999.995 -> decimal: QuantizeWithContext: invalid operation true
-	// 1234.5 -> decimal: QuantizeWithContext: invalid operation true
+	// 999.995 -> decimal: Context.Quantize: invalid operation true
+	// 1234.5 -> decimal: Context.Quantize: invalid operation true
 	// 6.65667 -> 6.66 Inexact|Rounded|Increased
 	// 50.00 / 3 -> 16.666667 Inexact|Rounded|Increased
 	// 16.666667 -> 16.67 Inexact|Rounded|Increased
@@ -454,7 +454,7 @@ func ExampleNew_minorUnits() {
 	n, err := cents.Int64()
 	fmt.Println(price, total, n, err)
 
-	third, _, _ := total.DivToExponent(decimal.FromInt64(7), -4, decimal.TiesToEven) // 8.5671
+	third, _, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).DivToExponent(total, decimal.FromInt64(7), -4) // 8.5671
 	scaled, _ := third.Mul(decimal.FromInt64(100))
 	_, err = scaled.Int64() // 856.7100 is not integral
 	fmt.Println(third, errors.Is(err, decimal.ErrNonIntegral))

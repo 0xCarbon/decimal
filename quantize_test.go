@@ -123,7 +123,7 @@ func TestQuantizeOneWordPublicMatchesOracle(t *testing.T) {
 				want, sign, events, refused := quantizeWordOracle(f.coefficient, f.exponent, f.target, negative, mode)
 				ctx := Context{rounding: mode}
 				budget := Budget{MaxWork: math.MaxUint64, MaxDigits: math.MaxUint64}
-				general, generalEvents, generalErr := d.QuantizeWithContext(f.target, ctx.WithBudget(budget))
+				general, generalEvents, generalErr := ctx.WithBudget(budget).Quantize(d, f.target)
 				check := func(op string, got Decimal, gotEvents Conditions, err error) {
 					t.Helper()
 					if refused {
@@ -137,14 +137,14 @@ func TestQuantizeOneWordPublicMatchesOracle(t *testing.T) {
 						t.Fatalf("%s differs from admitted budgeted general path", op)
 					}
 				}
-				check("QuantizeWithContext", general, generalEvents, generalErr)
+				check("Context.Quantize", general, generalEvents, generalErr)
 				got, gotEvents, err := d.Quantize(f.target, mode)
 				check("Quantize", got, gotEvents, err)
-				got, gotEvents, err = d.QuantizeWithContext(f.target, ctx)
-				check("QuantizeWithContext", got, gotEvents, err)
+				got, gotEvents, err = ctx.Quantize(d, f.target)
+				check("Context.Quantize", got, gotEvents, err)
 				if f.target == 0 {
-					got, gotEvents, err = d.RoundToIntegral(mode)
-					check("RoundToIntegral", got, gotEvents, err)
+					got, gotEvents, err = (Context{rounding: mode}).RoundToIntegral(d)
+					check("Context.RoundToIntegral", got, gotEvents, err)
 				}
 				if d.isZero() {
 					counts.zero++
@@ -189,35 +189,35 @@ func TestQuantizeOneWordBudgetAndAllocation(t *testing.T) {
 		{"999995E-3", -2, 6, 12}, {"120E-2", -1, 2, 5},
 		{"123E-2", -4, 5, 5}, {"12345E-2", -2, 5, 1},
 	} {
-		d := MustParse(tc.text)
+		d := asSlowBand(MustParse(tc.text))
 		for _, budget := range []Budget{{MaxWork: tc.work - 1}, {MaxDigits: tc.digits - 1}, {MaxDigits: tc.digits, MaxWork: tc.work}, {MaxDigits: tc.digits}, {MaxWork: tc.work}} {
-			got, events, err := d.QuantizeWithContext(tc.target, Context{}.WithBudget(budget))
+			got, events, err := (Context{}.WithBudget(budget)).Quantize(d, tc.target)
 			if budget == (Budget{}) || budget.MaxWork == tc.work || budget.MaxDigits == tc.digits && budget.MaxWork == 0 {
 				quantizeAssertOracle(t, d, tc.target, TiesToEven, got, events, err)
 			} else {
-				quantizeAbort(t, got, events, err, "QuantizeWithContext", ErrInsufficientStorage)
+				quantizeAbort(t, got, events, err, "Context.Quantize", ErrInsufficientStorage)
 			}
 		}
 	}
 	input := MustParse("-9.99")
 	for _, ctx := range []Context{
-		{precision: 2}, {precision: 3, guarded: true, guards: ExponentGuards{Emin: -2, Emax: -1}},
+		{precision: 2}, {precision: 3, emin: -2, emax: -1, flags: contextGuarded},
 		{traps: Inexact | Rounded}, {rounding: Exact},
 	} {
-		got, events, err := input.QuantizeWithContext(-1, ctx)
-		want, wantEvents, wantErr := input.quantizeLimbs(-1, ctx, limits{MaxWork: math.MaxUint64}, "QuantizeWithContext")
+		got, events, err := ctx.Quantize(input, -1)
+		want, wantEvents, wantErr := input.quantizeLimbs(-1, ctx, limits{MaxWork: math.MaxUint64}, "Context.Quantize")
 		if !sameRepresentation(got, want) || events != wantEvents || (err == nil) != (wantErr == nil) || err != nil && err.Error() != wantErr.Error() {
 			t.Fatalf("excluded context %+v changed result, conditions or error: %s %v %v; general %s %v %v", ctx, got, events, err, want, wantEvents, wantErr)
 		}
 	}
 	for _, value := range []Decimal{New(0, math.MinInt32), New(1, math.MaxInt32)} {
-		got, events, err := value.QuantizeWithContext(math.MinInt32, Context{}.WithBudget(Budget{MaxWork: 1, MaxDigits: 1}))
+		got, events, err := (Context{}.WithBudget(Budget{MaxWork: 1, MaxDigits: 1})).Quantize(value, math.MinInt32)
 		if value.isZero() {
 			if err != nil || events != 0 || !got.isZero() || got.exponent() != math.MinInt32 || got.negative() || !got.validRepresentation() {
 				t.Fatal("budgeted zero cohort changed")
 			}
 		} else {
-			quantizeAbort(t, got, events, err, "QuantizeWithContext", ErrInsufficientStorage)
+			quantizeAbort(t, got, events, err, "Context.Quantize", ErrInsufficientStorage)
 		}
 	}
 	for mode := TiesToEven; mode <= Exact; mode++ {
@@ -233,7 +233,7 @@ func TestQuantizeOneWordBudgetAndAllocation(t *testing.T) {
 			}
 			call := func() (Decimal, Conditions, error) {
 				if integral {
-					return d.RoundToIntegral(mode)
+					return (Context{rounding: mode}).RoundToIntegral(d)
 				}
 				return d.Quantize(target, mode)
 			}
@@ -259,12 +259,12 @@ func TestQuantizeEntryPointsAgree(t *testing.T) {
 	if err != nil || got.coefficientDigits() != "124" || got.exponent() != -2 || conditions != Inexact|Rounded|Decreased {
 		t.Errorf("direct tie: coefficient %s exponent %d conditions %v error %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
-	got, conditions, err = MustParse("2.5").RoundToIntegral(TowardZero)
+	got, conditions, err = (Context{rounding: TowardZero}).RoundToIntegral(MustParse("2.5"))
 	if err != nil || got.coefficientDigits() != "2" || got.exponent() != 0 || conditions != Inexact|Rounded|Decreased {
 		t.Errorf("integral: coefficient %s exponent %d conditions %v error %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
 	ctx := Context{}
-	got, conditions, err = MustParse("12E+2").QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 6, MaxWork: 5}))
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 6, MaxWork: 5}).Quantize(asSlowBand(MustParse("12E+2")), -2)
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) {
 		t.Errorf("growth work cap: result %+v conditions %v error %v", got, conditions, err)
 	}
@@ -297,19 +297,21 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 	}{
 		{"direct Quantize growth", value, -2, func() (Decimal, Conditions, error) { return value.Quantize(-2, TiesToEven) }},
 		{"budgeted Quantize growth", value, -2, func() (Decimal, Conditions, error) {
-			return copyValue.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 46}))
+			return ctx.WithBudget(Budget{MaxDigits: 46}).Quantize(copyValue, -2)
 		}},
 		{"direct Quantize shrink", value, 0, func() (Decimal, Conditions, error) { return value.Quantize(0, TiesToEven) }},
 		{"budgeted Quantize shrink", value, 0, func() (Decimal, Conditions, error) {
-			return copyValue.QuantizeWithContext(0, ctx.WithBudget(Budget{MaxDigits: 45}))
+			return ctx.WithBudget(Budget{MaxDigits: 45}).Quantize(copyValue, 0)
 		}},
-		{"direct integral shrink", value, 0, func() (Decimal, Conditions, error) { return value.RoundToIntegral(TiesToEven) }},
+		{"direct integral shrink", value, 0, func() (Decimal, Conditions, error) { return (Context{rounding: TiesToEven}).RoundToIntegral(value) }},
 		{"budgeted integral shrink", value, 0, func() (Decimal, Conditions, error) {
-			return copyValue.RoundToIntegralWithContext(ctx.WithBudget(Budget{MaxDigits: 45}))
+			return ctx.WithBudget(Budget{MaxDigits: 45}).RoundToIntegral(copyValue)
 		}},
-		{"direct integral growth", integralGrowth, 0, func() (Decimal, Conditions, error) { return integralGrowth.RoundToIntegral(TiesToEven) }},
+		{"direct integral growth", integralGrowth, 0, func() (Decimal, Conditions, error) {
+			return (Context{rounding: TiesToEven}).RoundToIntegral(integralGrowth)
+		}},
 		{"budgeted integral growth", integralGrowth, 0, func() (Decimal, Conditions, error) {
-			return copyGrowth.RoundToIntegralWithContext(ctx.WithBudget(Budget{MaxDigits: 46}))
+			return ctx.WithBudget(Budget{MaxDigits: 46}).RoundToIntegral(copyGrowth)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,13 +327,13 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 		call func() (Decimal, Conditions, error)
 	}{
 		{"Quantize refusal", func() (Decimal, Conditions, error) {
-			return copyValue.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 1}))
+			return ctx.WithBudget(Budget{MaxDigits: 1}).Quantize(copyValue, -2)
 		}},
 		{"integral shrink refusal", func() (Decimal, Conditions, error) {
-			return copyValue.RoundToIntegralWithContext(ctx.WithBudget(Budget{MaxDigits: 1}))
+			return ctx.WithBudget(Budget{MaxDigits: 1}).RoundToIntegral(copyValue)
 		}},
 		{"integral growth refusal", func() (Decimal, Conditions, error) {
-			return copyGrowth.RoundToIntegralWithContext(ctx.WithBudget(Budget{MaxDigits: 1}))
+			return ctx.WithBudget(Budget{MaxDigits: 1}).RoundToIntegral(copyGrowth)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -364,23 +366,25 @@ func TestQuantizeAndIntegralLeaveContextUnchanged(t *testing.T) {
 		limitOp    string
 	}{
 		{"Quantize", func() (Decimal, Conditions, error) { return MustParse("1.245").Quantize(-2, TiesToEven) },
-			func() (Decimal, Conditions, error) { return MustParse("1.245").QuantizeWithContext(-2, ctx) },
+			func() (Decimal, Conditions, error) { return ctx.Quantize(MustParse("1.245"), -2) },
 			func() (Decimal, Conditions, error) {
-				return MustParse("1.245").QuantizeWithContext(-2, ctx.WithBudget(Budget{}))
+				return ctx.WithBudget(Budget{}).Quantize(MustParse("1.245"), -2)
 			},
 			func() (Decimal, Conditions, error) {
-				return MustParse("1.245").QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxWork: 3}))
+				return ctx.WithBudget(Budget{MaxWork: 3}).Quantize(asSlowBand(MustParse("1.245")), -2)
 			},
-			"124", "125", -2, "QuantizeWithContext"},
-		{"RoundToIntegral", func() (Decimal, Conditions, error) { return MustParse("2.5").RoundToIntegral(TiesToEven) },
-			func() (Decimal, Conditions, error) { return MustParse("2.5").RoundToIntegralWithContext(ctx) },
+			"124", "125", -2, "Context.Quantize"},
+		{"RoundToIntegral", func() (Decimal, Conditions, error) {
+			return (Context{rounding: TiesToEven}).RoundToIntegral(MustParse("2.5"))
+		},
+			func() (Decimal, Conditions, error) { return ctx.RoundToIntegral(MustParse("2.5")) },
 			func() (Decimal, Conditions, error) {
-				return MustParse("2.5").RoundToIntegralWithContext(ctx.WithBudget(Budget{}))
+				return ctx.WithBudget(Budget{}).RoundToIntegral(MustParse("2.5"))
 			},
 			func() (Decimal, Conditions, error) {
-				return MustParse("2.5").RoundToIntegralWithContext(ctx.WithBudget(Budget{MaxWork: 1}))
+				return ctx.WithBudget(Budget{MaxWork: 1}).RoundToIntegral(asSlowBand(MustParse("2.5")))
 			},
-			"2", "3", 0, "RoundToIntegralWithContext"},
+			"2", "3", 0, "Context.RoundToIntegral"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkDirect := func() {
@@ -399,12 +403,12 @@ func TestQuantizeAndIntegralLeaveContextUnchanged(t *testing.T) {
 				}
 			}
 			checkDirect()
-			checkContext(tc.short, tc.name+"WithContext")
+			checkContext(tc.short, tc.limitOp)
 			got, conditions, err := tc.limited()
 			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, tc.limitOp)
 			checkContext(tc.zeroBudget, tc.limitOp)
 			checkDirect()
-			checkContext(tc.short, tc.name+"WithContext")
+			checkContext(tc.short, tc.limitOp)
 		})
 	}
 	if ctx != before {
@@ -415,19 +419,19 @@ func TestQuantizeAndIntegralLeaveContextUnchanged(t *testing.T) {
 func TestRoundToIntegralGuardFitAndNoUnderflow(t *testing.T) {
 	t.Parallel()
 	excluded := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 5}, Underflow)
-	got, conditions, err := One().RoundToIntegralWithContext(excluded)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
+	got, conditions, err := excluded.RoundToIntegral(One())
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.RoundToIntegral")
 	tooSmall := quantizeTestContext(t, 1, TiesToEven, nil, Underflow)
-	got, conditions, err = MustParse("9.9").RoundToIntegralWithContext(tooSmall)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
+	got, conditions, err = tooSmall.RoundToIntegral(MustParse("9.9"))
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.RoundToIntegral")
 	guarded := quantizeTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: 2, Emax: 3}, Underflow)
 	input := MustParse("1.4")
 	for _, tc := range []struct {
 		name string
 		call func() (Decimal, Conditions, error)
 	}{
-		{"Quantize", func() (Decimal, Conditions, error) { return input.QuantizeWithContext(0, guarded) }},
-		{"RoundToIntegral", func() (Decimal, Conditions, error) { return input.RoundToIntegralWithContext(guarded) }},
+		{"Quantize", func() (Decimal, Conditions, error) { return guarded.Quantize(input, 0) }},
+		{"RoundToIntegral", func() (Decimal, Conditions, error) { return guarded.RoundToIntegral(input) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, conditions, err := tc.call()
@@ -446,7 +450,9 @@ func TestQuantizeAndIntegralExactRefusal(t *testing.T) {
 		op   string
 	}{
 		{"Quantize", func() (Decimal, Conditions, error) { return MustParse("1.234").Quantize(-2, Exact) }, "Quantize"},
-		{"RoundToIntegral", func() (Decimal, Conditions, error) { return MustParse("2.5").RoundToIntegral(Exact) }, "RoundToIntegral"},
+		{"RoundToIntegral", func() (Decimal, Conditions, error) {
+			return (Context{rounding: Exact}).RoundToIntegral(MustParse("2.5"))
+		}, "Context.RoundToIntegral"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, conditions, err := tc.call()
@@ -457,7 +463,7 @@ func TestQuantizeAndIntegralExactRefusal(t *testing.T) {
 
 func quantizeTestContext(t *testing.T, precision uint32, mode RoundingMode, guards *ExponentGuards, traps Conditions) Context {
 	t.Helper()
-	ctx, err := NewContext(precision, mode, guards, traps)
+	ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: mode, Guards: guards, Traps: traps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,19 +505,19 @@ func TestQuantizeFormsAgree(t *testing.T) {
 	input := MustParse("1.245")
 	for _, call := range []func() (Decimal, Conditions, error){
 		func() (Decimal, Conditions, error) { return input.Quantize(-2, TiesToEven) },
-		func() (Decimal, Conditions, error) { return input.QuantizeWithContext(-2, ctx) },
+		func() (Decimal, Conditions, error) { return ctx.Quantize(input, -2) },
 		func() (Decimal, Conditions, error) {
-			return input.QuantizeWithContext(-2, ctx.WithBudget(Budget{}))
+			return ctx.WithBudget(Budget{}).Quantize(input, -2)
 		},
 	} {
 		got, conditions, err := call()
 		quantizeAssertOracle(t, input, -2, TiesToEven, got, conditions, err)
 	}
 	for _, call := range []func() (Decimal, Conditions, error){
-		func() (Decimal, Conditions, error) { return input.RoundToIntegral(TiesToEven) },
-		func() (Decimal, Conditions, error) { return input.RoundToIntegralWithContext(ctx) },
+		func() (Decimal, Conditions, error) { return (Context{rounding: TiesToEven}).RoundToIntegral(input) },
+		func() (Decimal, Conditions, error) { return ctx.RoundToIntegral(input) },
 		func() (Decimal, Conditions, error) {
-			return input.RoundToIntegralWithContext(ctx.WithBudget(Budget{}))
+			return ctx.WithBudget(Budget{}).RoundToIntegral(input)
 		},
 	} {
 		got, conditions, err := call()
@@ -522,7 +528,9 @@ func TestQuantizeFormsAgree(t *testing.T) {
 		call func() (Decimal, Conditions, error)
 	}{
 		{"Quantize", func() (Decimal, Conditions, error) { return input.Quantize(-2, RoundingMode(255)) }},
-		{"RoundToIntegral", func() (Decimal, Conditions, error) { return input.RoundToIntegral(RoundingMode(255)) }},
+		{"Context.RoundToIntegral", func() (Decimal, Conditions, error) {
+			return (Context{rounding: RoundingMode(255)}).RoundToIntegral(input)
+		}},
 	} {
 		got, conditions, err := tc.call()
 		quantizeCheckAbort(t, got, conditions, err, ErrInvalidContext, tc.op)
@@ -532,9 +540,9 @@ func TestQuantizeFormsAgree(t *testing.T) {
 		op   string
 		call func() (Decimal, Conditions, error)
 	}{
-		{"RoundToIntegralWithContext", func() (Decimal, Conditions, error) { return MustParse("2.5").RoundToIntegralWithContext(trapping) }},
-		{"RoundToIntegralWithContext", func() (Decimal, Conditions, error) {
-			return MustParse("2.5").RoundToIntegralWithContext(trapping.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}))
+		{"Context.RoundToIntegral", func() (Decimal, Conditions, error) { return trapping.RoundToIntegral(MustParse("2.5")) }},
+		{"Context.RoundToIntegral", func() (Decimal, Conditions, error) {
+			return trapping.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}).RoundToIntegral(MustParse("2.5"))
 		}},
 	} {
 		got, conditions, err := tc.call()
@@ -543,8 +551,8 @@ func TestQuantizeFormsAgree(t *testing.T) {
 			t.Fatalf("%s trap: %s e%d conditions%v err%v", tc.op, got.coefficientDigits(), got.exponent(), conditions, err)
 		}
 	}
-	got, conditions, err := MustParse("2.5").RoundToIntegral(Exact)
-	quantizeCheckAbort(t, got, conditions, err, ErrInexact, "RoundToIntegral")
+	got, conditions, err := (Context{rounding: Exact}).RoundToIntegral(MustParse("2.5"))
+	quantizeCheckAbort(t, got, conditions, err, ErrInexact, "Context.RoundToIntegral")
 }
 
 func TestQuantizeExactZeroOnly(t *testing.T) {
@@ -603,7 +611,7 @@ func TestQuantizeFullDiscardDigitBoundary(t *testing.T) {
 func TestQuantizeCandidateFit(t *testing.T) {
 	t.Parallel()
 	toward := quantizeTestContext(t, 2, TowardZero, nil, 0)
-	got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, toward)
+	got, conditions, err := toward.Quantize(MustParse("9.99"), -1)
 	if err != nil || got.coefficientDigits() != "99" || got.exponent() != -1 || conditions != Inexact|Rounded|Decreased {
 		t.Fatalf("valid target fit: %s e%d %v %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
@@ -616,18 +624,18 @@ func TestQuantizeCandidateFit(t *testing.T) {
 		{"both", quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: -1, Emax: 0}, 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, tc.ctx)
-			quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+			got, conditions, err := tc.ctx.Quantize(MustParse("9.99"), -1)
+			quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 		})
 	}
 	ctx := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 5}, 0)
-	got, conditions, err = One().RoundToIntegralWithContext(ctx)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
+	got, conditions, err = ctx.RoundToIntegral(One())
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.RoundToIntegral")
 	ctx = quantizeTestContext(t, 1, TiesToEven, nil, 0)
-	got, conditions, err = MustParse("9.9").RoundToIntegralWithContext(ctx)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
+	got, conditions, err = ctx.RoundToIntegral(MustParse("9.9"))
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.RoundToIntegral")
 	ctx = quantizeTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, Subnormal|Rounded)
-	got, conditions, err = New(0, 100).QuantizeWithContext(-4, ctx)
+	got, conditions, err = ctx.Quantize(New(0, 100), -4)
 	if err != nil || conditions != 0 || !got.isZero() || got.exponent() != -4 || got.negative() {
 		t.Fatalf("guarded valid target zero cohort: %+v conditions%v err%v", got, conditions, err)
 	}
@@ -635,19 +643,19 @@ func TestQuantizeCandidateFit(t *testing.T) {
 
 func TestQuantizeExactBeforeHypotheticalFit(t *testing.T) {
 	t.Parallel()
-	input := MustParse("9.99")
+	input := asSlowBand(MustParse("9.99"))
 	for _, ctx := range []Context{
 		quantizeTestContext(t, 2, Exact, nil, 0),
 		quantizeTestContext(t, 3, Exact, &ExponentGuards{Emin: -2, Emax: 0}, 0),
 		quantizeTestContext(t, 2, Exact, &ExponentGuards{Emin: -1, Emax: 0}, 0),
 	} {
 		for _, cap := range []uint64{2, 3} {
-			got, conditions, err := input.QuantizeWithContext(-1, ctx.WithBudget(Budget{MaxWork: cap}))
+			got, conditions, err := ctx.WithBudget(Budget{MaxWork: cap}).Quantize(input, -1)
 			want := ErrInsufficientStorage
 			if cap == 3 {
 				want = ErrInexact
 			}
-			quantizeCheckAbort(t, got, conditions, err, want, "QuantizeWithContext")
+			quantizeCheckAbort(t, got, conditions, err, want, "Context.Quantize")
 		}
 	}
 	ctx := quantizeTestContext(t, 2, Exact, nil, 0)
@@ -655,8 +663,8 @@ func TestQuantizeExactBeforeHypotheticalFit(t *testing.T) {
 		input  string
 		target int32
 	}{{"9.99", -2}, {"99.90", -1}} {
-		got, conditions, err := MustParse(tc.input).QuantizeWithContext(tc.target, ctx)
-		quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+		got, conditions, err := ctx.Quantize(MustParse(tc.input), tc.target)
+		quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 	}
 }
 
@@ -665,7 +673,7 @@ func TestQuantizeModeIsolation(t *testing.T) {
 	input := MustParse("1.245")
 	direct, directConditions, directErr := input.Quantize(-2, TiesToEven)
 	ctx := quantizeTestContext(t, 0, TiesAwayFromZero, nil, 0)
-	contextual, contextualConditions, contextualErr := input.QuantizeWithContext(-2, ctx)
+	contextual, contextualConditions, contextualErr := ctx.Quantize(input, -2)
 	if directErr != nil || contextualErr != nil || direct.coefficientDigits() != "124" || contextual.coefficientDigits() != "125" || directConditions != Inexact|Rounded|Decreased || contextualConditions != Inexact|Rounded|Increased {
 		t.Fatalf("mode isolation: %s/%v/%v versus %s/%v/%v", direct.coefficientDigits(), directConditions, directErr, contextual.coefficientDigits(), contextualConditions, contextualErr)
 	}
@@ -677,7 +685,7 @@ func TestQuantizeModeIsolation(t *testing.T) {
 		direction Conditions
 	}{{"2.5", TowardZero, "2", false, Decreased}, {"-2.5", TowardNegativeInfinity, "3", true, Decreased}} {
 		value := MustParse(tc.input)
-		got, conditions, err := value.RoundToIntegral(tc.mode)
+		got, conditions, err := (Context{rounding: tc.mode}).RoundToIntegral(value)
 		if err != nil || got.coefficientDigits() != tc.want || got.exponent() != 0 || got.negative() != tc.negative || conditions != Inexact|Rounded|tc.direction {
 			t.Fatalf("integral mode %s: %s sign%v cond%v err%v", tc.input, got.coefficientDigits(), got.negative(), conditions, err)
 		}
@@ -707,9 +715,9 @@ func TestQuantizeSourceQualifiedGDA(t *testing.T) {
 		{"quax562", "1.666666E-1006", -1005, "0", Inexact | Rounded | Decreased, false},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
-			got, conditions, err := MustParse(tc.input).QuantizeWithContext(tc.target, ctx)
+			got, conditions, err := ctx.Quantize(MustParse(tc.input), tc.target)
 			if tc.invalid {
-				quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+				quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 				return
 			}
 			if err != nil || got.coefficientDigits() != tc.coefficient || got.exponent() != tc.target || got.negative() || conditions != tc.conditions || conditions&Underflow != 0 {
@@ -724,9 +732,9 @@ func TestQuantizeTrapPartition(t *testing.T) {
 	guards := &ExponentGuards{Emin: -999, Emax: 999}
 	input := MustParse("1.666666E-1000")
 	ctx := quantizeTestContext(t, 7, TiesAwayFromZero, guards, Inexact|Rounded|Subnormal|Underflow)
-	got, conditions, err := input.QuantizeWithContext(-1005, ctx)
+	got, conditions, err := ctx.Quantize(input, -1005)
 	var trapped *Error
-	if got.coefficientDigits() != "166667" || got.exponent() != -1005 || conditions != Increased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "QuantizeWithContext" || trapped.Condition != Inexact|Rounded|Subnormal {
+	if got.coefficientDigits() != "166667" || got.exponent() != -1005 || conditions != Increased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "Context.Quantize" || trapped.Condition != Inexact|Rounded|Subnormal {
 		t.Fatalf("multi trap: %s e%d conditions%v err%v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
 	for _, cause := range []ErrorCode{ErrInexact, ErrRounded, ErrSubnormal} {
@@ -738,11 +746,11 @@ func TestQuantizeTrapPartition(t *testing.T) {
 		t.Fatalf("unexpected trap cause: %v", err)
 	}
 	ctx = quantizeTestContext(t, 7, TiesAwayFromZero, guards, Underflow)
-	got, conditions, err = input.QuantizeWithContext(-1005, ctx)
+	got, conditions, err = ctx.Quantize(input, -1005)
 	if err != nil || got.coefficientDigits() != "166667" || conditions != Inexact|Rounded|Subnormal|Increased {
 		t.Fatalf("Underflow-only trap fired: %s conditions%v err%v", got.coefficientDigits(), conditions, err)
 	}
-	got, conditions, err = MustParse("1.666666E-1006").QuantizeWithContext(-1005, ctx)
+	got, conditions, err = ctx.Quantize(MustParse("1.666666E-1006"), -1005)
 	if err != nil || got.coefficientDigits() != "0" || got.exponent() != -1005 || got.negative() || conditions != Inexact|Rounded|Decreased {
 		t.Fatalf("tiny zero flags: %s e%d sign%v conditions%v err%v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
 	}
@@ -760,7 +768,7 @@ func TestQuantizeSharedOwnership(t *testing.T) {
 		{-1, func() (Decimal, Conditions, error) { return value.Quantize(-1, TiesToEven) }},
 		{1, func() (Decimal, Conditions, error) { return copyValue.Quantize(1, TiesToEven) }},
 		{-1, func() (Decimal, Conditions, error) {
-			return value.QuantizeWithContext(-1, Context{}.WithBudget(Budget{MaxDigits: 1009, MaxWork: 1009}))
+			return (Context{}.WithBudget(Budget{MaxDigits: 1009, MaxWork: 1009})).Quantize(value, -1)
 		}},
 	} {
 		got, conditions, err := tc.call()
@@ -769,8 +777,8 @@ func TestQuantizeSharedOwnership(t *testing.T) {
 			t.Fatal("changed result reused source slow holder")
 		}
 	}
-	got, conditions, err := copyValue.QuantizeWithContext(-1, Context{}.WithBudget(Budget{MaxDigits: 1}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+	got, conditions, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Quantize(copyValue, -1)
+	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 	if value.slow != copyValue.slow || !slices.Equal(value.slow.limbs, before) || !slices.Equal(copyValue.slow.limbs, before) {
 		t.Fatal("Quantize changed a source slow holder or shallow copy")
 	}
@@ -781,8 +789,8 @@ func TestQuantizeUsesOnlyItsOwnModeAndBudget(t *testing.T) {
 	value := MustParse("1.245")
 	even, evenConditions, evenErr := value.Quantize(-2, TiesToEven)
 	awayContext := quantizeTestContext(t, 0, TiesAwayFromZero, nil, Rounded)
-	away, awayConditions, awayErr := value.QuantizeWithContext(-2, awayContext)
-	refused, refusedConditions, refusedErr := value.QuantizeWithContext(-2, awayContext.WithBudget(Budget{MaxWork: 3}))
+	away, awayConditions, awayErr := awayContext.Quantize(value, -2)
+	refused, refusedConditions, refusedErr := awayContext.WithBudget(Budget{MaxWork: 3}).Quantize(asSlowBand(value), -2)
 	again, againConditions, againErr := value.Quantize(-2, TiesToEven)
 	if evenErr != nil || even.coefficientDigits() != "124" || evenConditions != Inexact|Rounded|Decreased || againErr != nil || again.coefficientDigits() != "124" || againConditions != evenConditions {
 		t.Fatalf("direct policy changed across calls: %s/%v/%v then %s/%v/%v", even.coefficientDigits(), evenConditions, evenErr, again.coefficientDigits(), againConditions, againErr)
@@ -790,7 +798,7 @@ func TestQuantizeUsesOnlyItsOwnModeAndBudget(t *testing.T) {
 	if away.coefficientDigits() != "125" || awayConditions != Inexact|Increased || !errors.Is(awayErr, ErrRounded) {
 		t.Fatalf("context policy: %s/%v/%v", away.coefficientDigits(), awayConditions, awayErr)
 	}
-	quantizeCheckAbort(t, refused, refusedConditions, refusedErr, ErrInsufficientStorage, "QuantizeWithContext")
+	quantizeCheckAbort(t, refused, refusedConditions, refusedErr, ErrInsufficientStorage, "Context.Quantize")
 }
 
 func TestQuantizeFivePathCharges(t *testing.T) {
@@ -810,6 +818,9 @@ func TestQuantizeFivePathCharges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			value := MustParse(tc.input)
+			if !value.isZero() {
+				value = asSlowBand(value)
+			}
 			modeContext := quantizeTestContext(t, 0, tc.mode, nil, 0)
 			caps := []uint64{tc.base, tc.work}
 			if tc.base > 1 {
@@ -819,23 +830,23 @@ func TestQuantizeFivePathCharges(t *testing.T) {
 				caps = append(caps, tc.work-1)
 			}
 			for _, cap := range caps {
-				got, conditions, err := value.QuantizeWithContext(tc.target, modeContext.WithBudget(Budget{MaxWork: cap}))
+				got, conditions, err := modeContext.WithBudget(Budget{MaxWork: cap}).Quantize(value, tc.target)
 				if cap < tc.work {
-					quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+					quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 				} else {
 					quantizeAssertOracle(t, value, tc.target, tc.mode, got, conditions, err)
 				}
 			}
 			if tc.digits > 1 {
-				got, conditions, err := value.QuantizeWithContext(tc.target, modeContext.WithBudget(Budget{MaxDigits: tc.digits - 1, MaxWork: tc.work}))
-				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+				got, conditions, err := modeContext.WithBudget(Budget{MaxDigits: tc.digits - 1, MaxWork: tc.work}).Quantize(value, tc.target)
+				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 			}
-			got, conditions, err := value.QuantizeWithContext(tc.target, modeContext.WithBudget(Budget{MaxDigits: tc.digits, MaxWork: tc.work}))
+			got, conditions, err := modeContext.WithBudget(Budget{MaxDigits: tc.digits, MaxWork: tc.work}).Quantize(value, tc.target)
 			quantizeAssertOracle(t, value, tc.target, tc.mode, got, conditions, err)
-			got, conditions, err = value.QuantizeWithContext(tc.target, modeContext.WithBudget(Budget{}))
+			got, conditions, err = modeContext.WithBudget(Budget{}).Quantize(value, tc.target)
 			quantizeAssertOracle(t, value, tc.target, tc.mode, got, conditions, err)
 			if tc.mode == TiesToEven {
-				got, conditions, err = value.QuantizeWithContext(tc.target, ctx)
+				got, conditions, err = ctx.Quantize(value, tc.target)
 				quantizeAssertOracle(t, value, tc.target, tc.mode, got, conditions, err)
 			}
 		})
@@ -845,19 +856,19 @@ func TestQuantizeFivePathCharges(t *testing.T) {
 func TestQuantizePrecedenceAndOneBuffer(t *testing.T) {
 	t.Parallel()
 	guarded := quantizeTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 0}, Inexact|Rounded)
-	got, conditions, err := MustParse("9.99").QuantizeWithContext(-5, guarded.WithBudget(Budget{MaxWork: 1}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
-	got, conditions, err = New(0, -100).QuantizeWithContext(-5, guarded.WithBudget(Budget{MaxWork: 1}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
-	got, conditions, err = MustParse("9.99").QuantizeWithContext(-1, guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+	got, conditions, err := guarded.WithBudget(Budget{MaxWork: 1}).Quantize(MustParse("9.99"), -5)
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
+	got, conditions, err = guarded.WithBudget(Budget{MaxWork: 1}).Quantize(New(0, -100), -5)
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
+	got, conditions, err = guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}).Quantize(MustParse("9.99"), -1)
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 	ctx := quantizeTestContext(t, 0, TiesToEven, nil, Inexact|Rounded)
-	value := MustParse("1.234")
-	got, conditions, err = value.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: 7}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
-	got, conditions, err = value.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 6}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
-	got, conditions, err = value.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 7}))
+	value := asSlowBand(MustParse("1.234"))
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: 7}).Quantize(value, -2)
+	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 6}).Quantize(value, -2)
+	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 7}).Quantize(value, -2)
 	var trapped *Error
 	if got.coefficientDigits() != "123" || got.exponent() != -2 || conditions != Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Condition != Inexact|Rounded {
 		t.Fatalf("finite trap after quotas: %s e%d conditions%v err%v", got.coefficientDigits(), got.exponent(), conditions, err)
@@ -866,11 +877,11 @@ func TestQuantizePrecedenceAndOneBuffer(t *testing.T) {
 	if quantizeAdmitted(math.MaxUint64, near) || !quantizeAdmitted(0, near) {
 		t.Fatal("wide logical count imposed a hidden uint64 cap")
 	}
-	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "QuantizeWithContext")
+	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "Context.Quantize")
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("oversize physical count: %v", err)
 	}
-	_, err = quantizePhysicalCount(near, "QuantizeWithContext")
+	_, err = quantizePhysicalCount(near, "Context.Quantize")
 	if strconv.IntSize == 32 && !errors.Is(err, ErrInsufficientStorage) || strconv.IntSize == 64 && err != nil {
 		t.Fatalf("architecture physical count: %v", err)
 	}
@@ -883,30 +894,30 @@ func TestQuantizeExactCapCollision(t *testing.T) {
 		quantizeTestContext(t, 3, Exact, &ExponentGuards{Emin: -2, Emax: 0}, 0),
 	} {
 		for _, cap := range []uint64{2, 3} {
-			got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, ctx.WithBudget(Budget{MaxWork: cap}))
+			got, conditions, err := ctx.WithBudget(Budget{MaxWork: cap}).Quantize(asSlowBand(MustParse("9.99")), -1)
 			want := ErrInsufficientStorage
 			if cap == 3 {
 				want = ErrInexact
 			}
-			quantizeCheckAbort(t, got, conditions, err, want, "QuantizeWithContext")
+			quantizeCheckAbort(t, got, conditions, err, want, "Context.Quantize")
 		}
 	}
 }
 
 func TestQuantizeTypedAborts(t *testing.T) {
 	t.Parallel()
-	got, conditions, err := One().RoundToIntegral(RoundingMode(255))
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidContext, "RoundToIntegral")
+	got, conditions, err := (Context{rounding: RoundingMode(255)}).RoundToIntegral(One())
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidContext, "Context.RoundToIntegral")
 	ctx := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 3}, 0)
-	got, conditions, err = One().RoundToIntegralWithContext(ctx)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
-	got, conditions, err = MustParse("1.234").QuantizeWithContext(-2, Context{}.WithBudget(Budget{MaxWork: 3}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+	got, conditions, err = ctx.RoundToIntegral(One())
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.RoundToIntegral")
+	got, conditions, err = (Context{}.WithBudget(Budget{MaxWork: 3})).Quantize(asSlowBand(MustParse("1.234")), -2)
+	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 	got, conditions, err = MustParse("1.234").Quantize(-2, Exact)
 	quantizeCheckAbort(t, got, conditions, err, ErrInexact, "Quantize")
-	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "QuantizeWithContext")
+	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "Context.Quantize")
 	var operation *Error
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "QuantizeWithContext" || operation.Condition != InsufficientStorage {
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Quantize" || operation.Condition != InsufficientStorage {
 		t.Fatalf("physical refusal identity: %v", err)
 	}
 }
@@ -915,13 +926,13 @@ func TestQuantizeTrapVersusDomain(t *testing.T) {
 	t.Parallel()
 	ctx := quantizeTestContext(t, 7, TiesAwayFromZero, &ExponentGuards{Emin: -999, Emax: 999}, Inexact|Rounded)
 	value := MustParse("1.666666E-1000")
-	got, conditions, err := value.QuantizeWithContext(-1005, ctx)
+	got, conditions, err := ctx.Quantize(value, -1005)
 	var trapped *Error
 	if got.coefficientDigits() != "166667" || got.exponent() != -1005 || conditions != Subnormal|Increased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Condition != Inexact|Rounded {
 		t.Fatalf("finite trap: %s e%d conditions%v err%v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
-	got, conditions, err = value.QuantizeWithContext(-1006, ctx)
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+	got, conditions, err = ctx.Quantize(value, -1006)
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 }
 
 func TestQuantizeBoundaryLengthsAndExtremeGaps(t *testing.T) {
@@ -950,8 +961,8 @@ func TestQuantizeBoundaryLengthsAndExtremeGaps(t *testing.T) {
 			t.Fatalf("full int32 gap: %s e%d sign%v conditions%v err%v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
 		}
 	}
-	got, conditions, err := New(12, math.MaxInt32).QuantizeWithContext(math.MinInt32, Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: 1}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+	got, conditions, err := (Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: 1})).Quantize(New(12, math.MaxInt32), math.MinInt32)
+	quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 	got, conditions, err = New(0, math.MinInt32).Quantize(math.MaxInt32, TiesToEven)
 	if err != nil || conditions != 0 || !got.isZero() || got.exponent() != math.MaxInt32 || got.negative() {
 		t.Fatalf("zero extreme cohort: %+v conditions%v err%v", got, conditions, err)
@@ -978,18 +989,19 @@ func TestQuantizeCarrierBoundaryGrowthShrink(t *testing.T) {
 				{"shrink", "1" + strings.Repeat("0", width-2), 1, uint64(width - 1), uint64(width), uint64(2*width - 1), Rounded},
 			} {
 				t.Run(strconv.Itoa(width)+"/"+sign+tc.name, func(t *testing.T) {
-					for _, budget := range []Budget{
-						{MaxDigits: tc.n - 1, MaxWork: tc.work},
-						{MaxDigits: tc.n, MaxWork: tc.work - 1},
-					} {
-						got, conditions, err := input.QuantizeWithContext(tc.target, Context{}.WithBudget(budget))
-						quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+					refusalBudgets := []Budget{{MaxDigits: tc.n - 1, MaxWork: tc.work}}
+					if input.slow != nil {
+						refusalBudgets = append(refusalBudgets, Budget{MaxDigits: tc.n, MaxWork: tc.work - 1})
 					}
-					if tc.base > 1 {
-						got, conditions, err := input.QuantizeWithContext(tc.target, Context{}.WithBudget(Budget{MaxDigits: tc.n, MaxWork: tc.base - 1}))
-						quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+					for _, budget := range refusalBudgets {
+						got, conditions, err := (Context{}.WithBudget(budget)).Quantize(input, tc.target)
+						quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 					}
-					got, conditions, err := input.QuantizeWithContext(tc.target, Context{}.WithBudget(Budget{MaxDigits: tc.n, MaxWork: tc.work}))
+					if input.slow != nil && tc.base > 1 {
+						got, conditions, err := (Context{}.WithBudget(Budget{MaxDigits: tc.n, MaxWork: tc.base - 1})).Quantize(input, tc.target)
+						quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
+					}
+					got, conditions, err := (Context{}.WithBudget(Budget{MaxDigits: tc.n, MaxWork: tc.work})).Quantize(input, tc.target)
 					quantizeAssertOracle(t, input, tc.target, TiesToEven, got, conditions, err)
 					if got.coefficientDigits() != tc.coefficient || conditions != tc.conditions || got.negative() != input.negative() {
 						t.Fatalf("boundary cohort: %s sign%v conditions%v, want %s sign%v conditions%v", got.coefficientDigits(), got.negative(), conditions, tc.coefficient, input.negative(), tc.conditions)
@@ -1040,9 +1052,9 @@ func TestQuantizeExtremeVirtualGap(t *testing.T) {
 			}
 			ctx := quantizeTestContext(t, 0, mode, nil, 0)
 			for _, cap := range []uint64{0, 1, 2} {
-				got, conditions, err := value.QuantizeWithContext(math.MaxInt32, ctx.WithBudget(Budget{MaxDigits: 1, MaxWork: cap}))
+				got, conditions, err := ctx.WithBudget(Budget{MaxDigits: 1, MaxWork: cap}).Quantize(asSlowBand(value), math.MaxInt32)
 				if cap == 1 {
-					quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+					quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 					continue
 				}
 				if err != nil || got.coefficientDigits() != want || got.exponent() != math.MaxInt32 || got.negative() != (negative && up) || conditions != Inexact|Rounded|direction {
@@ -1052,8 +1064,8 @@ func TestQuantizeExtremeVirtualGap(t *testing.T) {
 		}
 		ctx := quantizeTestContext(t, 0, Exact, nil, 0)
 		for _, cap := range []uint64{0, 1} {
-			got, conditions, err := value.QuantizeWithContext(math.MaxInt32, ctx.WithBudget(Budget{MaxWork: cap}))
-			quantizeCheckAbort(t, got, conditions, err, ErrInexact, "QuantizeWithContext")
+			got, conditions, err := ctx.WithBudget(Budget{MaxWork: cap}).Quantize(value, math.MaxInt32)
+			quantizeCheckAbort(t, got, conditions, err, ErrInexact, "Context.Quantize")
 		}
 	}
 }
@@ -1076,9 +1088,9 @@ func TestQuantizeExtremeGrowthQuota(t *testing.T) {
 			var conditions Conditions
 			var err error
 			allocs := testing.AllocsPerRun(100, func() {
-				got, conditions, err = tc.value.QuantizeWithContext(tc.target, Context{}.WithBudget(budget))
+				got, conditions, err = (Context{}.WithBudget(budget)).Quantize(tc.value, tc.target)
 			})
-			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 			if allocs > 1 {
 				t.Fatalf("extreme growth N%d quota %+v allocated %.0f times", tc.n, budget, allocs)
 			}
@@ -1117,9 +1129,9 @@ func TestQuantizeRefusalAllocation(t *testing.T) {
 			var conditions Conditions
 			var err error
 			allocs := testing.AllocsPerRun(100, func() {
-				got, conditions, err = value.QuantizeWithContext(tc.target, Context{}.WithBudget(tc.budget))
+				got, conditions, err = (Context{}.WithBudget(tc.budget)).Quantize(value, tc.target)
 			})
-			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 			if allocs > 1 {
 				t.Fatalf("%s allocated %.0f times per refusal; want only the typed error", tc.name, allocs)
 			}
@@ -1165,15 +1177,15 @@ func TestQuantizeConcurrentReaders(t *testing.T) {
 	}
 	ops := []operation{
 		{name: "direct growth", method: "Quantize", target: -5, call: func() (Decimal, Conditions, error) { return value.Quantize(-5, TiesToEven) }},
-		{name: "context shrink", method: "QuantizeWithContext", target: -3, contextual: true, call: func() (Decimal, Conditions, error) { return copyValue.QuantizeWithContext(-3, ctx) }},
-		{name: "budgeted growth", method: "QuantizeWithContext", target: -5, contextual: true, call: func() (Decimal, Conditions, error) { return copyValue.QuantizeWithContext(-5, ctx.WithBudget(budget)) }},
-		{name: "budgeted refusal", method: "QuantizeWithContext", target: -5, contextual: true, refuse: true, call: func() (Decimal, Conditions, error) {
-			return copyValue.QuantizeWithContext(-5, ctx.WithBudget(Budget{MaxDigits: 1}))
+		{name: "context shrink", method: "Context.Quantize", target: -3, contextual: true, call: func() (Decimal, Conditions, error) { return ctx.Quantize(copyValue, -3) }},
+		{name: "budgeted growth", method: "Context.Quantize", target: -5, contextual: true, call: func() (Decimal, Conditions, error) { return ctx.WithBudget(budget).Quantize(copyValue, -5) }},
+		{name: "budgeted refusal", method: "Context.Quantize", target: -5, contextual: true, refuse: true, call: func() (Decimal, Conditions, error) {
+			return ctx.WithBudget(Budget{MaxDigits: 1}).Quantize(copyValue, -5)
 		}},
-		{name: "direct integral", method: "RoundToIntegral", target: 0, call: func() (Decimal, Conditions, error) { return value.RoundToIntegral(TiesToEven) }},
-		{name: "context integral", method: "RoundToIntegralWithContext", target: 0, contextual: true, call: func() (Decimal, Conditions, error) { return copyValue.RoundToIntegralWithContext(ctx) }},
-		{name: "budgeted integral", method: "RoundToIntegralWithContext", target: 0, contextual: true, call: func() (Decimal, Conditions, error) {
-			return copyValue.RoundToIntegralWithContext(ctx.WithBudget(budget))
+		{name: "direct integral", method: "RoundToIntegral", target: 0, call: func() (Decimal, Conditions, error) { return (Context{rounding: TiesToEven}).RoundToIntegral(value) }},
+		{name: "context integral", method: "Context.RoundToIntegral", target: 0, contextual: true, call: func() (Decimal, Conditions, error) { return ctx.RoundToIntegral(copyValue) }},
+		{name: "budgeted integral", method: "Context.RoundToIntegral", target: 0, contextual: true, call: func() (Decimal, Conditions, error) {
+			return ctx.WithBudget(budget).RoundToIntegral(copyValue)
 		}},
 	}
 	for i := range ops {
@@ -1330,7 +1342,7 @@ func TestQuantizeAllModesSignsAndCutClasses(t *testing.T) {
 		{"above-half", "1.246"},
 	}
 	for _, mode := range modes {
-		ctx, err := NewContext(0, mode, nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: 0, Rounding: mode, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1339,12 +1351,12 @@ func TestQuantizeAllModesSignsAndCutClasses(t *testing.T) {
 				t.Run(strconv.Itoa(int(mode))+"/"+sign+class.name, func(t *testing.T) {
 					input := MustParse(sign + class.input)
 					direct, directConditions, directErr := input.Quantize(-2, mode)
-					contextual, contextualConditions, contextualErr := input.QuantizeWithContext(-2, ctx)
-					budgeted, budgetedConditions, budgetedErr := input.QuantizeWithContext(-2, ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 100}))
+					contextual, contextualConditions, contextualErr := ctx.Quantize(input, -2)
+					budgeted, budgetedConditions, budgetedErr := ctx.WithBudget(Budget{MaxDigits: 3, MaxWork: 100}).Quantize(input, -2)
 					if mode == Exact {
 						quantizeCheckAbort(t, direct, directConditions, directErr, ErrInexact, "Quantize")
-						quantizeCheckAbort(t, contextual, contextualConditions, contextualErr, ErrInexact, "QuantizeWithContext")
-						quantizeCheckAbort(t, budgeted, budgetedConditions, budgetedErr, ErrInexact, "QuantizeWithContext")
+						quantizeCheckAbort(t, contextual, contextualConditions, contextualErr, ErrInexact, "Context.Quantize")
+						quantizeCheckAbort(t, budgeted, budgetedConditions, budgetedErr, ErrInexact, "Context.Quantize")
 						return
 					}
 					quantizeAssertOracle(t, input, -2, mode, direct, directConditions, directErr)
@@ -1405,9 +1417,12 @@ func TestQuantizeFiveTargetPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := MustParse(tc.input)
+			if !input.isZero() {
+				input = asSlowBand(input)
+			}
 			ctx := quantizeTestContext(t, 0, tc.mode, nil, 0)
 			call := func(budget Budget) (Decimal, Conditions, error) {
-				return input.QuantizeWithContext(tc.target, ctx.WithBudget(budget))
+				return ctx.WithBudget(budget).Quantize(input, tc.target)
 			}
 			checkSuccess := func(budget Budget) {
 				t.Helper()
@@ -1420,7 +1435,7 @@ func TestQuantizeFiveTargetPaths(t *testing.T) {
 			checkRefusal := func(budget Budget) {
 				t.Helper()
 				got, conditions, err := call(budget)
-				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 			}
 			if tc.base > 1 { // A zero limit means unlimited, not B-1 refusal.
 				checkRefusal(Budget{MaxWork: tc.base - 1})
@@ -1451,18 +1466,18 @@ func TestQuantizeFiveTargetPaths(t *testing.T) {
 		{"integral discard", "12.34", 4, 6, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := MustParse(tc.input)
+			input := asSlowBand(MustParse(tc.input))
 			call := func(budget Budget) (Decimal, Conditions, error) {
-				return input.RoundToIntegralWithContext(ctx.WithBudget(budget))
+				return ctx.WithBudget(budget).RoundToIntegral(input)
 			}
 			if tc.base > 1 {
 				got, conditions, err := call(Budget{MaxWork: tc.base - 1})
-				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "RoundToIntegralWithContext")
+				quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.RoundToIntegral")
 			}
 			got, conditions, err := call(Budget{MaxWork: tc.work - 1})
-			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "RoundToIntegralWithContext")
+			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.RoundToIntegral")
 			got, conditions, err = call(Budget{MaxDigits: tc.n - 1, MaxWork: tc.work})
-			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "RoundToIntegralWithContext")
+			quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.RoundToIntegral")
 			for _, budget := range []Budget{
 				{MaxDigits: tc.n, MaxWork: tc.work},
 				{MaxDigits: 0, MaxWork: tc.work},
@@ -1486,37 +1501,37 @@ var quantizeResourceSink Decimal
 func TestQuantizeRefusalOrderAndOneBuffer(t *testing.T) {
 	guarded := quantizeTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 0}, Inexact|Rounded)
 	for _, input := range []Decimal{MustParse("9.99"), New(0, -100)} {
-		got, conditions, err := input.QuantizeWithContext(-5, guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 1}))
-		quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
+		got, conditions, err := guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 1}).Quantize(input, -5)
+		quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
 	}
 	exact := quantizeTestContext(t, 2, Exact, nil, Inexact)
 	for _, tc := range []struct {
 		cap  uint64
 		code ErrorCode
 	}{{2, ErrInsufficientStorage}, {3, ErrInexact}} {
-		got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, exact.WithBudget(Budget{MaxWork: tc.cap}))
-		quantizeCheckAbort(t, got, conditions, err, tc.code, "QuantizeWithContext")
+		got, conditions, err := exact.WithBudget(Budget{MaxWork: tc.cap}).Quantize(asSlowBand(MustParse("9.99")), -1)
+		quantizeCheckAbort(t, got, conditions, err, tc.code, "Context.Quantize")
 	}
-	got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}))
-	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
-	value := MustParse("1.234")
+	got, conditions, err := guarded.WithBudget(Budget{MaxDigits: 1, MaxWork: 3}).Quantize(MustParse("9.99"), -1)
+	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "Context.Quantize")
+	value := asSlowBand(MustParse("1.234"))
 	trapping := quantizeTestContext(t, 0, TiesToEven, nil, Inexact|Rounded)
 	for _, budget := range []Budget{
 		{MaxDigits: 2, MaxWork: 7},
 		{MaxDigits: 3, MaxWork: 6},
 	} {
-		got, conditions, err = value.QuantizeWithContext(-2, trapping.WithBudget(budget))
-		quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "QuantizeWithContext")
+		got, conditions, err = trapping.WithBudget(budget).Quantize(value, -2)
+		quantizeCheckAbort(t, got, conditions, err, ErrInsufficientStorage, "Context.Quantize")
 	}
-	got, conditions, err = value.QuantizeWithContext(-2, trapping.WithBudget(Budget{MaxDigits: 3, MaxWork: 7}))
+	got, conditions, err = trapping.WithBudget(Budget{MaxDigits: 3, MaxWork: 7}).Quantize(value, -2)
 	var trapped *Error
 	wantDigits, wantNegative, wantEvents := quantizeOracle(value, -2, TiesToEven)
-	if got.coefficientDigits() != wantDigits || got.exponent() != -2 || got.negative() != wantNegative || conditions != Decreased || wantEvents != Inexact|Rounded|Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "QuantizeWithContext" || trapped.Condition != Inexact|Rounded || !errors.Is(err, ErrInexact) || !errors.Is(err, ErrRounded) {
+	if got.coefficientDigits() != wantDigits || got.exponent() != -2 || got.negative() != wantNegative || conditions != Decreased || wantEvents != Inexact|Rounded|Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "Context.Quantize" || trapped.Condition != Inexact|Rounded || !errors.Is(err, ErrInexact) || !errors.Is(err, ErrRounded) {
 		t.Fatalf("finite trap after quotas: %s e%d sign%v conditions%v err%v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
 	}
-	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "QuantizeWithContext")
+	_, err = quantizePhysicalCount(quantizeCount{hi: 9}, "Context.Quantize")
 	var physical *Error
-	if !errors.As(err, &physical) || physical.Op != "QuantizeWithContext" || physical.Code != ErrInsufficientStorage || physical.Condition != InsufficientStorage {
+	if !errors.As(err, &physical) || physical.Op != "Context.Quantize" || physical.Code != ErrInsufficientStorage || physical.Condition != InsufficientStorage {
 		t.Fatalf("synthetic physical refusal identity: %v", err)
 	}
 
@@ -1525,7 +1540,7 @@ func TestQuantizeRefusalOrderAndOneBuffer(t *testing.T) {
 	allocs := testing.AllocsPerRun(30, func() {
 		var c Conditions
 		var callErr error
-		quantizeResourceSink, c, callErr = wide.QuantizeWithContext(-1, Context{}.WithBudget(Budget{MaxDigits: 1009, MaxWork: 1009}))
+		quantizeResourceSink, c, callErr = (Context{}.WithBudget(Budget{MaxDigits: 1009, MaxWork: 1009})).Quantize(wide, -1)
 		if callErr != nil || c != 0 {
 			panic("admitted growth failed")
 		}
@@ -1538,9 +1553,9 @@ func TestQuantizeRefusalOrderAndOneBuffer(t *testing.T) {
 		var refusedConditions Conditions
 		var refusedErr error
 		allocs = testing.AllocsPerRun(30, func() {
-			refused, refusedConditions, refusedErr = wide.QuantizeWithContext(-1, Context{}.WithBudget(budget))
+			refused, refusedConditions, refusedErr = (Context{}.WithBudget(budget)).Quantize(wide, -1)
 		})
-		quantizeCheckAbort(t, refused, refusedConditions, refusedErr, ErrInsufficientStorage, "QuantizeWithContext")
+		quantizeCheckAbort(t, refused, refusedConditions, refusedErr, ErrInsufficientStorage, "Context.Quantize")
 		if allocs > 1 {
 			t.Fatalf("refusal %+v used %.0f allocations; want typed error only", budget, allocs)
 		}
@@ -1592,29 +1607,33 @@ func TestQuantizeAbortIdentity(t *testing.T) {
 		call     func() (Decimal, Conditions, error)
 	}{
 		{"unknown Quantize mode", "Quantize", ErrInvalidContext, func() (Decimal, Conditions, error) { return One().Quantize(0, RoundingMode(255)) }},
-		{"unknown integral mode", "RoundToIntegral", ErrInvalidContext, func() (Decimal, Conditions, error) { return One().RoundToIntegral(RoundingMode(255)) }},
-		{"guarded target", "QuantizeWithContext", ErrInvalidOperation, func() (Decimal, Conditions, error) {
-			return One().QuantizeWithContext(0, guarded.WithBudget(Budget{MaxWork: 1}))
+		{"unknown integral mode", "Context.RoundToIntegral", ErrInvalidContext, func() (Decimal, Conditions, error) {
+			return (Context{rounding: RoundingMode(255)}).RoundToIntegral(One())
 		}},
-		{"integral guarded target", "RoundToIntegralWithContext", ErrInvalidOperation, func() (Decimal, Conditions, error) { return One().RoundToIntegralWithContext(guarded) }},
-		{"rounded candidate fit", "QuantizeWithContext", ErrInvalidOperation, func() (Decimal, Conditions, error) { return MustParse("9.99").QuantizeWithContext(-1, fit) }},
-		{"work refusal", "QuantizeWithContext", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return MustParse("1.234").QuantizeWithContext(-2, Context{}.WithBudget(Budget{MaxWork: 3}))
+		{"guarded target", "Context.Quantize", ErrInvalidOperation, func() (Decimal, Conditions, error) {
+			return guarded.WithBudget(Budget{MaxWork: 1}).Quantize(One(), 0)
 		}},
-		{"integral digit refusal", "RoundToIntegralWithContext", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return MustParse("12.34").RoundToIntegralWithContext(Context{}.WithBudget(Budget{MaxDigits: 1}))
+		{"integral guarded target", "Context.RoundToIntegral", ErrInvalidOperation, func() (Decimal, Conditions, error) { return guarded.RoundToIntegral(One()) }},
+		{"rounded candidate fit", "Context.Quantize", ErrInvalidOperation, func() (Decimal, Conditions, error) { return fit.Quantize(MustParse("9.99"), -1) }},
+		{"work refusal", "Context.Quantize", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
+			return (Context{}.WithBudget(Budget{MaxWork: 3})).Quantize(asSlowBand(MustParse("1.234")), -2)
+		}},
+		{"integral digit refusal", "Context.RoundToIntegral", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
+			return (Context{}.WithBudget(Budget{MaxDigits: 1})).RoundToIntegral(MustParse("12.34"))
 		}},
 		{"Exact Quantize", "Quantize", ErrInexact, func() (Decimal, Conditions, error) { return MustParse("1.234").Quantize(-2, Exact) }},
-		{"Exact integral", "RoundToIntegral", ErrInexact, func() (Decimal, Conditions, error) { return MustParse("2.5").RoundToIntegral(Exact) }},
+		{"Exact integral", "Context.RoundToIntegral", ErrInexact, func() (Decimal, Conditions, error) {
+			return (Context{rounding: Exact}).RoundToIntegral(MustParse("2.5"))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, conditions, err := tc.call()
 			quantizeAbort(t, got, conditions, err, tc.op, tc.code)
 		})
 	}
-	_, err := quantizePhysicalCount(quantizeCount{hi: 9}, "QuantizeWithContext")
+	_, err := quantizePhysicalCount(quantizeCount{hi: 9}, "Context.Quantize")
 	physical, ok := err.(*Error)
-	if !errors.Is(err, ErrInsufficientStorage) || !ok || physical.Op != "QuantizeWithContext" || physical.Code != ErrInsufficientStorage || physical.Condition != InsufficientStorage || errors.Is(err, ErrExponentRange) {
+	if !errors.Is(err, ErrInsufficientStorage) || !ok || physical.Op != "Context.Quantize" || physical.Code != ErrInsufficientStorage || physical.Condition != InsufficientStorage || errors.Is(err, ErrExponentRange) {
 		t.Fatalf("physical preflight typed identity: %v", err)
 	}
 }
@@ -1642,7 +1661,7 @@ func BenchmarkQuantizeDirected(b *testing.B) {
 			wantDigits, wantNegative, wantConditions := quantizeOracle(input, tc.target, TiesToEven)
 			run := func() (Decimal, Conditions, error) {
 				if tc.integral {
-					return input.RoundToIntegral(TiesToEven)
+					return (Context{rounding: TiesToEven}).RoundToIntegral(input)
 				}
 				return input.Quantize(tc.target, TiesToEven)
 			}
@@ -1705,13 +1724,13 @@ func TestQuantizeDirectionAgainstRationalOracle(t *testing.T) {
 		case 0:
 			got, conditions, err = input.Quantize(target, mode)
 		case 1:
-			got, conditions, err = input.RoundToIntegral(mode)
+			got, conditions, err = (Context{rounding: mode}).RoundToIntegral(input)
 		case 2:
 			emin := int32(rng.IntN(41) - 40)
 			ctx := quantizeTestContext(t, uint32(1+rng.IntN(45)), mode, &ExponentGuards{Emin: emin, Emax: emin + 40}, 0)
-			got, conditions, err = input.QuantizeWithContext(target, ctx)
+			got, conditions, err = ctx.Quantize(input, target)
 		default:
-			got, conditions, err = input.RoundToIntegralWithContext(quantizeTestContext(t, 0, mode, nil, 0).WithBudget(Budget{MaxWork: 1 << 20}))
+			got, conditions, err = quantizeTestContext(t, 0, mode, nil, 0).WithBudget(Budget{MaxWork: 1 << 20}).RoundToIntegral(input)
 		}
 		if checkRoundingDirection(t, label, exact, mode, got, conditions, err) {
 			counts[conditions&(Increased|Decreased|Subnormal)]++
@@ -1735,22 +1754,26 @@ func TestQuantizeDirectionAgainstRationalOracle(t *testing.T) {
 	}{
 		{"negative to zero TowardZero", func() (Decimal, Conditions, error) { return MustParse("-0.4").Quantize(0, TowardZero) }, "-0.4", "0", Inexact | Rounded | Increased},
 		{"negative third to zero", func() (Decimal, Conditions, error) { return MustParse("-0.333").Quantize(0, TowardZero) }, "-0.333", "0", Inexact | Rounded | Increased},
-		{"negative tie to zero", func() (Decimal, Conditions, error) { return MustParse("-0.5").RoundToIntegral(TiesToEven) }, "-0.5", "0", Inexact | Rounded | Increased},
+		{"negative tie to zero", func() (Decimal, Conditions, error) {
+			return (Context{rounding: TiesToEven}).RoundToIntegral(MustParse("-0.5"))
+		}, "-0.5", "0", Inexact | Rounded | Increased},
 		{"negative to zero TowardPositive", func() (Decimal, Conditions, error) { return MustParse("-0.999").Quantize(0, TowardPositiveInfinity) }, "-0.999", "0", Inexact | Rounded | Increased},
 		{"positive to zero TowardNegative", func() (Decimal, Conditions, error) { return MustParse("0.999").Quantize(0, TowardNegativeInfinity) }, "0.999", "0", Inexact | Rounded | Decreased},
 		{"negative away TowardNegative", func() (Decimal, Conditions, error) { return MustParse("-0.001").Quantize(0, TowardNegativeInfinity) }, "-0.001", "-1", Inexact | Rounded | Decreased},
 		{"Etiny subnormal up", func() (Decimal, Conditions, error) {
-			return MustParse("1.666666E-1000").QuantizeWithContext(-1005, etiny)
+			return etiny.Quantize(MustParse("1.666666E-1000"), -1005)
 		}, "1.666666E-1000", "1.66667E-1000", Subnormal | Inexact | Rounded | Increased},
 		{"Etiny negative to zero", func() (Decimal, Conditions, error) {
-			return MustParse("-1.666666E-1006").QuantizeWithContext(-1005, etiny)
+			return etiny.Quantize(MustParse("-1.666666E-1006"), -1005)
 		}, "-1.666666E-1006", "0E-1005", Inexact | Rounded | Increased},
 		{"Etiny negative subnormal", func() (Decimal, Conditions, error) {
-			return MustParse("-1.666664E-1000").QuantizeWithContext(-1005, etiny)
+			return etiny.Quantize(MustParse("-1.666664E-1000"), -1005)
 		}, "-1.666664E-1000", "-1.66666E-1000", Subnormal | Inexact | Rounded | Increased},
 		{"zero-only discard", func() (Decimal, Conditions, error) { return MustParse("1.000").Quantize(-1, TowardPositiveInfinity) }, "1.000", "1.0", Rounded},
 		{"zero-only discard Exact", func() (Decimal, Conditions, error) { return MustParse("-99.90").Quantize(-1, Exact) }, "-99.90", "-99.9", Rounded},
-		{"zero-only integral", func() (Decimal, Conditions, error) { return MustParse("-7.00").RoundToIntegral(TowardZero) }, "-7.00", "-7", Rounded},
+		{"zero-only integral", func() (Decimal, Conditions, error) {
+			return (Context{rounding: TowardZero}).RoundToIntegral(MustParse("-7.00"))
+		}, "-7.00", "-7", Rounded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, conditions, err := tc.call()
@@ -1767,14 +1790,14 @@ func TestQuantizeDirectionAgainstRationalOracle(t *testing.T) {
 		call func() (Decimal, Conditions, error)
 	}{
 		{"Exact Quantize", "Quantize", ErrInexact, func() (Decimal, Conditions, error) { return MustParse("-1.234").Quantize(-2, Exact) }},
-		{"Exact integral", "RoundToIntegralWithContext", ErrInexact, func() (Decimal, Conditions, error) {
-			return MustParse("-0.4").RoundToIntegralWithContext(quantizeTestContext(t, 0, Exact, nil, 0))
+		{"Exact integral", "Context.RoundToIntegral", ErrInexact, func() (Decimal, Conditions, error) {
+			return quantizeTestContext(t, 0, Exact, nil, 0).RoundToIntegral(MustParse("-0.4"))
 		}},
-		{"resource Quantize", "QuantizeWithContext", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return MustParse("1.234").QuantizeWithContext(-2, quantizeTestContext(t, 0, TowardPositiveInfinity, nil, 0).WithBudget(Budget{MaxWork: 3}))
+		{"resource Quantize", "Context.Quantize", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
+			return quantizeTestContext(t, 0, TowardPositiveInfinity, nil, 0).WithBudget(Budget{MaxWork: 3}).Quantize(asSlowBand(MustParse("1.234")), -2)
 		}},
-		{"resource integral", "RoundToIntegralWithContext", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
-			return MustParse("-12.34").RoundToIntegralWithContext(quantizeTestContext(t, 0, TowardNegativeInfinity, nil, 0).WithBudget(Budget{MaxDigits: 1}))
+		{"resource integral", "Context.RoundToIntegral", ErrInsufficientStorage, func() (Decimal, Conditions, error) {
+			return quantizeTestContext(t, 0, TowardNegativeInfinity, nil, 0).WithBudget(Budget{MaxDigits: 1}).RoundToIntegral(MustParse("-12.34"))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1820,8 +1843,8 @@ func TestQuantizeDirectedEnclosure(t *testing.T) {
 		var loConditions, hiConditions Conditions
 		var loErr, hiErr error
 		if s.context {
-			lo, loConditions, loErr = s.input.QuantizeWithContext(s.target, guarded(TowardNegativeInfinity))
-			hi, hiConditions, hiErr = s.input.QuantizeWithContext(s.target, guarded(TowardPositiveInfinity))
+			lo, loConditions, loErr = guarded(TowardNegativeInfinity).Quantize(s.input, s.target)
+			hi, hiConditions, hiErr = guarded(TowardPositiveInfinity).Quantize(s.input, s.target)
 			if loErr != nil || hiErr != nil {
 				if !errors.Is(loErr, ErrInvalidOperation) || !errors.Is(hiErr, ErrInvalidOperation) || loConditions != 0 || hiConditions != 0 {
 					t.Fatalf("sample %d: guarded refusals %v %v / %v %v", i, loConditions, loErr, hiConditions, hiErr)
@@ -1853,8 +1876,8 @@ func TestQuantizeDirectedEnclosure(t *testing.T) {
 		if loConditions&Inexact != 0 {
 			inexact++
 		}
-		integralLo, integralLoConditions, _ := s.input.RoundToIntegral(TowardNegativeInfinity)
-		integralHi, integralHiConditions, _ := s.input.RoundToIntegral(TowardPositiveInfinity)
+		integralLo, integralLoConditions, _ := (Context{rounding: TowardNegativeInfinity}).RoundToIntegral(s.input)
+		integralHi, integralHiConditions, _ := (Context{rounding: TowardPositiveInfinity}).RoundToIntegral(s.input)
 		checkDirectedEnclosure(t, label+" integral", exact, 0, integralLo, integralLoConditions, integralHi, integralHiConditions)
 	}
 	if checked < 7_000 || inexact < 3_000 {
@@ -1881,11 +1904,11 @@ func quantizeCallResult(d Decimal, c Conditions, err error) string {
 // its working precision, 1.23.
 func TestQuantizeTargetOverridesContextPrecision(t *testing.T) {
 	t.Parallel()
-	p10, err := NewContext(10, TiesToEven, nil, 0)
+	p10, err := NewContext(ContextConfig{Precision: 10, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p3, err := NewContext(3, TiesToEven, nil, 0)
+	p3, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1900,11 +1923,11 @@ func TestQuantizeTargetOverridesContextPrecision(t *testing.T) {
 		{"1.2", -3, p10, "1.200 -3 0 <nil>"},
 		{"98.76", 0, p10, "99 0 Inexact|Rounded|Increased <nil>"},
 	} {
-		if got := quantizeCallResult(MustParse(tc.in).QuantizeWithContext(tc.target, tc.ctx)); got != tc.want {
+		if got := quantizeCallResult(tc.ctx.Quantize(MustParse(tc.in), tc.target)); got != tc.want {
 			t.Errorf("QuantizeWithContext(%s, %d, p=%d) = %q, want %q", tc.in, tc.target, tc.ctx.Precision(), got, tc.want)
 		}
 	}
-	if got, want := quantizeCallResult(MustParse("1.2345").AddWithContext(Zero(), p3)), "1.23 -2 Inexact|Rounded|Decreased <nil>"; got != want {
+	if got, want := quantizeCallResult(p3.Add(MustParse("1.2345"), Zero())), "1.23 -2 Inexact|Rounded|Decreased <nil>"; got != want {
 		t.Errorf("AddWithContext(1.2345, 0, p=3) = %q, want %q", got, want)
 	}
 }
@@ -1953,7 +1976,7 @@ func TestQuantizeOneDecimalTieGroundTruth(t *testing.T) {
 // the same way.
 func TestQuantizeGuardedTargetOutsideLattice(t *testing.T) {
 	t.Parallel()
-	ctx, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, Overflow|Underflow)
+	ctx, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -2, Emax: 2}, Traps: Overflow | Underflow})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1967,7 +1990,7 @@ func TestQuantizeGuardedTargetOutsideLattice(t *testing.T) {
 	}
 	for _, in := range []Decimal{One(), Zero(), MustParse("1E-4"), MustParse("-9.99")} {
 		for _, target := range []int32{-5, 3, math.MaxInt32, math.MinInt32} {
-			d, c, err := in.QuantizeWithContext(target, ctx)
+			d, c, err := ctx.Quantize(in, target)
 			refused("QuantizeWithContext("+in.String()+", "+strconv.Itoa(int(target))+")", d, c, err)
 		}
 	}
@@ -1981,15 +2004,15 @@ func TestQuantizeGuardedTargetOutsideLattice(t *testing.T) {
 		{"1E+2", 2, "1E+2 2 0 <nil>"},
 		{"1", 2, "0E+2 2 Inexact|Rounded|Decreased <nil>"},
 	} {
-		if got := quantizeCallResult(MustParse(tc.in).QuantizeWithContext(tc.target, ctx)); got != tc.want {
+		if got := quantizeCallResult(ctx.Quantize(MustParse(tc.in), tc.target)); got != tc.want {
 			t.Errorf("QuantizeWithContext(%s, %d) = %q, want %q", tc.in, tc.target, got, tc.want)
 		}
 	}
-	below, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -5, Emax: -1}, 0)
+	below, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -5, Emax: -1}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, c, err := MustParse("0.5").RoundToIntegralWithContext(below)
+	d, c, err := below.RoundToIntegral(MustParse("0.5"))
 	refused("RoundToIntegralWithContext(0.5, Emax -1)", d, c, err)
 }
 
@@ -2010,8 +2033,8 @@ func TestInlineQuantizeMatchesLimbPath(t *testing.T) {
 		if r.Intn(4) == 0 {
 			ctx.traps = Conditions(r.Intn(int(trappableConditions) + 1))
 		}
-		want, wantEvents, wantErr := d.quantizeLimbs(target, ctx, limits{}, "QuantizeWithContext")
-		got, events, err := d.quantize(target, ctx, limits{}, "QuantizeWithContext")
+		want, wantEvents, wantErr := d.quantizeLimbs(target, ctx, limits{}, "Context.Quantize")
+		got, events, err := d.quantize(target, ctx, limits{}, "Context.Quantize")
 		if _, _, _, ok := inlineQuantize(d, target, ctx.rounding); ok {
 			fast++
 		}

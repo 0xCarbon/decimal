@@ -13,23 +13,15 @@ import "math"
 // or iteration cap replaces the proof. Every phase is admitted against one
 // Budget before it runs.
 
-const expRemedy = "non-terminating exponential: supply a finite-precision context (ExpWithContext)"
+const expRemedy = "non-terminating exponential: supply a finite-precision context (Context.Exp)"
 
-// Exp returns e^d exactly: Exp(0) is 1. Every other finite d has an
-// irrational power and returns a *Error with Condition Inexact and
-// a remedy naming ExpWithContext.
-func (d Decimal) Exp() (Decimal, error) {
-	result, _, err := d.exp(Context{}, Budget{}, "Exp")
-	return result, err
-}
-
-// ExpWithContext rounds e^d once to the context precision in the context's
-// mode, with guards and traps. Exp(0) is exactly 1E0; every other result is
-// inexact, so the Exact mode refuses it. A result beyond the stored exponent
-// range without guards returns ErrExponentRange; guards overflow or
-// underflow as the context arithmetic does. Context{} behaves as Exp.
-func (d Decimal) ExpWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.exp(ctx, ctx.Budget(), "ExpWithContext")
+// Exp rounds e^d once to c's precision in c's mode, with guards and traps.
+// Exp(0) is exactly 1E0; every other result is inexact, so ExactContext and
+// Exact mode refuse it. A result beyond the stored exponent range without
+// guards returns ErrExponentRange; guards overflow or underflow as context
+// arithmetic does.
+func (c Context) Exp(d Decimal) (Decimal, Conditions, error) {
+	return d.exp(c, c.Budget(), "Context.Exp")
 }
 
 func (d Decimal) exp(ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
@@ -67,8 +59,8 @@ func (ev *evaluator) finishExact(r []uint32, t, ideal int64, neg bool, ctx *Cont
 		return result, 0, nil
 	}
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 	}
 	return ev.finish(r, divExactClass, t, etiny, ideal, neg, ctx, op)
 }
@@ -129,8 +121,8 @@ func evalStageLimbs(w uint64) int { return evalLimbs(w + 9) }
 func (ev *evaluator) certify(pr *evalProblem, ctx *Context, op string) (Decimal, Conditions, error) {
 	p := uint64(ctx.precision)
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - int64(p-1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - int64(p-1)
 	}
 	w := evalFirstDigits(p)
 	for {
@@ -201,14 +193,14 @@ func (ev *evaluator) stage(pr *evalProblem, st *evalStage, ctx *Context, etiny i
 	}
 	switch rng {
 	case evalHuge:
-		if ctx.guarded {
+		if ctx.guarded() {
 			result, conditions, err := ev.overflow(pr.neg, ctx, op)
 			return result, conditions, err, true
 		}
 		result, conditions, err := contextFailure(op, ErrExponentRange)
 		return result, conditions, err, true
 	case evalTiny:
-		if ctx.guarded {
+		if ctx.guarded() {
 			// Below every guarded quantum by far: zero or one quantum.
 			result, conditions, err := ev.finish(ra[:0], divBelow, etiny, etiny, etiny, pr.neg, ctx, op)
 			return result, conditions, err, true

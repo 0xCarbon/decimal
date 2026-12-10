@@ -23,18 +23,60 @@ func checkedDigitCount(limbCount int, top uint32) (uint64, bool) {
 	return uint64(limbCount-1)*9 + topDigits, true
 }
 
-// Text returns the canonical text for d. A zero maxBytes imposes no caller
-// quota; a positive value limits the exact output byte count.
-func (d Decimal) Text(maxBytes uint64) (string, error) {
-	return d.text(maxBytes, math.MaxInt)
+// Text returns the canonical text for d with no caller-imposed byte cap.
+// For a budgeted text conversion, use BudgetContext(b).Text(d) or ctx.Text(d).
+func (d Decimal) Text() (string, error) {
+	return d.text(0, math.MaxInt)
 }
 
-// text renders canonical text, refusing a slow coefficient whose exact
-// output size exceeds addressLimit. Text passes math.MaxInt, Go's string
-// addressability bound; tests pass a smaller limit to reach the checked
-// refusal without allocating an unaddressable coefficient. Inline text is
-// at most inlineTextMax bytes, far below any real address limit.
+// Text returns the canonical text for d bounded by c's Budget
+// (MaxOutputBytes and MaxAllocBytes).
+func (c Context) Text(d Decimal) (string, error) {
+	b := c.Budget()
+	return d.textBudget(b.MaxOutputBytes, b.MaxAllocBytes, math.MaxInt, "Context.Text")
+}
+
+// AppendText appends the canonical text for d to dst bounded by c's Budget
+// (MaxOutputBytes and MaxAllocBytes). On refusal it returns dst unchanged.
+func (c Context) AppendText(dst []byte, d Decimal) ([]byte, error) {
+	b := c.Budget()
+	if d.slow == nil {
+		return d.appendInlineTextOp(dst, b.MaxOutputBytes, "Context.AppendText")
+	}
+	return d.appendSlowTextBudget(dst, b.MaxOutputBytes, b.MaxAllocBytes, "Context.AppendText")
+}
+
+func (d Decimal) textBudget(maxBytes, maxAlloc, addressLimit uint64, op string) (string, error) {
+	if maxAlloc != 0 && d.slow != nil {
+		layout, err := d.slowTextLayoutOp(maxBytes, addressLimit, op)
+		if err != nil {
+			return "", err
+		}
+		if err := (limits{MaxAllocBytes: maxAlloc}).checkAlloc(op, layout.size); err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		b.Grow(int(layout.size))
+		var chunk [512]byte
+		i := layout.emit(chunk[:], &b)
+		b.Write(chunk[:i])
+		return b.String(), nil
+	}
+	s, err := d.textOp(maxBytes, addressLimit, op)
+	if err != nil {
+		return "", err
+	}
+	if maxAlloc != 0 && uint64(len(s)) > maxAlloc {
+		return "", budgetError(op, AxisAllocBytes, maxAlloc)
+	}
+	return s, nil
+}
+
 func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
+	return d.textOp(maxBytes, addressLimit, "Text")
+}
+
+func (d Decimal) textOp(maxBytes, addressLimit uint64, op string) (string, error) {
 	if d.slow == nil {
 		if d.words.hi == 0 {
 			w := d.words.lo
@@ -63,7 +105,7 @@ func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 					lo, hi, n = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
 				}
 				if maxBytes != 0 && uint64(n) > maxBytes {
-					return "", newError("Text", ErrInsufficientStorage)
+					return "", budgetError(op, AxisOutputBytes, maxBytes)
 				}
 				var b [16]byte
 				binary.LittleEndian.PutUint64(b[0:8], lo)
@@ -78,7 +120,7 @@ func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 				lz := bits.TrailingZeros64(zHi|(1<<56)) >> 3 // 0..7
 				i := 8 + lz - int(neg)
 				if maxBytes != 0 && uint64(24-i) > maxBytes {
-					return "", newError("Text", ErrInsufficientStorage)
+					return "", budgetError(op, AxisOutputBytes, maxBytes)
 				}
 				var b [24]byte
 				binary.LittleEndian.PutUint64(b[16:24], zLo|0x3030_3030_3030_3030)
@@ -89,32 +131,30 @@ func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
 				return string(b[i:]), nil
 			}
 			if e <= 0 && (-e <= 6 || -e <= int64(wordDigits(w))+5) {
-				return d.textInlinePlain(maxBytes, int(-e))
+				return d.textInlinePlainOp(maxBytes, int(-e), op)
 			}
 		}
-		return d.textInlineOther(maxBytes)
+		return d.textInlineOtherOp(maxBytes, op)
 	}
-	return d.textSlow(maxBytes, addressLimit)
+	return d.textSlowOp(maxBytes, addressLimit, op)
 }
 
-func (d Decimal) textInlinePlain(maxBytes uint64, frac int) (string, error) {
-	// One-word plain text is at most a sign, 20 digits, a point and 5 leading
-	// fraction zeros: 28 bytes, which fits in [32]byte.
+func (d Decimal) textInlinePlainOp(maxBytes uint64, frac int, op string) (string, error) {
 	var b [32]byte
 	i := emitInlinePlain(b[:], d.words.lo, frac, d.negative())
 	if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
-		return "", newError("Text", ErrInsufficientStorage)
+		return "", budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	return string(b[i:]), nil
 }
 
-func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
+func (d Decimal) textInlineOtherOp(maxBytes uint64, op string) (string, error) {
 	var buf [inlineTextMax]byte
 	if d.words.hi == 0 {
 		n := wordDigits(d.words.lo)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
-			return "", newError("Text", ErrInsufficientStorage)
+			return "", budgetError(op, AxisOutputBytes, maxBytes)
 		}
 		d.emitWordText(buf[:size], n)
 		return string(buf[:size]), nil
@@ -122,19 +162,17 @@ func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
 	c := splitWide(d.words)
 	size := d.inlineTextSize(c.n)
 	if maxBytes != 0 && uint64(size) > maxBytes {
-		return "", newError("Text", ErrInsufficientStorage)
+		return "", budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	d.emitWideText(buf[:size], c)
 	return string(buf[:size]), nil
 }
 
-func (d Decimal) textSlow(maxBytes, addressLimit uint64) (string, error) {
-	layout, err := d.slowTextLayout(maxBytes, addressLimit)
+func (d Decimal) textSlowOp(maxBytes, addressLimit uint64, op string) (string, error) {
+	layout, err := d.slowTextLayoutOp(maxBytes, addressLimit, op)
 	if err != nil {
 		return "", err
 	}
-	// The builder holds the one allocation; the digits are staged through
-	// a stack chunk.
 	var b strings.Builder
 	b.Grow(int(layout.size))
 	var chunk [512]byte
@@ -162,6 +200,10 @@ type slowText struct {
 // with Text's storage error when the exact size exceeds a positive maxBytes
 // or addressLimit, before any allocation or signed size arithmetic.
 func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error) {
+	return d.slowTextLayoutOp(maxBytes, addressLimit, "Text")
+}
+
+func (d Decimal) slowTextLayoutOp(maxBytes, addressLimit uint64, op string) (slowText, error) {
 	// Text and numeric equality share one read-only view of either storage
 	// band. Zero has a single emitted coefficient digit even though it stores
 	// no magnitude limbs.
@@ -174,7 +216,7 @@ func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error)
 	// or converting its digit count to signed arithmetic.
 	n, ok := checkedDigitCount(t.v.count, t.v.limb(t.v.count-1))
 	if !ok {
-		return t, newError("Text", ErrInsufficientStorage)
+		return t, newError(op, ErrInsufficientStorage)
 	}
 	if d.exponent() < 0 {
 		e := uint64(-int64(d.exponent()))
@@ -213,8 +255,11 @@ func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error)
 		}
 		t.size += 2 + uint64(wordDigits(t.expMagnitude)) // E, sign, digits
 	}
-	if maxBytes != 0 && t.size > maxBytes || t.size > addressLimit {
-		return t, newError("Text", ErrInsufficientStorage)
+	if maxBytes != 0 && t.size > maxBytes {
+		return t, budgetError(op, AxisOutputBytes, maxBytes)
+	}
+	if t.size > addressLimit {
+		return t, newError(op, ErrInsufficientStorage)
 	}
 	return t, nil
 }
@@ -305,7 +350,7 @@ func (d Decimal) appendSlowText(dst []byte) ([]byte, error) {
 // String returns canonical text, or a nonnumeric resource diagnostic when
 // the checked output size is not addressable.
 func (d Decimal) String() string {
-	return diagnoseText(d.Text(0))
+	return diagnoseText(d.Text())
 }
 
 // resourceLimitDiagnostic is String's nonnumeric result on checked refusal.
@@ -328,7 +373,30 @@ const inlineTextMax = 56
 // refusing before any append when the exact size exceeds a positive quota.
 // Common short plain scales pack left-aligned in 64-bit words; all
 // other inline shapes are sized and emitted right to left into the tail.
+func (d Decimal) appendSlowTextBudget(dst []byte, maxBytes, maxAlloc uint64, op string) ([]byte, error) {
+	layout, err := d.slowTextLayoutOp(maxBytes, math.MaxInt, op)
+	if err != nil {
+		return dst, err
+	}
+	if layout.size > uint64(math.MaxInt)-uint64(len(dst)) {
+		return dst, newError(op, ErrInsufficientStorage)
+	}
+	if maxAlloc != 0 && int(layout.size) > cap(dst)-len(dst) {
+		if err := (limits{MaxAllocBytes: maxAlloc}).checkAlloc(op, uint64(len(dst))+layout.size); err != nil {
+			return dst, err
+		}
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, int(layout.size))[:start+int(layout.size)]
+	layout.emit(dst[start:], nil)
+	return dst, nil
+}
+
 func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
+	return d.appendInlineTextOp(dst, maxBytes, "Text")
+}
+
+func (d Decimal) appendInlineTextOp(dst []byte, maxBytes uint64, op string) ([]byte, error) {
 	if d.words.hi == 0 {
 		w := d.words.lo
 		e := int64(d.exponent())
@@ -356,7 +424,7 @@ func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 				lo, hi, size = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
 			}
 			if maxBytes != 0 && uint64(size) > maxBytes {
-				return dst, newError("Text", ErrInsufficientStorage)
+				return dst, budgetError(op, AxisOutputBytes, maxBytes)
 			}
 			var b [16]byte
 			binary.LittleEndian.PutUint64(b[0:8], lo)
@@ -369,7 +437,7 @@ func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 		n := wordDigits(w)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
-			return dst, newError("Text", ErrInsufficientStorage)
+			return dst, budgetError(op, AxisOutputBytes, maxBytes)
 		}
 		start := len(dst)
 		dst = slices.Grow(dst, size)[:start+size]
@@ -379,7 +447,7 @@ func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
 	c := splitWide(d.words)
 	size := d.inlineTextSize(c.n)
 	if maxBytes != 0 && uint64(size) > maxBytes {
-		return dst, newError("Text", ErrInsufficientStorage)
+		return dst, budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	start := len(dst)
 	dst = slices.Grow(dst, size)[:start+size]

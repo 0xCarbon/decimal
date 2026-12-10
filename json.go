@@ -98,10 +98,11 @@ func (n *NullDecimal) unmarshalJSONFallback(raw []byte) error {
 	return nil
 }
 
-// ParseJSONWithBudget charges raw input bytes before framing and significant
-// decoded coefficient digits after decimal syntax and range checks.
-func ParseJSONWithBudget(raw []byte, budget Budget) (Decimal, error) {
-	return parseJSONWithBudget(raw, budgetText(budget), "ParseJSONWithBudget")
+// ParseJSON parses one JSON number or string under c's budget: MaxInputBytes
+// bounds len(raw) before framing, MaxDigits caps decoded coefficient digits,
+// and MaxAllocBytes caps heap allocation.
+func (c Context) ParseJSON(raw []byte) (Decimal, error) {
+	return parseJSONWithBudget(raw, c.textLimits(), "Context.ParseJSON")
 }
 
 // parseJSONWithBudget returns a short token within both budgets from
@@ -121,13 +122,13 @@ func parseJSONWithBudget(raw []byte, budget textLimits, op string) (Decimal, err
 // parse of the decoded text.
 func parseJSONGeneral(raw []byte, budget textLimits, op string) (Decimal, error) {
 	if budget.MaxInputBytes != 0 && uint64(len(raw)) > budget.MaxInputBytes {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
 	}
 	token := codec.TrimJSONSpace(raw)
 	if len(token) == 0 {
 		return jsonSyntaxError(op, token)
 	}
-	digits := textLimits{MaxDigits: budget.MaxDigits}
+	digits := textLimits{MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes}
 	switch {
 	case token[0] == '"':
 		// WalkJSONQuoted is a complete validator for one JSON string.
@@ -142,6 +143,9 @@ func parseJSONGeneral(raw []byte, budget textLimits, op string) (Decimal, error)
 		}
 		if _, ok := codec.JSONDecodeEnvelope(uint64(len(raw)), uint64(n), uint64(len(raw))); !ok {
 			return Decimal{}, newError(op, ErrInsufficientStorage)
+		}
+		if err := (limits{MaxAllocBytes: budget.MaxAllocBytes}).checkAlloc(op, uint64(n)); err != nil {
+			return Decimal{}, err
 		}
 		buf := make([]byte, n)
 		filled, ok := codec.WalkJSONQuoted(token, buf)
@@ -307,5 +311,5 @@ func jsonNumber(b []byte) bool {
 }
 
 func jsonSyntaxError(op string, token []byte) (Decimal, error) {
-	return Decimal{}, &Error{Op: op, Input: string(token), Code: ErrConversionSyntax, Condition: ConversionSyntax}
+	return Decimal{}, &Error{Op: op, Input: truncateInput(token), Code: ErrConversionSyntax, Condition: ConversionSyntax}
 }

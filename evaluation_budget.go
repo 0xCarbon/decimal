@@ -10,18 +10,20 @@ import (
 )
 
 // evaluationStatus avoids allocated public errors inside nested evaluation.
-// A zero code is success. A resource identifies only a supplied-quota refusal.
+// A zero code is success. A non-zero resource identifies a supplied-quota
+// refusal.
 type evaluationStatus struct {
 	code     ErrorCode
-	resource EvaluationResource
+	resource BudgetAxis
 	limit    uint64
 }
 
 type evaluationMeter struct {
-	budget    Budget
-	remaining uint64
-	liveBytes uint64
-	spent     uint64 // finite charges so far: MaxWork − remaining unless reset
+	budget     Budget
+	remaining  uint64
+	liveBytes  uint64
+	allocBytes uint64
+	spent      uint64 // finite charges so far: MaxWork − remaining unless reset
 }
 
 // evaluationAllocation belongs to exactly one owner, not each borrowed view.
@@ -34,7 +36,11 @@ func newEvaluationMeter(budget Budget) evaluationMeter {
 }
 
 func (m *evaluationMeter) unitRefusal() evaluationStatus {
-	return evaluationStatus{code: ErrInsufficientStorage, resource: EvaluationUnits, limit: m.budget.MaxWork}
+	return evaluationStatus{code: ErrInsufficientStorage, resource: AxisWork, limit: m.budget.MaxWork}
+}
+
+func (m *evaluationMeter) allocRefusal() evaluationStatus {
+	return evaluationStatus{code: ErrInsufficientStorage, resource: AxisAllocBytes, limit: m.budget.MaxAllocBytes}
 }
 
 // phase admits independently proved arithmetic/allocation envelopes. Unlimited
@@ -61,10 +67,20 @@ func (m *evaluationMeter) admitObject(rawBytes uint64) (evaluationAllocation, ev
 	var tally tariff.Tally
 	heap := tariff.AllocBound(&tally, rawBytes)
 	if tally.Overflow {
+		if m.budget.MaxAllocBytes != 0 {
+			return evaluationAllocation{}, m.allocRefusal()
+		}
 		if m.budget.MaxWork != 0 {
 			return evaluationAllocation{}, m.unitRefusal()
 		}
 		return evaluationAllocation{}, evaluationStatus{code: ErrInsufficientStorage}
+	}
+	if m.budget.MaxAllocBytes != 0 {
+		next, carry := bits.Add64(m.allocBytes, heap, 0)
+		if carry != 0 || next > m.budget.MaxAllocBytes {
+			return evaluationAllocation{}, m.allocRefusal()
+		}
+		m.allocBytes = next
 	}
 	if s := m.phase(rawBytes, heap); s.code != 0 {
 		return evaluationAllocation{}, s
@@ -86,11 +102,10 @@ func (m *evaluationMeter) physical(rawBytes uint64) evaluationStatus {
 }
 
 func (m *evaluationMeter) addressable(rawBytes uint64) (uint64, evaluationStatus) {
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	maxAddress := runtimeBigIntTarget.maxAddressBytes
-	physical, rounded := bigIntRoundObject(rawBytes)
+	rt := tariff.RuntimeTarget()
+	physical, rounded := tariff.RoundPage(rawBytes)
 	live, carry := bits.Add64(m.liveBytes, physical, 0)
-	if maxObject == 0 || !rounded || rawBytes > uint64(math.MaxInt) || physical > maxObject || carry != 0 || live > maxAddress {
+	if rt.MaxObjectBytes == 0 || !rounded || rawBytes > uint64(math.MaxInt) || physical > rt.MaxObjectBytes || carry != 0 || live > rt.MaxAddressBytes {
 		return 0, evaluationStatus{code: ErrInsufficientStorage}
 	}
 	return physical, evaluationStatus{}
@@ -109,19 +124,19 @@ func (m *evaluationMeter) release(allocation evaluationAllocation) {
 func (m *evaluationMeter) resultDigits(n uint64) evaluationStatus {
 	n = max(n, 1)
 	if m.budget.MaxDigits != 0 && n > m.budget.MaxDigits {
-		return evaluationStatus{code: ErrInsufficientStorage, resource: EvaluationCoefficientDigits, limit: m.budget.MaxDigits}
+		return evaluationStatus{code: ErrInsufficientStorage, resource: AxisDigits, limit: m.budget.MaxDigits}
 	}
 	return evaluationStatus{}
 }
 
 // evaluationFailure constructs the one outer public error after internal work
-// has stopped. Embedded Error is stored by value in the quota object.
+// has stopped.
 func evaluationFailure(op string, s evaluationStatus) error {
 	if s.code == 0 {
 		return nil
 	}
-	if s.resource != 0 {
-		return &Error{Op: op, Code: ErrInsufficientStorage, Condition: InsufficientStorage, Resource: s.resource, Limit: s.limit}
+	if s.resource != AxisNone {
+		return budgetError(op, s.resource, s.limit)
 	}
 	return newError(op, s.code)
 }

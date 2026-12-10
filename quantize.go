@@ -3,6 +3,7 @@
 package decimal
 
 import (
+	"math"
 	"math/bits"
 )
 
@@ -28,31 +29,49 @@ func (d Decimal) Quantize(targetExponent int32, mode RoundingMode) (Decimal, Con
 	return d.quantizeFallback(targetExponent, mode, "Quantize")
 }
 
-// QuantizeWithContext rounds to an explicit stored exponent under ctx.
-func (d Decimal) QuantizeWithContext(targetExponent int32, ctx Context) (Decimal, Conditions, error) {
-	return d.quantize(targetExponent, ctx, ctx.arith, "QuantizeWithContext")
-}
-
-// RoundToIntegral rounds to stored exponent zero under the selected mode.
-func (d Decimal) RoundToIntegral(mode RoundingMode) (Decimal, Conditions, error) {
-	if mode > Exact {
-		return quantizeInvalidMode("RoundToIntegral")
+// Round rounds d to places decimal places under mode (an intuitive complement
+// to Quantize with targetExponent = -places). Positive places keeps fractional
+// digits (Round(2, TiesAwayFromZero) rounds to cents); zero rounds to an
+// integer; negative places rounds to powers of ten (Round(-2, ...) rounds to
+// hundreds). places == math.MinInt32 returns ErrExponentRange.
+func (d Decimal) Round(places int32, mode RoundingMode) (Decimal, error) {
+	if places == math.MinInt32 {
+		return Decimal{}, newError("Round", ErrExponentRange)
 	}
-	if d.exponent() == 0 {
-		return d, 0, nil
+	if mode > Exact {
+		return Decimal{}, newError("Round", ErrInvalidContext)
+	}
+	target := -places
+	if d.exponent() == target {
+		return d, nil
 	}
 	if d.slow == nil {
 		if d.words.lo|d.words.hi == 0 {
-			return Decimal{}, 0, nil
+			return zeroDecimal(target), nil
 		}
-		if result, events, refused, ok := inlineQuantize(d, 0, mode); ok {
+		if result, _, refused, ok := inlineQuantize(d, target, mode); ok {
 			if refused {
-				return contextExactRefusal("RoundToIntegral")
+				return Decimal{}, conditionError("Round", Inexact, "")
 			}
-			return result, events, nil
+			return result, nil
 		}
 	}
-	return d.quantizeFallback(0, mode, "RoundToIntegral")
+	result, _, err := d.quantizeFallback(target, mode, "Round")
+	return result, err
+}
+
+// Quantize rounds d to an explicit stored exponent under c.
+func (c Context) Quantize(d Decimal, targetExponent int32) (Decimal, Conditions, error) {
+	return d.quantize(targetExponent, c, c.limits(), "Context.Quantize")
+}
+
+// Round rounds d to places decimal places under c (targetExponent = -places).
+// places == math.MinInt32 returns ErrExponentRange.
+func (c Context) Round(d Decimal, places int32) (Decimal, Conditions, error) {
+	if places == math.MinInt32 {
+		return contextFailure("Context.Round", ErrExponentRange)
+	}
+	return d.quantize(-places, c, c.limits(), "Context.Round")
 }
 
 //go:noinline
@@ -60,9 +79,9 @@ func (d Decimal) quantizeFallback(targetExponent int32, mode RoundingMode, op st
 	return d.quantizeLimbs(targetExponent, Context{rounding: mode}, limits{}, op)
 }
 
-// RoundToIntegralWithContext rounds to stored exponent zero under ctx.
-func (d Decimal) RoundToIntegralWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.quantize(0, ctx, ctx.arith, "RoundToIntegralWithContext")
+// RoundToIntegral rounds d to stored exponent zero under c.
+func (c Context) RoundToIntegral(d Decimal) (Decimal, Conditions, error) {
+	return d.quantize(0, c, c.limits(), "Context.RoundToIntegral")
 }
 
 func quantizeInvalidMode(op string) (Decimal, Conditions, error) {
@@ -197,15 +216,24 @@ func quantizeAllNines(v *coefficientView, k uint64) bool {
 }
 
 func (d Decimal) quantize(target int32, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
-	if d.slow == nil && budget.admits(inlineResultDigits, inlineQuantizeWork) && !d.isZero() && (!ctx.guarded || quantizeTargetStorable(target, &ctx)) {
+	if ctx.rounding > Exact {
+		return quantizeInvalidMode(op)
+	}
+	if d.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) && !d.isZero() && (!ctx.guarded() || quantizeTargetStorable(target, &ctx)) {
 		if result, events, refused, ok := inlineQuantize(d, target, ctx.rounding); ok {
 			if refused {
 				return contextExactRefusal(op)
 			}
 			if ctx.precision == 0 {
+				if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(result, events, ctx.traps, op)
 			}
 			if fits, subnormal := quantizeInlineFits(result, target, &ctx); fits {
+				if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(result, events|subnormal, ctx.traps, op)
 			}
 		}
@@ -216,11 +244,11 @@ func (d Decimal) quantize(target int32, ctx Context, budget limits, op string) (
 // quantizeTargetStorable is quantizeLimbs' first refusal, negated: a guarded
 // context stores only targets in [Etiny, Emax].
 func quantizeTargetStorable(target int32, ctx *Context) bool {
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return true
 	}
-	etiny := int64(ctx.guards.Emin) - int64(ctx.precision-1)
-	return int64(target) >= etiny && target <= ctx.guards.Emax
+	etiny := int64(ctx.emin) - int64(ctx.precision-1)
+	return int64(target) >= etiny && target <= ctx.emax
 }
 
 // quantizeInlineFits applies quantizeLimbs' precision and guard checks to
@@ -237,11 +265,11 @@ func quantizeInlineFits(result Decimal, target int32, ctx *Context) (fits bool, 
 	if ctx.precision != 0 && length > uint64(ctx.precision) {
 		return false, 0
 	}
-	if ctx.guarded && !zero {
-		if length > uint64(int64(ctx.guards.Emax)-int64(target)+1) {
+	if ctx.guarded() && !zero {
+		if length > uint64(int64(ctx.emax)-int64(target)+1) {
 			return false, 0
 		}
-		if threshold := int64(ctx.guards.Emin) - int64(target) + 1; threshold > 0 && length < uint64(threshold) {
+		if threshold := int64(ctx.emin) - int64(target) + 1; threshold > 0 && length < uint64(threshold) {
 			subnormal = Subnormal
 		}
 	}
@@ -251,16 +279,19 @@ func quantizeInlineFits(result Decimal, target int32, ctx *Context) (fits bool, 
 // quantizeLimbs is the general target-rounding path; it owns every guard,
 // precision and budget check.
 func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
-	if ctx.guarded {
-		etiny := int64(ctx.guards.Emin) - int64(ctx.precision-1)
-		if int64(target) < etiny || target > ctx.guards.Emax {
+	if ctx.guarded() {
+		etiny := int64(ctx.emin) - int64(ctx.precision-1)
+		if int64(target) < etiny || target > ctx.emax {
 			return contextFailure(op, ErrInvalidOperation)
 		}
 	}
 	if d.isZero() {
 		one := quantizeCount{lo: 1}
-		if !quantizeAdmitted(budget.MaxWork, one) || !quantizeAdmitted(budget.MaxDigits, one) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if !quantizeAdmitted(budget.MaxWork, one) {
+			return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
+		}
+		if !quantizeAdmitted(budget.MaxDigits, one) {
+			return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
 		}
 		return zeroDecimal(target), 0, nil
 	}
@@ -280,7 +311,7 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 		cut = uint64(-difference)
 	}
 	if !quantizeAdmitted(budget.MaxWork, base) {
-		return contextFailure(op, ErrInsufficientStorage)
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	if shrink {
 		events = Rounded | Inexact
@@ -310,17 +341,20 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 	if ctx.precision != 0 && length.cmpUint(uint64(ctx.precision)) > 0 {
 		return contextFailure(op, ErrInvalidOperation)
 	}
-	if ctx.guarded && !zero {
-		if length.cmpUint(uint64(int64(ctx.guards.Emax)-int64(target)+1)) > 0 {
+	if ctx.guarded() && !zero {
+		if length.cmpUint(uint64(int64(ctx.emax)-int64(target)+1)) > 0 {
 			return contextFailure(op, ErrInvalidOperation)
 		}
-		threshold := int64(ctx.guards.Emin) - int64(target) + 1
+		threshold := int64(ctx.emin) - int64(target) + 1
 		if threshold > 0 && length.cmpUint(uint64(threshold)) < 0 {
 			events |= Subnormal
 		}
 	}
-	if !quantizeAdmitted(budget.MaxDigits, length) || !quantizeAdmitted(budget.MaxWork, work) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if !quantizeAdmitted(budget.MaxDigits, length) {
+		return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+	}
+	if !quantizeAdmitted(budget.MaxWork, work) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	count, err := quantizePhysicalCount(length, op)
 	if err != nil {
@@ -363,6 +397,9 @@ func (d Decimal) quantizeLimbs(target int32, ctx Context, budget limits, op stri
 		out := inline[:count]
 		fill(out)
 		return contextOutcome(publishInlineArithmetic(out, target, d.negative()), events, ctx.traps, op)
+	}
+	if err := publishAllocCheck(budget, length.lo, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
 	}
 	if count <= slowSmallLimbs {
 		var scratch [slowSmallLimbs]uint32

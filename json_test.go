@@ -74,7 +74,7 @@ func TestInteropJSONFramingAndBudget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.raw)
-			got, err := ParseJSONWithBudget(raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: uint64(len(tc.digits))})
+			got, err := BudgetContext(Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: uint64(len(tc.digits))}).ParseJSON(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,28 +95,28 @@ func TestInteropJSONFramingAndBudget(t *testing.T) {
 	}
 
 	raw := []byte(` "\u0031.10" `)
-	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw) - 1)}, "ParseJSONWithBudget", ErrInsufficientStorage)
+	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw) - 1)}, "Context.ParseJSON", ErrInsufficientStorage)
 	// A decoded digit-cap refusal is a resource refusal of bytes: an
 	// *Error without a copy.
-	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: 2}, "ParseJSONWithBudget", ErrInsufficientStorage)
-	checkJSONOperationError(t, []byte(`01`), Budget{MaxInputBytes: 1}, "ParseJSONWithBudget", ErrInsufficientStorage)
-	checkJSONParseError(t, []byte(`01`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, "01")
-	checkJSONParseError(t, []byte(`"123e9999999999999999999"`), Budget{MaxDigits: 1}, "ParseJSONWithBudget", ErrExponentRange, "123e9999999999999999999")
+	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: 2}, "Context.ParseJSON", ErrInsufficientStorage)
+	checkJSONOperationError(t, []byte(`01`), Budget{MaxInputBytes: 1}, "Context.ParseJSON", ErrInsufficientStorage)
+	checkJSONParseError(t, []byte(`01`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, "01")
+	checkJSONParseError(t, []byte(`"123e9999999999999999999"`), Budget{MaxDigits: 1}, "Context.ParseJSON", ErrExponentRange, "123e9999999999999999999")
 	for _, raw := range [][]byte{[]byte(`null`), []byte(`true`), []byte(`[]`), []byte(`{}`), []byte("\v\"1\"")} {
-		checkJSONParseError(t, raw, Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(bytes.Trim(raw, " \t\r\n")))
+		checkJSONParseError(t, raw, Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(bytes.Trim(raw, " \t\r\n")))
 	}
-	checkJSONParseError(t, []byte(`"null"`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, "null")
+	checkJSONParseError(t, []byte(`"null"`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, "null")
 	badUTF8 := []byte{'"', 0xff, '"'}
 	if !json.Valid(badUTF8) {
 		t.Fatal("active Go JSON validity path changed")
 	}
-	checkJSONParseError(t, badUTF8, Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(badUTF8))
-	checkJSONParseError(t, []byte(`"\ud800"`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(utf8.RuneError))
+	checkJSONParseError(t, badUTF8, Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(badUTF8))
+	checkJSONParseError(t, []byte(`"\ud800"`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(utf8.RuneError))
 }
 
 func checkJSONOperationError(t *testing.T, raw []byte, budget Budget, op string, code ErrorCode) {
 	t.Helper()
-	got, err := ParseJSONWithBudget(raw, budget)
+	got, err := BudgetContext(budget).ParseJSON(raw)
 	var oe *Error
 	if !errors.Is(err, code) || !errors.As(err, &oe) || oe.Op != op || oe.Code != code || oe.Condition != InsufficientStorage || got.coefficientDigits() != "0" || got.exponent() != 0 {
 		t.Fatalf("operation error: result=%q error=%#v", got.String(), err)
@@ -125,7 +125,7 @@ func checkJSONOperationError(t *testing.T, raw []byte, budget Budget, op string,
 
 func checkJSONParseError(t *testing.T, raw []byte, budget Budget, op string, code ErrorCode, input string) {
 	t.Helper()
-	got, err := ParseJSONWithBudget(raw, budget)
+	got, err := BudgetContext(budget).ParseJSON(raw)
 	var pe *Error
 	condition := ConversionSyntax
 	if code == ErrExponentRange {
@@ -293,17 +293,17 @@ func TestInteropJSONQuotedInputAccepted(t *testing.T) {
 // syntax before the parser.
 func TestInteropJSONQuotedLiberalBeforeParser(t *testing.T) {
 	t.Parallel()
-	scaled, err := ParseJSONWithBudget([]byte(`"1.10"`), Budget{})
+	scaled, err := BudgetContext(Budget{}).ParseJSON([]byte(`"1.10"`))
 	if err != nil || scaled.coefficientDigits() != "110" || scaled.exponent() != -2 {
 		t.Fatalf("quoted 1.10 scale changed: digits=%q exponent=%d error=%v", scaled.coefficientDigits(), scaled.exponent(), err)
 	}
-	got, err := ParseJSONWithBudget([]byte(`"01"`), Budget{})
+	got, err := BudgetContext(Budget{}).ParseJSON([]byte(`"01"`))
 	if err != nil || got.coefficientDigits() != "1" || got.exponent() != 0 {
 		t.Fatalf("quoted liberal decimal=%q, %v", got.String(), err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`01`), Budget{})
+	_, err = BudgetContext(Budget{}).ParseJSON([]byte(`01`))
 	var parse *Error
-	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Op != "ParseJSONWithBudget" || parse.Input != "01" {
+	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Op != "Context.ParseJSON" || parse.Input != "01" {
 		t.Fatalf("bare invalid JSON number=%#v", err)
 	}
 }
@@ -314,31 +314,31 @@ func TestInteropJSONRawPrechargeAndDecodedDigitCap(t *testing.T) {
 	t.Parallel()
 	raw := []byte(` "\u0031.10" `)
 	R := uint64(len(raw))
-	value, err := ParseJSONWithBudget(raw, Budget{MaxInputBytes: R - 1})
+	value, err := BudgetContext(Budget{MaxInputBytes: R - 1}).ParseJSON(raw)
 	var operation *Error
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) ||
-		operation.Op != "ParseJSONWithBudget" || operation.Condition != InsufficientStorage ||
+		operation.Op != "Context.ParseJSON" || operation.Condition != InsufficientStorage ||
 		value.coefficientDigits() != "0" || value.exponent() != 0 {
 		t.Fatalf("R-1 precharge: value=%q error=%#v", value.String(), err)
 	}
 	// The decoded digit-cap refusal is a resource refusal of bytes: an
 	// *Error without a copy.
-	value, err = ParseJSONWithBudget(raw, Budget{MaxInputBytes: R, MaxDigits: 2})
+	value, err = BudgetContext(Budget{MaxInputBytes: R, MaxDigits: 2}).ParseJSON(raw)
 	operation = nil
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) ||
-		operation.Op != "ParseJSONWithBudget" || operation.Condition != InsufficientStorage ||
+		operation.Op != "Context.ParseJSON" || operation.Condition != InsufficientStorage ||
 		value.coefficientDigits() != "0" || value.exponent() != 0 {
 		t.Fatalf("decoded d-1 cap: value=%q error=%#v", value.String(), err)
 	}
-	value, err = ParseJSONWithBudget(raw, Budget{MaxInputBytes: R, MaxDigits: 3})
+	value, err = BudgetContext(Budget{MaxInputBytes: R, MaxDigits: 3}).ParseJSON(raw)
 	if err != nil || value.coefficientDigits() != "110" || value.exponent() != -2 {
 		t.Fatalf("R/d exact admission: value=%q error=%v", value.String(), err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`01`), Budget{MaxInputBytes: 1})
+	_, err = BudgetContext(Budget{MaxInputBytes: 1}).ParseJSON([]byte(`01`))
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) {
 		t.Fatalf("invalid JSON must still be precharged before framing: %v", err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`"12x"`), Budget{MaxDigits: 1})
+	_, err = BudgetContext(Budget{MaxDigits: 1}).ParseJSON([]byte(`"12x"`))
 	var parse *Error
 	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Input != "12x" {
 		t.Fatalf("decoded syntax must precede digit cap: %v", err)
@@ -403,19 +403,19 @@ func TestInteropJSONInboundCarriersAndReceiverOwnership(t *testing.T) {
 	if !errors.Is(err, ErrInvalidOperation) || !errors.As(err, &op) || op.Op != "UnmarshalJSON" || op.Condition != InvalidOperation {
 		t.Fatalf("nil receiver: %#v", err)
 	}
-	value, err := ParseJSONWithBudget(digits, Budget{MaxInputBytes: uint64(len(digits)) - 1})
+	value, err := BudgetContext(Budget{MaxInputBytes: uint64(len(digits)) - 1}).ParseJSON(digits)
 	op = nil
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "ParseJSONWithBudget" ||
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.ParseJSON" ||
 		op.Condition != InsufficientStorage || !isZeroValue(value) {
 		t.Fatalf("predecode R-1 refusal: %v, %#v", value, err)
 	}
-	value, err = ParseJSONWithBudget(digits, Budget{MaxDigits: 3})
+	value, err = BudgetContext(Budget{MaxDigits: 3}).ParseJSON(digits)
 	op = nil
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "ParseJSONWithBudget" ||
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.ParseJSON" ||
 		op.Condition != InsufficientStorage || op.Input != "" || !isZeroValue(value) {
 		t.Fatalf("decoded coefficient cap: %v, %#v", value, err)
 	}
-	if value, err = ParseJSONWithBudget(digits, Budget{MaxDigits: 4}); err != nil || value.String() != "1234" {
+	if value, err = BudgetContext(Budget{MaxDigits: 4}).ParseJSON(digits); err != nil || value.String() != "1234" {
 		t.Fatalf("decoded coefficient at cap: %v, %v", value, err)
 	}
 	holder := MustParse(strings.Repeat("9", 70) + ".00")
@@ -470,7 +470,8 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 		return []byte("\"1" + body + "\"")
 	}
 	allocs := func(raw []byte, budget Budget) (float64, uint64) {
-		run := func() { _, _ = ParseJSONWithBudget(raw, budget) }
+		ctx := BudgetContext(budget)
+		run := func() { _, _ = ctx.ParseJSON(raw) }
 		// Both operands of the byte comparison need an uncontaminated
 		// sample. A zero limit takes the least of all three cold readings;
 		// unrelated goroutines can only add to TotalAlloc.
@@ -503,7 +504,7 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 	if capCount != 2 || capBytes+1<<10 < d || capBytes > d+8<<10 {
 		t.Fatalf("decoded digit-cap refusal: %v allocations, %d bytes; want the decode buffer and the error only", capCount, capBytes)
 	}
-	if count := testing.AllocsPerRun(20, func() { _, _ = ParseJSONWithBudget([]byte("\"\\u0031.10\""), Budget{}) }); count != 0 {
+	if count := testing.AllocsPerRun(20, func() { _, _ = BudgetContext(Budget{}).ParseJSON([]byte("\"\\u0031.10\"")) }); count != 0 {
 		t.Fatalf("short escaped token: %v allocations, want 0", count)
 	}
 }
@@ -525,8 +526,8 @@ func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFast
 	_, inline := decodeJSONInline(token, 0)
 	_, fast := decodeJSONInline(token, budget.MaxDigits)
 	fast = fast && (budget.MaxInputBytes == 0 || uint64(len(raw)) <= budget.MaxInputBytes)
-	got, gotErr := parseJSONWithBudget([]byte(raw), budgetText(budget), "ParseJSONWithBudget")
-	general, generalErr := parseJSONGeneral([]byte(raw), budgetText(budget), "ParseJSONWithBudget")
+	got, gotErr := parseJSONWithBudget([]byte(raw), budgetText(budget), "Context.ParseJSON")
+	general, generalErr := parseJSONGeneral([]byte(raw), budgetText(budget), "Context.ParseJSON")
 	if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
 		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
 		t.Fatalf("%q under %+v: (%+v %#x, %v) differs from the general path (%+v %#x, %v)", raw, budget,
@@ -672,9 +673,9 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 	// Error, the digit refusal of a quoted or bare token too.
 	for _, raw := range []string{"12.50", `"12.50"`} {
 		for _, budget := range []Budget{{MaxInputBytes: uint64(len(raw) - 1)}, {MaxDigits: 3}} {
-			_, err := ParseJSONWithBudget([]byte(raw), budget)
+			_, err := BudgetContext(budget).ParseJSON([]byte(raw))
 			var oe *Error
-			if !errors.As(err, &oe) || oe.Op != "ParseJSONWithBudget" || !errors.Is(err, ErrInsufficientStorage) || oe.Condition != InsufficientStorage {
+			if !errors.As(err, &oe) || oe.Op != "Context.ParseJSON" || !errors.Is(err, ErrInsufficientStorage) || oe.Condition != InsufficientStorage {
 				t.Fatalf("%s under %+v: %#v", raw, budget, err)
 			}
 		}

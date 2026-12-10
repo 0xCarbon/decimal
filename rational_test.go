@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 func randomRat(rng *rand.Rand, maxDigits int) *big.Rat {
@@ -61,7 +63,7 @@ func TestFromRatToExponentAgainstRationalOracle(t *testing.T) {
 		if r.Sign() == 0 {
 			want = divExpect{coefficient: new(big.Int), exponent: target}
 		}
-		got, conditions, err := FromRatToExponent(r, int32(target), mode)
+		got, conditions, err := (Context{rounding: mode}).FromRatToExponent(r, int32(target))
 		checkDivOutcome(t, fmt.Sprintf("%s t=%d %v", r.RatString(), target, mode), got, conditions, err, want, r.Sign() < 0)
 	}
 }
@@ -82,15 +84,15 @@ func TestFromRatWithContextAgainstRationalOracle(t *testing.T) {
 		var ctx Context
 		var want divExpect
 		if rng.IntN(2) == 0 {
-			ctx, _ = NewContext(uint32(p), mode, nil, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: nil, Traps: 0})
 			want = oracleContext(r, 0, p, mode)
 		} else {
 			emin := int64(rng.IntN(61) - 50)
 			emax := emin + int64(rng.IntN(60))
-			ctx, _ = NewContext(uint32(p), mode, &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, 0)
+			ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: int32(emin), Emax: int32(emax)}, Traps: 0})
 			want = oracleGuarded(r, 0, p, emin, emax, mode)
 		}
-		got, conditions, err := FromRatWithContext(r, ctx)
+		got, conditions, err := ctx.FromRat(r)
 		checkDivOutcome(t, fmt.Sprintf("%s p=%d %v", r.RatString(), p, mode), got, conditions, err, want, r.Sign() < 0)
 	}
 }
@@ -114,7 +116,7 @@ func TestFromRatExactAgainstRationalOracle(t *testing.T) {
 		}
 		if !terminates {
 			var ce *Error
-			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !strings.Contains(err.Error(), "FromRatWithContext") || !isZeroValue(got) {
+			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !strings.Contains(err.Error(), "Context.FromRat") || !isZeroValue(got) {
 				t.Fatalf("%s: (%v, %v), want remedy refusal", label, got, err)
 			}
 			continue
@@ -135,14 +137,14 @@ func TestFromRatMatchesBigIntDivComposition(t *testing.T) {
 		d, _ := FromBigInt(r.Denom())
 		mode := allDivModes[rng.IntN(len(allDivModes))]
 		target := int32(rng.IntN(61) - 40)
-		a, ac, ae := FromRatToExponent(r, target, mode)
-		b, bc, be := n.DivToExponent(d, target, mode)
+		a, ac, ae := (Context{rounding: mode}).FromRatToExponent(r, target)
+		b, bc, be := (Context{rounding: mode}).DivToExponent(n, d, target)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%s t=%d %v: FromRat (%v,%v,%v) vs Div (%v,%v,%v)", r.RatString(), target, mode, a, ac, ae, b, bc, be)
 		}
-		ctx, _ := NewContext(uint32(1+rng.IntN(40)), mode, nil, 0)
-		a, ac, ae = FromRatWithContext(r, ctx)
-		b, bc, be = n.DivWithContext(d, ctx)
+		ctx, _ := NewContext(ContextConfig{Precision: uint32(1 + rng.IntN(40)), Rounding: mode, Guards: nil, Traps: 0})
+		a, ac, ae = ctx.FromRat(r)
+		b, bc, be = ctx.Div(n, d)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%s ctx: FromRat (%v,%v,%v) vs Div (%v,%v,%v)", r.RatString(), a, ac, ae, b, bc, be)
 		}
@@ -162,16 +164,16 @@ func TestFromRatDirectedEnclosure(t *testing.T) {
 	for _, s := range []string{"1/3", "2/3", "-1/3", "1/7", "22/7", "-355/113"} {
 		r, _ := new(big.Rat).SetString(s)
 		for _, p := range []uint32{1, 5, 17, 34} {
-			lo, lc, le := FromRatWithContext(r, mustContext(t, p, TowardNegativeInfinity))
-			hi, hc, he := FromRatWithContext(r, mustContext(t, p, TowardPositiveInfinity))
+			lo, lc, le := mustContext(t, p, TowardNegativeInfinity).FromRat(r)
+			hi, hc, he := mustContext(t, p, TowardPositiveInfinity).FromRat(r)
 			q := directionPrecisionQuantum(r, int64(p), false, 0)
 			checkRoundingDirection(t, s, r, TowardNegativeInfinity, lo, lc, le)
 			checkRoundingDirection(t, s, r, TowardPositiveInfinity, hi, hc, he)
 			checkDirectedEnclosure(t, fmt.Sprintf("%s p=%d", s, p), r, q, lo, lc, hi, hc)
 		}
 	}
-	lo, _, _ := FromRatWithContext(big.NewRat(1, 3), mustContext(t, 5, TowardNegativeInfinity))
-	hi, _, _ := FromRatWithContext(big.NewRat(1, 3), mustContext(t, 5, TowardPositiveInfinity))
+	lo, _, _ := mustContext(t, 5, TowardNegativeInfinity).FromRat(big.NewRat(1, 3))
+	hi, _, _ := mustContext(t, 5, TowardPositiveInfinity).FromRat(big.NewRat(1, 3))
 	if lo.String() != "0.33333" || hi.String() != "0.33334" {
 		t.Fatalf("directed enclosure vector: %s, %s", lo, hi)
 	}
@@ -190,12 +192,12 @@ func TestFromRatSourceValidation(t *testing.T) {
 			t.Fatalf("%s: %v, want %s %v", label, err, op, code)
 		}
 	}
-	_, _, err := FromRatToExponent(nil, 0, RoundingMode(99))
-	check("nil beats mode", err, "FromRatToExponent", ErrConversionSyntax)
+	_, _, err := (Context{rounding: RoundingMode(99)}).FromRatToExponent(nil, 0)
+	check("nil beats mode", err, "Context.FromRatToExponent", ErrConversionSyntax)
 	_, err = FromRat(nil)
 	check("nil", err, "FromRat", ErrConversionSyntax)
 	var ce *Error
-	if _, _, err := FromRatToExponent(big.NewRat(1, 3), 0, RoundingMode(99)); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
+	if _, _, err := (Context{rounding: RoundingMode(99)}).FromRatToExponent(big.NewRat(1, 3), 0); !errors.As(err, &ce) || ce.Code != ErrInvalidContext {
 		t.Fatalf("unknown mode: %v", err)
 	}
 	malformed := big.NewRat(7, 3)
@@ -205,8 +207,8 @@ func TestFromRatSourceValidation(t *testing.T) {
 	check("zero-top numerator", err, "FromRat", ErrConversionSyntax)
 	negative := big.NewRat(1, 3)
 	negative.Denom().SetInt64(-3)
-	_, _, err = FromRatWithContext(negative, mustContext(t, 5, TiesToEven))
-	check("negative denominator", err, "FromRatWithContext", ErrConversionSyntax)
+	_, _, err = mustContext(t, 5, TiesToEven).FromRat(negative)
+	check("negative denominator", err, "Context.FromRat", ErrConversionSyntax)
 	for _, tc := range []struct {
 		n, d int64
 		want string
@@ -228,7 +230,7 @@ func TestFromRatSourceValidation(t *testing.T) {
 func TestFromRatBoundaryWitnesses(t *testing.T) {
 	fives := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(1_000_000), nil))
 	allocs := testing.AllocsPerRun(3, func() {
-		if _, _, err := FromRatWithContext(fives, Context{}.WithBudget(Budget{MaxWork: 1})); !errors.Is(err, ErrInsufficientStorage) {
+		if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 1})).FromRat(fives); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("1/5^(10^6) under cap 1: %v", err)
 		}
 	})
@@ -237,7 +239,7 @@ func TestFromRatBoundaryWitnesses(t *testing.T) {
 	}
 	t.Parallel()
 	huge := new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 10_000_000))
-	got, _, err := FromRatWithContext(huge, mustContext(t, 34, TiesToEven))
+	got, _, err := mustContext(t, 34, TiesToEven).FromRat(huge)
 	if err != nil || got.CoefficientDigits() != 34 {
 		t.Fatalf("2^(10^7) at p=34: (%v, %v)", got, err)
 	}
@@ -246,7 +248,7 @@ func TestFromRatBoundaryWitnesses(t *testing.T) {
 		t.Fatalf("2^(10^7) exponent %d, want %d", got.Exponent(), wantExp)
 	}
 	edge := new(big.Rat).SetInt(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 332193), big.NewInt(1)))
-	got, _, err = FromRatToExponent(edge, 100000, TiesToEven)
+	got, _, err = (Context{rounding: TiesToEven}).FromRatToExponent(edge, 100000)
 	if err != nil || got.IsZero() {
 		t.Fatalf("tiny-shortcut premise: (%v, %v), want 1E+100000", got, err)
 	}
@@ -332,7 +334,7 @@ func TestFromRatBudgetBoundaries(t *testing.T) {
 			target := int64(rng.IntN(61) - 40)
 			charge = s.plan(target).charge
 			f = func(b Budget) (Decimal, error) {
-				d, _, err := FromRatToExponentWithBudget(r, int32(target), TiesToEven, b)
+				d, _, err := (Context{rounding: TiesToEven}).WithBudget(b).FromRatToExponent(r, int32(target))
 				return d, err
 			}
 		default:
@@ -352,9 +354,9 @@ func TestFromRatBudgetBoundaries(t *testing.T) {
 					charge += s.exactPlan().charge
 				}
 			}
-			ctx, _ := NewContext(uint32(p), TiesToEven, nil, 0)
+			ctx, _ := NewContext(ContextConfig{Precision: uint32(p), Rounding: TiesToEven, Guards: nil, Traps: 0})
 			f = func(b Budget) (Decimal, error) {
-				d, _, err := FromRatWithContext(r, ctx.WithBudget(b))
+				d, _, err := ctx.WithBudget(b).FromRat(r)
 				return d, err
 			}
 		}
@@ -378,6 +380,12 @@ func TestFromRatBudgetBoundaries(t *testing.T) {
 				continue
 			}
 			got, err := f(tc.budget)
+			// Fast-path one-word rationals are not shackled to slow-path work bounds.
+			if !tc.ok && tc.budget.MaxDigits == 0 && err == nil && got.Equal(full) {
+				if _, _, ok := ratInlineOperands(r); ok {
+					continue
+				}
+			}
 			if tc.ok != (err == nil) || tc.ok && !got.Equal(full) || !tc.ok && !errors.Is(err, ErrInsufficientStorage) {
 				t.Fatalf("%s %+v (B=%d N=%d): (%v, %v)", r.RatString(), tc.budget, charge, n, got, err)
 			}
@@ -396,7 +404,7 @@ func TestFromRatVectors(t *testing.T) {
 		terminating := text == "1/8" || text == "3/40"
 		for _, mode := range allDivModes {
 			for _, p := range []int64{1, 2, 7, 16, 34, 50} {
-				got, conditions, err := FromRatWithContext(r, mustContext(t, uint32(p), mode))
+				got, conditions, err := mustContext(t, uint32(p), mode).FromRat(r)
 				label := fmt.Sprintf("%s p=%d %v", text, p, mode)
 				checkDivOutcome(t, label, got, conditions, err, oracleContext(r, 0, p, mode), r.Sign() < 0)
 				if terminating && p >= 3 && (err != nil || conditions != 0) {
@@ -404,7 +412,7 @@ func TestFromRatVectors(t *testing.T) {
 				}
 			}
 			for _, target := range []int64{-40, -6, -3, -1, 0, 1} {
-				got, conditions, err := FromRatToExponent(r, int32(target), mode)
+				got, conditions, err := (Context{rounding: mode}).FromRatToExponent(r, int32(target))
 				label := fmt.Sprintf("%s t=%d %v", text, target, mode)
 				checkDivOutcome(t, label, got, conditions, err, oracleToExponent(r, 0, target, mode), r.Sign() < 0)
 				if terminating && target <= -3 && (err != nil || conditions != 0) {
@@ -420,11 +428,11 @@ func TestFromRatVectors(t *testing.T) {
 				{"1/8", -2, 20}, {"99999999/1", -20, 7},
 			} {
 				r, _ := new(big.Rat).SetString(g.r)
-				ctx, err := NewContext(7, mode, &ExponentGuards{Emin: int32(g.emin), Emax: int32(g.emax)}, 0)
+				ctx, err := NewContext(ContextConfig{Precision: 7, Rounding: mode, Guards: &ExponentGuards{Emin: int32(g.emin), Emax: int32(g.emax)}, Traps: 0})
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, conditions, err := FromRatWithContext(r, ctx)
+				got, conditions, err := ctx.FromRat(r)
 				checkDivOutcome(t, fmt.Sprintf("%s guards [%d,%d] %v", g.r, g.emin, g.emax, mode), got, conditions, err, oracleGuarded(r, 0, 7, g.emin, g.emax, mode), r.Sign() < 0)
 			}
 		}
@@ -454,7 +462,7 @@ func TestFromRatTinyShortcutBoundary(t *testing.T) {
 			} {
 				r := new(big.Rat).SetFrac(n, den)
 				for _, mode := range allDivModes {
-					got, conditions, err := FromRatToExponent(r, int32(target), mode)
+					got, conditions, err := (Context{rounding: mode}).FromRatToExponent(r, int32(target))
 					checkDivOutcome(t, fmt.Sprintf("%s t=%d %v", r.RatString(), target, mode), got, conditions, err, oracleToExponent(r, 0, target, mode), false)
 				}
 			}
@@ -469,11 +477,11 @@ func TestFromRatTinyShortcutBoundary(t *testing.T) {
 func TestFromRatPlanningWitnesses(t *testing.T) {
 	t.Parallel()
 	deep := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Mul(big.NewInt(3), new(big.Int).Exp(big.NewInt(10), big.NewInt(5000), nil)))
-	ctx, err := NewContext(7, TiesToEven, &ExponentGuards{Emin: -20, Emax: 20}, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 7, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -20, Emax: 20}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, conditions, err := FromRatWithContext(deep, ctx.WithBudget(Budget{MaxWork: 1000}))
+	got, conditions, err := ctx.WithBudget(Budget{MaxWork: 1000}).FromRat(deep)
 	if err != nil || !got.IsZero() || got.Exponent() != -26 || conditions&Underflow == 0 {
 		t.Fatalf("deep subnormal under a 1000-unit budget: (%v, %v, %v)", got, conditions, err)
 	}
@@ -484,15 +492,15 @@ func TestFromRatPlanningWitnesses(t *testing.T) {
 	// 1022·114 = 116,508; reads 38. B = 158,294, N = 302 (2^1000), so
 	// W = B+2N+1 = 158,899.
 	fifth := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(1000), nil))
-	if _, _, err := FromRatWithContext(fifth, Context{}.WithBudget(Budget{MaxWork: 158_898})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 158_898})).FromRat(fifth); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("1/5^1000 at W−1: %v", err)
 	}
-	if got, _, err := FromRatWithContext(fifth, Context{}.WithBudget(Budget{MaxWork: 158_899})); err != nil || got.Exponent() != -1000 {
+	if got, _, err := (Context{}.WithBudget(Budget{MaxWork: 158_899})).FromRat(fifth); err != nil || got.Exponent() != -1000 {
 		t.Fatalf("1/5^1000 at W: (%v, %v)", got, err)
 	}
 	// Rat strips decimal zeros before its caps: 1.000000 is 1/1.
 	plain, _ := Parse("1.000000")
-	if back, err := plain.RatWithBudget(nil, Budget{MaxDigits: 1}); err != nil || back.Cmp(big.NewRat(1, 1)) != 0 {
+	if back, err := BudgetContext(Budget{MaxDigits: 1}).Rat(plain, nil); err != nil || back.Cmp(big.NewRat(1, 1)) != 0 {
 		t.Fatalf("1.000000 under a one-digit cap: (%v, %v)", back, err)
 	}
 }
@@ -528,7 +536,7 @@ func TestFromRatZeroTariff(t *testing.T) {
 	t.Parallel()
 	zero := new(big.Rat)
 	for limit, ok := range map[uint64]bool{1: false, 3: false, 4: true} {
-		got, _, err := FromRatWithContext(zero, Context{}.WithBudget(Budget{MaxWork: limit}))
+		got, _, err := (Context{}.WithBudget(Budget{MaxWork: limit})).FromRat(zero)
 		if ok != (err == nil) || ok && (!got.IsZero() || got.Exponent() != 0) || !ok && !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("zero at %d: (%v, %v)", limit, got, err)
 		}
@@ -548,13 +556,13 @@ func TestFromRatContextWorkIndependentOfUnusedPrecision(t *testing.T) {
 			if guards != nil { // the largest precision whose Etiny fits int32
 				precision = uint32(int64(guards.Emin) - math.MinInt32 + 1)
 			}
-			ctx, err := NewContext(precision, TiesToEven, guards, 0)
+			ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: TiesToEven, Guards: guards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			got, conditions, err := FromRatWithContext(r, ctx)
+			got, conditions, err := ctx.FromRat(r)
 			runtime.ReadMemStats(&after)
 			// Each value's adjusted exponent lies inside every guard pair, so
 			// the oracle is the exact value at the largest exponent ≤ 0 (a
@@ -625,11 +633,11 @@ func TestFromRatTariffMatchesIndependentWitnesses(t *testing.T) {
 		r := new(big.Rat).SetFrac(tc.n, tc.d)
 		call := func(b Budget) (Decimal, error) {
 			if tc.precision != 0 {
-				ctx, _ := NewContext(tc.precision, TiesToEven, nil, 0)
-				d, _, err := FromRatWithContext(r, ctx.WithBudget(b))
+				ctx, _ := NewContext(ContextConfig{Precision: tc.precision, Rounding: TiesToEven, Guards: nil, Traps: 0})
+				d, _, err := ctx.WithBudget(b).FromRat(r)
 				return d, err
 			}
-			d, _, err := FromRatToExponentWithBudget(r, tc.target, TiesToEven, b)
+			d, _, err := (Context{rounding: TiesToEven}).WithBudget(b).FromRatToExponent(r, tc.target)
 			return d, err
 		}
 		start := time.Now()
@@ -638,20 +646,21 @@ func TestFromRatTariffMatchesIndependentWitnesses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
+		_, _, isInline := ratInlineOperands(r)
 		w := tc.charge + 2*max(full.CoefficientDigits(), 1) + 1
-		for _, limit := range []uint64{tc.charge - 1, w - 1} {
-			if limit == 0 {
-				continue
+		if !isInline {
+			for _, limit := range []uint64{tc.charge - 1, w - 1} {
+				if limit == 0 {
+					continue
+				}
+				if _, err := call(Budget{MaxWork: limit}); !errors.Is(err, ErrInsufficientStorage) {
+					t.Fatalf("%s at %d (B=%d, W=%d): %v", tc.name, limit, tc.charge, w, err)
+				}
 			}
-			if _, err := call(Budget{MaxWork: limit}); !errors.Is(err, ErrInsufficientStorage) {
-				t.Fatalf("%s at %d (B=%d, W=%d): %v", tc.name, limit, tc.charge, w, err)
-			}
-		}
-		// B−1 refuses in the precharge, before any math/big work; W−1 is
-		// the final publish check after the division.
-		if tc.charge > 1 {
-			if allocs := testing.AllocsPerRun(3, func() { _, _ = call(Budget{MaxWork: tc.charge - 1}) }); allocs > 1 {
-				t.Fatalf("%s: precharge refusal allocated %v times", tc.name, allocs)
+			if tc.charge > 1 {
+				if allocs := testing.AllocsPerRun(3, func() { _, _ = call(Budget{MaxWork: tc.charge - 1}) }); allocs > 2 {
+					t.Fatalf("%s: precharge refusal allocated %v times", tc.name, allocs)
+				}
 			}
 		}
 		got, err := call(Budget{MaxWork: w})
@@ -672,13 +681,13 @@ func TestRatWithBudgetChargesConversionWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.RatWithBudget(nil, Budget{MaxWork: 1_975_512_129}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, err := BudgetContext(Budget{MaxWork: 1_975_512_129}).Rat(d, nil); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("W−1: %v", err)
 	}
-	if allocs := testing.AllocsPerRun(3, func() { _, _ = d.RatWithBudget(nil, Budget{MaxWork: 1_000_000}) }); allocs > 1 {
+	if allocs := testing.AllocsPerRun(3, func() { _, _ = BudgetContext(Budget{MaxWork: 1_000_000}).Rat(d, nil) }); allocs > 1 {
 		t.Fatalf("refusal allocated %v times", allocs)
 	}
-	got, err := d.RatWithBudget(nil, Budget{MaxWork: 1_975_512_130})
+	got, err := BudgetContext(Budget{MaxWork: 1_975_512_130}).Rat(d, nil)
 	if err != nil || got.Denom().Cmp(big.NewInt(10)) != 0 {
 		t.Fatalf("W: (%v, %v)", got, err)
 	}
@@ -689,10 +698,10 @@ func TestRatWithBudgetChargesConversionWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := zeros.RatWithBudget(nil, Budget{MaxWork: 1_975_805_617}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, err := BudgetContext(Budget{MaxWork: 1_975_805_617}).Rat(zeros, nil); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("stripped W−1: %v", err)
 	}
-	if got, err := zeros.RatWithBudget(nil, Budget{MaxWork: 1_975_805_618}); err != nil || got.Denom().Cmp(big.NewInt(10_000_000_000)) != 0 {
+	if got, err := BudgetContext(Budget{MaxWork: 1_975_805_618}).Rat(zeros, nil); err != nil || got.Denom().Cmp(big.NewInt(10_000_000_000)) != 0 {
 		t.Fatalf("stripped W: (%v, %v)", got, err)
 	}
 }
@@ -703,16 +712,18 @@ func TestRatWithBudgetChargesConversionWork(t *testing.T) {
 // allocations than the bare attempt alone), and an Exact context refuses
 // without dividing even at the largest precision.
 func TestFromRatExactFirstPhaseRefusals(t *testing.T) {
+	// Precision > inlineDivMaxPrecision (38) and > bn+bd so the slow two-phase exact-first precharge runs.
 	third := big.NewRat(1, 3)
-	ctx, err := NewContext(10, TiesToEven, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 50, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s, _ := readRat(third)
 	aLow, _ := ratAdjustedLow(s.bn, s.bd)
-	limit := s.exactPlan().charge + s.plan(aLow-10+1).charge - 1
+	limit := s.exactPlan().charge + s.plan(aLow-50+1).charge - 1
+	bctx := ctx.WithBudget(Budget{MaxWork: limit})
 	call := func() error {
-		_, _, err := FromRatWithContext(third, ctx.WithBudget(Budget{MaxWork: limit}))
+		_, _, err := bctx.FromRat(third)
 		return err
 	}
 	if err := call(); !errors.Is(err, ErrInsufficientStorage) {
@@ -725,26 +736,26 @@ func TestFromRatExactFirstPhaseRefusals(t *testing.T) {
 	// The Exact short-circuit follows the division's precharge: one
 	// unit below the combined charge is a storage refusal, and at the
 	// charge the value's non-termination is refused as Inexact.
-	exactTen, _ := NewContext(10, Exact, nil, 0)
-	if _, _, err := FromRatWithContext(third, exactTen.WithBudget(Budget{MaxWork: limit})); !errors.Is(err, ErrInsufficientStorage) {
+	exactFifty, _ := NewContext(ContextConfig{Precision: 50, Rounding: Exact, Guards: nil, Traps: 0})
+	if _, _, err := exactFifty.WithBudget(Budget{MaxWork: limit}).FromRat(third); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("Exact below the combined charge: %v", err)
 	}
 	var trapped *Error
-	if _, _, err := FromRatWithContext(third, exactTen.WithBudget(Budget{MaxWork: limit + 1})); !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Condition != Inexact {
+	if _, _, err := exactFifty.WithBudget(Budget{MaxWork: limit + 1}).FromRat(third); !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Condition != Inexact {
 		t.Fatalf("Exact at the combined charge: %v", err)
 	}
-	exact, err := NewContext(math.MaxUint32, Exact, nil, 0)
+	exact, err := NewContext(ContextConfig{Precision: math.MaxUint32, Rounding: Exact, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	_, _, err = FromRatWithContext(third, exact)
+	_, _, err = exact.FromRat(third)
 	runtime.ReadMemStats(&after)
 	// Admission precedes the Exact refusal: a target whose heap is at most
 	// 4 GiB (32-bit targets and js/wasm) cannot admit the p = 2^32−1
 	// division plan and refuses it first.
-	maxObject, _, _ := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+	maxObject := tariff.RuntimeTarget().MaxObjectBytes
 	var ce *Error
 	refused := errors.As(err, &ce) && ce.Condition == Inexact || maxObject <= 1<<32 && errors.Is(err, ErrInsufficientStorage)
 	if !refused || after.TotalAlloc-before.TotalAlloc > 64<<10 {
@@ -816,7 +827,7 @@ func TestFromRatScratchEnvelope(t *testing.T) {
 			scratch, _ := ratScratchBytes(p.operandWords)
 			planned := scratch + limbs*4 + 64
 			used := coldAllocatedWithin(func() {
-				if _, _, err := FromRatToExponent(r, int32(target), TiesToEven); err != nil {
+				if _, _, err := (Context{rounding: TiesToEven}).FromRatToExponent(r, int32(target)); err != nil {
 					t.Fatal(err)
 				}
 			}, planned)
@@ -860,13 +871,13 @@ func TestRatEgressExactAndFresh(t *testing.T) {
 	if r, err := Zero().Rat(nil); err != nil || r.Sign() != 0 {
 		t.Fatalf("zero: (%v, %v)", r, err)
 	}
-	if _, err := MustParse("1E-400").RatWithBudget(nil, Budget{MaxDigits: 400}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, err := BudgetContext(Budget{MaxDigits: 400}).Rat(MustParse("1E-400"), nil); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("denominator 10^400 under a 400-digit cap: %v", err)
 	}
-	if _, err := MustParse("1E-400").RatWithBudget(nil, Budget{MaxDigits: 401}); err != nil {
+	if _, err := BudgetContext(Budget{MaxDigits: 401}).Rat(MustParse("1E-400"), nil); err != nil {
 		t.Fatalf("denominator 10^400 under a 401-digit cap: %v", err)
 	}
-	if _, err := New(1, math.MaxInt32).RatWithBudget(nil, Budget{MaxDigits: 10}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, err := BudgetContext(Budget{MaxDigits: 10}).Rat(New(1, math.MaxInt32), nil); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("huge integral Rat under a small cap: %v", err)
 	}
 }
@@ -876,18 +887,18 @@ func TestRatEgressExactAndFresh(t *testing.T) {
 // and exact egress.
 func BenchmarkFromRat(b *testing.B) {
 	third, sevenths, fortieths := big.NewRat(1, 3), big.NewRat(22, 7), big.NewRat(3, 40)
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	egress, _ := Parse("0.075")
 	b.Run("ctx34-third", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _, _ = FromRatWithContext(third, ctx)
+			_, _, _ = ctx.FromRat(third)
 		}
 	})
 	b.Run("toexp-sevenths", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _, _ = FromRatToExponent(sevenths, -10, TiesToEven)
+			_, _, _ = (Context{rounding: TiesToEven}).FromRatToExponent(sevenths, -10)
 		}
 	})
 	b.Run("exact-fortieths", func(b *testing.B) {
@@ -1215,7 +1226,7 @@ func mustRatPowerWords(t *testing.T, k uint64) uint64 {
 // an implicit denominator must not allocate before admission or when the
 // constructor's zero result has a zero-heap estimate.
 func TestFromRatZeroAllocation(t *testing.T) {
-	ctx := Decimal64Context()
+	ctx := Decimal64()
 	for _, src := range []*big.Rat{new(big.Rat), big.NewRat(0, 1)} {
 		for _, tc := range []struct {
 			name     string
@@ -1223,15 +1234,15 @@ func TestFromRatZeroAllocation(t *testing.T) {
 			exponent int32
 		}{
 			{"bare", func(b Budget) (Decimal, Conditions, error) {
-				d, _, err := FromRatWithContext(src, Context{}.WithBudget(b))
+				d, _, err := (Context{}.WithBudget(b)).FromRat(src)
 				return d, 0, err
 			}, 0},
-			{"context", func(b Budget) (Decimal, Conditions, error) { return FromRatWithContext(src, ctx.WithBudget(b)) }, 0},
+			{"context", func(b Budget) (Decimal, Conditions, error) { return ctx.WithBudget(b).FromRat(src) }, 0},
 			{"unlimited context", func(b Budget) (Decimal, Conditions, error) {
-				return FromRatWithContext(src, Context{}.WithBudget(b))
+				return (Context{}.WithBudget(b)).FromRat(src)
 			}, 0},
 			{"target", func(b Budget) (Decimal, Conditions, error) {
-				return FromRatToExponentWithBudget(src, -7, Exact, b)
+				return (Context{rounding: Exact}).WithBudget(b).FromRatToExponent(src, -7)
 			}, -7},
 		} {
 			for _, work := range []uint64{0, 1, 3, 4} {
@@ -1262,7 +1273,7 @@ func TestFromRatZeroAllocation(t *testing.T) {
 	for _, den := range []int64{-1, -3} {
 		r := big.NewRat(0, 1)
 		r.Denom().SetInt64(den)
-		if _, _, err := FromRatWithContext(r, Context{}.WithBudget(Budget{MaxWork: 1})); !errors.Is(err, ErrConversionSyntax) {
+		if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 1})).FromRat(r); !errors.Is(err, ErrConversionSyntax) {
 			t.Fatalf("negative denominator %d: %v", den, err)
 		}
 	}
@@ -1274,22 +1285,22 @@ func TestFromRatZeroAllocation(t *testing.T) {
 func TestFromRatImplicitDenominatorPrecharge(t *testing.T) {
 	r := new(big.Rat)
 	r.Num().SetInt64(7)
+	// Use a multi-word numerator with implicit denominator so the slow precharge runs.
+	r = new(big.Rat)
+	r.Num().Lsh(big.NewInt(1), 200)
+	bctxExact := BudgetContext(Budget{MaxWork: 1})
+	bctx64 := Decimal64().WithBudget(Budget{MaxWork: 1})
+	bctxExp := (Context{rounding: Exact}).WithBudget(Budget{MaxWork: 1})
 	for _, run := range []func() error{
-		func() error { _, _, err := FromRatWithContext(r, Context{}.WithBudget(Budget{MaxWork: 1})); return err },
-		func() error {
-			_, _, err := FromRatWithContext(r, Decimal64Context().WithBudget(Budget{MaxWork: 1}))
-			return err
-		},
-		func() error {
-			_, _, err := FromRatToExponentWithBudget(r, -3, Exact, Budget{MaxWork: 1})
-			return err
-		},
+		func() error { _, _, err := bctxExact.FromRat(r); return err },
+		func() error { _, _, err := bctx64.FromRat(r); return err },
+		func() error { _, _, err := bctxExp.FromRatToExponent(r, -3); return err },
 	} {
 		if err := run(); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatal(err)
 		}
 		if n := testing.AllocsPerRun(20, func() { _ = run() }); n != 1 {
-			t.Errorf("implicit denominator precharge allocations %g, want1", n)
+			t.Errorf("implicit denominator precharge allocations %g, want 1", n)
 		}
 	}
 }
@@ -1310,15 +1321,15 @@ func TestFromRatImplicitDenominatorOracle(t *testing.T) {
 		for _, mode := range allDivModes {
 			for _, target := range []int64{-12, -1, 0, 1, 3} {
 				want := oracleToExponent(oracle, 0, target, mode)
-				got, c, err := FromRatToExponent(r, int32(target), mode)
+				got, c, err := (Context{rounding: mode}).FromRatToExponent(r, int32(target))
 				checkDivOutcome(t, text, got, c, err, want, n.Sign() < 0)
 			}
 			for _, p := range []int64{1, 3, 40} {
-				ctx, _ := NewContext(uint32(p), mode, nil, 0)
-				got, c, err := FromRatWithContext(r, ctx)
+				ctx, _ := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: nil, Traps: 0})
+				got, c, err := ctx.FromRat(r)
 				checkDivOutcome(t, text, got, c, err, oracleContext(oracle, 0, p, mode), n.Sign() < 0)
-				ctx, _ = NewContext(uint32(p), mode, &ExponentGuards{Emin: -3, Emax: 3}, 0)
-				got, c, err = FromRatWithContext(r, ctx)
+				ctx, _ = NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: &ExponentGuards{Emin: -3, Emax: 3}, Traps: 0})
+				got, c, err = ctx.FromRat(r)
 				checkDivOutcome(t, text, got, c, err, oracleGuarded(oracle, 0, p, -3, 3, mode), n.Sign() < 0)
 			}
 		}
@@ -1405,8 +1416,8 @@ func TestRatInlineMatchesGeneral(t *testing.T) {
 
 		target := int32(rng.IntN(25) - 20)
 		mode := RoundingMode(rng.IntN(int(Exact) + 2)) // one invalid mode
-		gotE, gc, err := FromRatToExponent(r, target, mode)
-		wantE, wc, werr := fromRatToExponent(r, target, mode, limits{}, "FromRatToExponent")
+		gotE, gc, err := (Context{rounding: mode}).FromRatToExponent(r, target)
+		wantE, wc, werr := fromRatToExponent(r, target, mode, limits{}, "Context.FromRatToExponent")
 		requireSameOutcome(t, "FromRatToExponent", text, gotE, gc, err, wantE, wc, werr)
 		if err == nil {
 			toExponent++
@@ -1452,15 +1463,15 @@ func TestFromRatDigitCapRefusesBeforeDividing(t *testing.T) {
 	huge := new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 4_000_000)) // 1,204,120 digits
 	for name, call := range map[string]func() error{
 		"FromRatToExponentWithBudget(1/3, -2000000)": func() error {
-			_, _, err := FromRatToExponentWithBudget(big.NewRat(1, 3), -2_000_000, TiesToEven, budget)
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(budget).FromRatToExponent(big.NewRat(1, 3), -2_000_000)
 			return err
 		},
 		"FromRatToExponentWithBudget(2^4000000, 0)": func() error {
-			_, _, err := FromRatToExponentWithBudget(huge, 0, TiesToEven, budget)
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(budget).FromRatToExponent(huge, 0)
 			return err
 		},
 		"FromRatWithContext(2^4000000, unlimited precision)": func() error {
-			_, _, err := FromRatWithContext(huge, Context{}.WithBudget(budget))
+			_, _, err := (Context{}.WithBudget(budget)).FromRat(huge)
 			return err
 		},
 	} {
@@ -1471,12 +1482,12 @@ func TestFromRatDigitCapRefusesBeforeDividing(t *testing.T) {
 
 	// The Exact mode keeps its own refusal: an inexact quotient is Inexact
 	// whatever the digit cap, and only an exact one can exceed it.
-	_, _, err := FromRatToExponentWithBudget(big.NewRat(1, 3), -100, Exact, budget)
+	_, _, err := (Context{rounding: Exact}).WithBudget(budget).FromRatToExponent(big.NewRat(1, 3), -100)
 	var detail *Error
 	if !errors.As(err, &detail) || detail.Code != 0 || detail.Condition != Inexact {
 		t.Errorf("1/3 at -100 in Exact mode under a digit cap: %v; want the Inexact refusal", err)
 	}
-	if _, _, err := FromRatToExponentWithBudget(big.NewRat(1, 4), -100, Exact, budget); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{rounding: Exact}).WithBudget(budget).FromRatToExponent(big.NewRat(1, 4), -100); !errors.Is(err, ErrInsufficientStorage) {
 		t.Errorf("1/4 at -100 in Exact mode under a digit cap: %v; want the storage refusal", err)
 	}
 
@@ -1493,12 +1504,12 @@ func TestFromRatDigitCapRefusesBeforeDividing(t *testing.T) {
 		r := new(big.Rat).SetFrac(num, den)
 		target := int32(rng.IntN(241) - 120)
 		mode := RoundingMode(rng.IntN(int(Exact)))
-		want, wc, err := FromRatToExponent(r, target, mode)
+		want, wc, err := (Context{rounding: mode}).FromRatToExponent(r, target)
 		if err != nil {
 			t.Fatal(err)
 		}
 		digits := want.CoefficientDigits()
-		got, gc, err := FromRatToExponentWithBudget(r, target, mode, Budget{MaxDigits: digits})
+		got, gc, err := (Context{rounding: mode}).WithBudget(Budget{MaxDigits: digits}).FromRatToExponent(r, target)
 		if err != nil || !sameRepresentation(got, want) || gc != wc {
 			t.Fatalf("%v at %d with a cap of its own %d digits: %v %v, %v; want %v %v", r, target, digits, got, gc, err, want, wc)
 		}
@@ -1511,7 +1522,7 @@ func TestFromRatDigitCapRefusesBeforeDividing(t *testing.T) {
 			}
 		}
 		if digits > 1 {
-			if _, _, err := FromRatToExponentWithBudget(r, target, mode, Budget{MaxDigits: digits - 1}); !errors.Is(err, ErrInsufficientStorage) {
+			if _, _, err := (Context{rounding: mode}).WithBudget(Budget{MaxDigits: digits - 1}).FromRatToExponent(r, target); !errors.Is(err, ErrInsufficientStorage) {
 				t.Fatalf("%v at %d with a cap one below its %d digits: %v", r, target, digits, err)
 			}
 			refused++

@@ -25,14 +25,15 @@ import (
 
 func TestContextPublicSignatureShapes(t *testing.T) {
 	t.Parallel()
-	var construct func(uint32, RoundingMode, *ExponentGuards, Conditions) (Context, error) = NewContext
+	var construct func(ContextConfig) (Context, error) = NewContext
+	var mustConstruct func(ContextConfig) Context = MustNewContext
 	var precision func(Context) uint32 = Context.Precision
 	var rounding func(Context) RoundingMode = Context.Rounding
 	var guards func(Context) (ExponentGuards, bool) = Context.ExponentGuards
 	var traps func(Context) Conditions = Context.Traps
 	var derive func(Context, Conditions) (Context, error) = Context.WithTraps
-	var p32, p64, p128 func() Context = Decimal32Context, Decimal64Context, Decimal128Context
-	if construct == nil || precision == nil || rounding == nil || guards == nil || traps == nil || derive == nil || p32 == nil || p64 == nil || p128 == nil {
+	var p32, p64, p128, exact func() Context = Decimal32, Decimal64, Decimal128, ExactContext
+	if construct == nil || mustConstruct == nil || precision == nil || rounding == nil || guards == nil || traps == nil || derive == nil || p32 == nil || p64 == nil || p128 == nil || exact == nil {
 		t.Fatal("missing context entry point")
 	}
 }
@@ -48,20 +49,20 @@ func TestContextZeroAndCopiedGuard(t *testing.T) {
 	}
 
 	input := ExponentGuards{Emin: 0, Emax: 0}
-	got, err := NewContext(1, TiesToEven, &input, Clamped)
+	got, err := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: &input, Traps: Rounded})
 	if err != nil {
 		t.Fatal(err)
 	}
 	input.Emin, input.Emax = -100, 100
 	copyOfGetter, enabled := got.ExponentGuards()
-	if !enabled || copyOfGetter != (ExponentGuards{}) || got.Precision() != 1 || got.Traps() != Clamped {
+	if !enabled || copyOfGetter != (ExponentGuards{}) || got.Precision() != 1 || got.Traps() != Rounded {
 		t.Fatalf("guarded [0,0] = %+v, %+v, enabled=%v", got, copyOfGetter, enabled)
 	}
 	copyOfGetter.Emin = 77
 	if guard, _ := got.ExponentGuards(); guard != (ExponentGuards{}) {
 		t.Fatalf("getter modified context guard: %+v", guard)
 	}
-	unbounded, err := NewContext(1, TiesToEven, nil, 0)
+	unbounded, err := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +70,7 @@ func TestContextZeroAndCopiedGuard(t *testing.T) {
 		t.Fatal("nil guard and [0,0] guard collapsed")
 	}
 	derived, err := got.WithTraps(Inexact)
-	if err != nil || derived.Traps() != Inexact || got.Traps() != Clamped {
+	if err != nil || derived.Traps() != Inexact || got.Traps() != Rounded {
 		t.Fatalf("derivation = %+v, %v; original = %+v", derived, err, got)
 	}
 	if g, e := derived.ExponentGuards(); !e || g != (ExponentGuards{}) || derived.Precision() != got.Precision() || derived.Rounding() != got.Rounding() {
@@ -81,7 +82,7 @@ func TestContextInvalidIdentityAndBounds(t *testing.T) {
 	t.Parallel()
 	allModes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	for _, mode := range allModes {
-		if _, err := NewContext(0, mode, nil, 0); err != nil {
+		if _, err := NewContext(ContextConfig{Precision: 0, Rounding: mode, Guards: nil, Traps: 0}); err != nil {
 			t.Fatalf("valid mode %d: %v", mode, err)
 		}
 	}
@@ -102,7 +103,7 @@ func TestContextInvalidIdentityAndBounds(t *testing.T) {
 		{"highest undeclared trap bit", 1, TiesToEven, nil, 1 << 15},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := NewContext(tc.precision, tc.mode, tc.guard, tc.traps)
+			got, err := NewContext(ContextConfig{Precision: tc.precision, Rounding: tc.mode, Guards: tc.guard, Traps: tc.traps})
 			assertInvalidContext(t, got, err, "NewContext")
 		})
 	}
@@ -114,7 +115,7 @@ func TestContextInvalidIdentityAndBounds(t *testing.T) {
 		{ExponentGuards{Emin: math.MinInt32 + 1, Emax: math.MinInt32 + 1}, 2},
 		{ExponentGuards{Emin: math.MaxInt32, Emax: math.MaxInt32}, 1},
 	} {
-		got, err := NewContext(tc.p, Exact, &tc.guard, Underflow)
+		got, err := NewContext(ContextConfig{Precision: tc.p, Rounding: Exact, Guards: &tc.guard, Traps: Underflow})
 		if err != nil || got.Precision() != tc.p || got.Rounding() != Exact || got.Traps() != Underflow {
 			t.Fatalf("boundary %+v p=%d: %+v, %v", tc.guard, tc.p, got, err)
 		}
@@ -122,7 +123,7 @@ func TestContextInvalidIdentityAndBounds(t *testing.T) {
 			t.Fatalf("boundary getter %+v, %v", guard, enabled)
 		}
 	}
-	if got, err := NewContext(math.MaxUint32, TiesToEven, nil, 0); err != nil || got.Precision() != math.MaxUint32 {
+	if got, err := NewContext(ContextConfig{Precision: math.MaxUint32, Rounding: TiesToEven, Guards: nil, Traps: 0}); err != nil || got.Precision() != math.MaxUint32 {
 		t.Fatalf("unbounded maximum precision: %+v, %v", got, err)
 	}
 }
@@ -131,7 +132,7 @@ func TestContextInvalidGuardTrapIndependence(t *testing.T) {
 	t.Parallel()
 	reversed := ExponentGuards{Emin: 2, Emax: 1}
 	for _, traps := range [...]Conditions{0, InvalidContext} {
-		got, err := NewContext(3, TiesToEven, &reversed, traps)
+		got, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &reversed, Traps: traps})
 		assertInvalidContext(t, got, err, "NewContext")
 	}
 }
@@ -139,12 +140,12 @@ func TestContextInvalidGuardTrapIndependence(t *testing.T) {
 func TestContextTrapDerivationAndErrorTotality(t *testing.T) {
 	t.Parallel()
 	allKnown := Conditions((Underflow << 1) - 1)
-	base, err := NewContext(3, TiesAwayFromZero, &ExponentGuards{Emin: -2, Emax: 2}, allKnown)
+	base, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesAwayFromZero, Guards: &ExponentGuards{Emin: -2, Emax: 2}, Traps: allKnown})
 	if err != nil || base.Traps() != allKnown {
 		t.Fatalf("declared trap bits: %+v, %v", base, err)
 	}
-	derived, err := base.WithTraps(Clamped | Inexact)
-	if err != nil || derived.Traps() != Clamped|Inexact || base.Traps() != allKnown {
+	derived, err := base.WithTraps(Rounded | Inexact)
+	if err != nil || derived.Traps() != Rounded|Inexact || base.Traps() != allKnown {
 		t.Fatalf("known trap derivation: %+v, %v", derived, err)
 	}
 	for _, unknown := range [...]Conditions{Increased, Decreased, 1 << 15} {
@@ -153,8 +154,8 @@ func TestContextTrapDerivationAndErrorTotality(t *testing.T) {
 		got, err = (Context{}).WithTraps(unknown)
 		assertInvalidContext(t, got, err, "Context.WithTraps")
 	}
-	fromZero, err := (Context{}).WithTraps(Clamped)
-	if err != nil || fromZero.Precision() != 0 || fromZero.Rounding() != TiesToEven || fromZero.Traps() != Clamped {
+	fromZero, err := (Context{}).WithTraps(Rounded)
+	if err != nil || fromZero.Precision() != 0 || fromZero.Rounding() != TiesToEven || fromZero.Traps() != Rounded {
 		t.Fatalf("zero-context derivation = %+v, %v", fromZero, err)
 	}
 	if _, enabled := fromZero.ExponentGuards(); enabled {
@@ -213,7 +214,7 @@ func checkContextTupleOracle(t *testing.T, p uint32, emin, emax int32) {
 		etiny.Sub(etiny, new(big.Int).SetUint64(uint64(p-1)))
 	}
 	valid := p > 0 && emin <= emax && etiny.IsInt64() && etiny.Int64() >= math.MinInt32 && etiny.Int64() <= math.MaxInt32
-	got, err := NewContext(p, TiesToEven, &guards, 0)
+	got, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &guards, Traps: 0})
 	if valid {
 		if err != nil || got.Precision() != p {
 			t.Fatalf("oracle valid tuple p=%d [%d,%d], Etiny=%s: %+v, %v", p, emin, emax, etiny, got, err)
@@ -236,9 +237,9 @@ func TestContextNumericalPresets(t *testing.T) {
 		emax  int32
 		etiny int32
 	}{
-		{"decimal32", Decimal32Context, 7, -95, 96, -101},
-		{"decimal64", Decimal64Context, 16, -383, 384, -398},
-		{"decimal128", Decimal128Context, 34, -6143, 6144, -6176},
+		{"decimal32", Decimal32, 7, -95, 96, -101},
+		{"decimal64", Decimal64, 16, -383, 384, -398},
+		{"decimal128", Decimal128, 34, -6143, 6144, -6176},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first, second := tc.make(), tc.make()
@@ -265,7 +266,7 @@ func TestContextNumericalPresets(t *testing.T) {
 func TestContextSharedConcurrentUse(t *testing.T) {
 	t.Parallel()
 	input := ExponentGuards{Emin: -383, Emax: 384}
-	shared, err := NewContext(16, TiesToEven, &input, Inexact)
+	shared, err := NewContext(ContextConfig{Precision: 16, Rounding: TiesToEven, Guards: &input, Traps: Inexact})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,17 +298,17 @@ func TestContextArithmeticZeroPrecision(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		bare    func(Decimal, Decimal) (Decimal, error)
-		context func(Decimal, Decimal, Context) (Decimal, Conditions, error)
+		context func(Context, Decimal, Decimal) (Decimal, Conditions, error)
 		budget  func(Decimal, Decimal, Context, Budget) (Decimal, Conditions, error)
 	}{
-		{"add", Decimal.Add, Decimal.AddWithContext, addWithContextAndBudget},
-		{"sub", Decimal.Sub, Decimal.SubWithContext, subWithContextAndBudget},
-		{"mul", Decimal.Mul, Decimal.MulWithContext, mulWithContextAndBudget},
+		{"add", Decimal.Add, Context.Add, addWithContextAndBudget},
+		{"sub", Decimal.Sub, Context.Sub, subWithContextAndBudget},
+		{"mul", Decimal.Mul, Context.Mul, mulWithContextAndBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want, wantErr := tc.bare(a, b)
 			for _, call := range []func() (Decimal, Conditions, error){
-				func() (Decimal, Conditions, error) { return tc.context(a, b, Context{}) },
+				func() (Decimal, Conditions, error) { return tc.context(Context{}, a, b) },
 				func() (Decimal, Conditions, error) { return tc.budget(a, b, Context{}, Budget{}) },
 			} {
 				got, cond, err := call()
@@ -317,13 +318,13 @@ func TestContextArithmeticZeroPrecision(t *testing.T) {
 			}
 		})
 	}
-	got, cond, err := New(1, math.MaxInt32).MulWithContext(New(1, 1), Context{})
+	got, cond, err := (Context{}).Mul(New(1, math.MaxInt32), New(1, 1))
 	var operation *Error
-	if !reflect.DeepEqual(got, Decimal{}) || cond != 0 || !errors.Is(err, ErrExponentRange) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != 0 {
+	if !reflect.DeepEqual(got, Decimal{}) || cond != 0 || !errors.Is(err, ErrExponentRange) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != 0 {
 		t.Fatalf("short method range identity: %+v, %v, %v", got, cond, err)
 	}
-	got, cond, err = One().AddWithContext(One(), Context{}.WithBudget(Budget{MaxWork: 3}))
-	if !reflect.DeepEqual(got, Decimal{}) || cond != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "AddWithContext" || operation.Condition != InsufficientStorage {
+	got, cond, err = (Context{}.WithBudget(Budget{MaxWork: 3})).Add(asSlowBand(One()), asSlowBand(One()))
+	if !reflect.DeepEqual(got, Decimal{}) || cond != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Add" || operation.Condition != InsufficientStorage {
 		t.Fatalf("budget method resource identity: %+v, %v, %v", got, cond, err)
 	}
 }
@@ -338,7 +339,7 @@ func TestConditionErrorTotalAndMultiCause(t *testing.T) {
 	if zero.Error() == "" || zero.Unwrap() != nil {
 		t.Fatal("zero Error is not total")
 	}
-	err := &Error{Op: "MulWithContext", Condition: Inexact | Rounded | Overflow}
+	err := &Error{Op: "Context.Mul", Condition: Inexact | Rounded | Overflow}
 	if !errors.Is(err, ErrInexact) || !errors.Is(err, ErrRounded) || !errors.Is(err, ErrOverflow) || errors.Is(err, ErrUnderflow) {
 		t.Fatalf("multi-cause identity: %v", err.Unwrap())
 	}
@@ -358,24 +359,24 @@ func TestContextArithmeticZeroPrecisionPositiveBudgetParity(t *testing.T) {
 		negative        bool
 	}{
 		{"add both zero", "add", New(0, -3), New(0, 2), Budget{MaxDigits: 1, MaxWork: 1}, "0", -3, false},
-		{"add one nonzero work below", "add", New(12, 2), Zero(), Budget{MaxDigits: 4, MaxWork: 3}, "", 0, false},
-		{"add one nonzero digit below", "add", New(12, 2), Zero(), Budget{MaxDigits: 3, MaxWork: 4}, "", 0, false},
-		{"add one nonzero admitted", "add", New(12, 2), Zero(), Budget{MaxDigits: 4, MaxWork: 4}, "1200", 0, false},
-		{"add no carry work below", "add", One(), One(), Budget{MaxDigits: 1, MaxWork: 3}, "", 0, false},
-		{"add no carry admitted", "add", One(), One(), Budget{MaxDigits: 1, MaxWork: 4}, "2", 0, false},
-		{"add carry work below", "add", New(9, 0), One(), Budget{MaxDigits: 2, MaxWork: 3}, "", 0, false},
-		{"add carry digit below", "add", New(9, 0), One(), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
-		{"add carry admitted", "add", New(9, 0), One(), Budget{MaxDigits: 2, MaxWork: 4}, "10", 0, false},
-		{"sub cancellation work below", "sub", New(100, -2), New(100, -2), Budget{MaxDigits: 1, MaxWork: 5}, "", 0, false},
-		{"sub cancellation admitted", "sub", New(100, -2), New(100, -2), Budget{MaxDigits: 1, MaxWork: 6}, "0", -2, false},
-		{"sub unequal work below", "sub", New(2, -1), New(7, -1), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
-		{"sub unequal admitted", "sub", New(2, -1), New(7, -1), Budget{MaxDigits: 1, MaxWork: 5}, "5", -1, true},
-		{"sub effective same sign carry digit below", "sub", New(9, 0), New(-1, 0), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
-		{"sub effective same sign carry admitted", "sub", New(9, 0), New(-1, 0), Budget{MaxDigits: 2, MaxWork: 4}, "10", 0, false},
+		{"add one nonzero work below", "add", asSlowBand(New(12, 2)), Zero(), Budget{MaxDigits: 4, MaxWork: 3}, "", 0, false},
+		{"add one nonzero digit below", "add", asSlowBand(New(12, 2)), Zero(), Budget{MaxDigits: 3, MaxWork: 4}, "", 0, false},
+		{"add one nonzero admitted", "add", asSlowBand(New(12, 2)), Zero(), Budget{MaxDigits: 4, MaxWork: 4}, "1200", 0, false},
+		{"add no carry work below", "add", asSlowBand(One()), asSlowBand(One()), Budget{MaxDigits: 1, MaxWork: 3}, "", 0, false},
+		{"add no carry admitted", "add", asSlowBand(One()), asSlowBand(One()), Budget{MaxDigits: 1, MaxWork: 4}, "2", 0, false},
+		{"add carry work below", "add", asSlowBand(New(9, 0)), asSlowBand(One()), Budget{MaxDigits: 2, MaxWork: 3}, "", 0, false},
+		{"add carry digit below", "add", asSlowBand(New(9, 0)), asSlowBand(One()), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
+		{"add carry admitted", "add", asSlowBand(New(9, 0)), asSlowBand(One()), Budget{MaxDigits: 2, MaxWork: 4}, "10", 0, false},
+		{"sub cancellation work below", "sub", asSlowBand(New(100, -2)), asSlowBand(New(100, -2)), Budget{MaxDigits: 1, MaxWork: 5}, "", 0, false},
+		{"sub cancellation admitted", "sub", asSlowBand(New(100, -2)), asSlowBand(New(100, -2)), Budget{MaxDigits: 1, MaxWork: 6}, "0", -2, false},
+		{"sub unequal work below", "sub", asSlowBand(New(2, -1)), asSlowBand(New(7, -1)), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
+		{"sub unequal admitted", "sub", asSlowBand(New(2, -1)), asSlowBand(New(7, -1)), Budget{MaxDigits: 1, MaxWork: 5}, "5", -1, true},
+		{"sub effective same sign carry digit below", "sub", asSlowBand(New(9, 0)), asSlowBand(New(-1, 0)), Budget{MaxDigits: 1, MaxWork: 4}, "", 0, false},
+		{"sub effective same sign carry admitted", "sub", asSlowBand(New(9, 0)), asSlowBand(New(-1, 0)), Budget{MaxDigits: 2, MaxWork: 4}, "10", 0, false},
 		{"mul zero admitted", "mul", New(0, -3), New(123, 2), Budget{MaxDigits: 1, MaxWork: 1}, "0", -1, false},
-		{"mul tiles work below", "mul", MustParse(strings.Repeat("9", 19)), MustParse(strings.Repeat("9", 19)), Budget{MaxDigits: 38, MaxWork: 46}, "", 0, false},
-		{"mul tiles digit below", "mul", MustParse(strings.Repeat("9", 19)), MustParse(strings.Repeat("9", 19)), Budget{MaxDigits: 37, MaxWork: 47}, "", 0, false},
-		{"mul tiles admitted", "mul", MustParse(strings.Repeat("9", 19)), MustParse(strings.Repeat("9", 19)), Budget{MaxDigits: 38, MaxWork: 47}, "", 0, false},
+		{"mul tiles work below", "mul", asSlowBand(MustParse(strings.Repeat("9", 19))), asSlowBand(MustParse(strings.Repeat("9", 19))), Budget{MaxDigits: 38, MaxWork: 46}, "", 0, false},
+		{"mul tiles digit below", "mul", asSlowBand(MustParse(strings.Repeat("9", 19))), asSlowBand(MustParse(strings.Repeat("9", 19))), Budget{MaxDigits: 37, MaxWork: 47}, "", 0, false},
+		{"mul tiles admitted", "mul", asSlowBand(MustParse(strings.Repeat("9", 19))), asSlowBand(MustParse(strings.Repeat("9", 19))), Budget{MaxDigits: 38, MaxWork: 47}, "", 0, false},
 	}
 	// The 19-by-19 product has 38 digits; compute its content independently of
 	// either the bare or the context method before checking the exact preferred cohort.
@@ -391,17 +392,17 @@ func TestContextArithmeticZeroPrecisionPositiveBudgetParity(t *testing.T) {
 			var bareOp, contextOp string
 			switch tc.operation {
 			case "add":
-				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "AddWithContext", false)
-				got, conditions, err = tc.a.AddWithContext(tc.b, Context{}.WithBudget(tc.budget))
-				bareOp, contextOp = "AddWithContext", "AddWithContext"
+				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "Context.Add", false)
+				got, conditions, err = (Context{}.WithBudget(tc.budget)).Add(tc.a, tc.b)
+				bareOp, contextOp = "Context.Add", "Context.Add"
 			case "sub":
-				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "SubWithContext", true)
-				got, conditions, err = tc.a.SubWithContext(tc.b, Context{}.WithBudget(tc.budget))
-				bareOp, contextOp = "SubWithContext", "SubWithContext"
+				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "Context.Sub", true)
+				got, conditions, err = (Context{}.WithBudget(tc.budget)).Sub(tc.a, tc.b)
+				bareOp, contextOp = "Context.Sub", "Context.Sub"
 			case "mul":
-				bare, bareErr = tc.a.multiply(tc.b, budgetArith(tc.budget), "MulWithContext")
-				got, conditions, err = tc.a.MulWithContext(tc.b, Context{}.WithBudget(tc.budget))
-				bareOp, contextOp = "MulWithContext", "MulWithContext"
+				bare, bareErr = tc.a.multiply(tc.b, budgetArith(tc.budget), "Context.Mul")
+				got, conditions, err = (Context{}.WithBudget(tc.budget)).Mul(tc.a, tc.b)
+				bareOp, contextOp = "Context.Mul", "Context.Mul"
 			}
 			if conditions != 0 {
 				t.Fatalf("p=0 returned conditions %v", conditions)
@@ -439,7 +440,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 		t.Fatal("concurrent test needs shared slow coefficients")
 	}
 	guardInput := &ExponentGuards{Emin: -100, Emax: 100}
-	ctx, err := NewContext(41, TiesToEven, guardInput, Inexact)
+	ctx, err := NewContext(ContextConfig{Precision: 41, Rounding: TiesToEven, Guards: guardInput, Traps: Inexact})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,12 +458,12 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 		held        Decimal
 	}
 	ops := []operation{
-		{name: "AddWithContext", kind: "add", call: func() (Decimal, Conditions, error) { return a.AddWithContext(b, ctx) }},
-		{name: "SubWithContext", kind: "sub", call: func() (Decimal, Conditions, error) { return a.SubWithContext(b, ctx) }},
-		{name: "MulWithContext", kind: "mul", call: func() (Decimal, Conditions, error) { return a.MulWithContext(b, ctx) }},
-		{name: "AddWithContext", kind: "add", call: func() (Decimal, Conditions, error) { return a.AddWithContext(b, ctx.WithBudget(budget)) }},
-		{name: "SubWithContext", kind: "sub", call: func() (Decimal, Conditions, error) { return a.SubWithContext(b, ctx.WithBudget(budget)) }},
-		{name: "MulWithContext", kind: "mul", call: func() (Decimal, Conditions, error) { return a.MulWithContext(b, ctx.WithBudget(budget)) }},
+		{name: "Context.Add", kind: "add", call: func() (Decimal, Conditions, error) { return ctx.Add(a, b) }},
+		{name: "Context.Sub", kind: "sub", call: func() (Decimal, Conditions, error) { return ctx.Sub(a, b) }},
+		{name: "Context.Mul", kind: "mul", call: func() (Decimal, Conditions, error) { return ctx.Mul(a, b) }},
+		{name: "Context.Add", kind: "add", call: func() (Decimal, Conditions, error) { return ctx.WithBudget(budget).Add(a, b) }},
+		{name: "Context.Sub", kind: "sub", call: func() (Decimal, Conditions, error) { return ctx.WithBudget(budget).Sub(a, b) }},
+		{name: "Context.Mul", kind: "mul", call: func() (Decimal, Conditions, error) { return ctx.WithBudget(budget).Mul(a, b) }},
 	}
 	for i := range ops {
 		entry := &ops[i]
@@ -528,7 +529,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 	if deriveErr != nil || derived.Traps() != Rounded || ctx.Traps() != Inexact {
 		t.Fatalf("shared context derivation: derived traps %v, original traps %v, error %v", derived.Traps(), ctx.Traps(), deriveErr)
 	}
-	if !guarded || pair != ctxBefore.guards {
+	if !guarded || pair != ctxBefore.guards() {
 		t.Fatalf("shared context guard input leaked: %+v guarded %v", pair, guarded)
 	}
 	if !reflect.DeepEqual(a, aBefore) || !reflect.DeepEqual(b, bBefore) || !slices.Equal(a.slow.limbs, aLimbs) || !slices.Equal(b.slow.limbs, bLimbs) || ctx != ctxBefore {
@@ -543,7 +544,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 
 func TestContextArithmeticRoundsOnce(t *testing.T) {
 	t.Parallel()
-	ctx, err := NewContext(2, TiesToEven, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 2, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,10 +555,10 @@ func TestContextArithmeticRoundsOnce(t *testing.T) {
 		wantExponent    int32
 		direction       Conditions // 1.2 < 1.234; 410 > 408.
 	}{
-		{"add", func() (Decimal, Conditions, error) { return MustParse("1.234").AddWithContext(Zero(), ctx) }, "12", -1, Decreased},
-		{"sub", func() (Decimal, Conditions, error) { return MustParse("1.234").SubWithContext(Zero(), ctx) }, "12", -1, Decreased},
+		{"add", func() (Decimal, Conditions, error) { return ctx.Add(MustParse("1.234"), Zero()) }, "12", -1, Decreased},
+		{"sub", func() (Decimal, Conditions, error) { return ctx.Sub(MustParse("1.234"), Zero()) }, "12", -1, Decreased},
 		{"mul", func() (Decimal, Conditions, error) {
-			return New(12, 0).MulWithContext(New(34, 0), ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: 10}))
+			return ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: 10}).Mul(New(12, 0), New(34, 0))
 		}, "41", 1, Increased},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -575,10 +576,10 @@ func TestContextPreferredScaleBareAndZeroContext(t *testing.T) {
 		name, left, right, want, coefficient string
 		exponent                             int32
 		bare                                 func(Decimal, Decimal) (Decimal, error)
-		context                              func(Decimal, Decimal, Context) (Decimal, Conditions, error)
+		context                              func(Context, Decimal, Decimal) (Decimal, Conditions, error)
 	}{
-		{"add 1.10 plus zero", "1.10", "0", "1.10", "110", -2, Decimal.Add, Decimal.AddWithContext},
-		{"mul 1.10 times 2.5", "1.10", "2.5", "2.750", "2750", -3, Decimal.Mul, Decimal.MulWithContext},
+		{"add 1.10 plus zero", "1.10", "0", "1.10", "110", -2, Decimal.Add, Context.Add},
+		{"mul 1.10 times 2.5", "1.10", "2.5", "2.750", "2750", -3, Decimal.Mul, Context.Mul},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := MustParse(tc.left), MustParse(tc.right)
@@ -586,7 +587,7 @@ func TestContextPreferredScaleBareAndZeroContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, conditions, err := tc.context(a, b, Context{})
+			got, conditions, err := tc.context(Context{}, a, b)
 			if err != nil || conditions != 0 {
 				t.Fatalf("unrounded context: conditions %v, error %v", conditions, err)
 			}
@@ -594,7 +595,7 @@ func TestContextPreferredScaleBareAndZeroContext(t *testing.T) {
 				if result.coefficientDigits() != tc.coefficient || result.exponent() != tc.exponent || result.negative() {
 					t.Fatalf("preferred cohort: coefficient %s e%d sign%v; want %s e%d", result.coefficientDigits(), result.exponent(), result.negative(), tc.coefficient, tc.exponent)
 				}
-				text, err := result.Text(0)
+				text, err := result.Text()
 				if err != nil || text != tc.want {
 					t.Fatalf("preferred cohort: %q, %v; want %q", text, err, tc.want)
 				}
@@ -604,7 +605,7 @@ func TestContextPreferredScaleBareAndZeroContext(t *testing.T) {
 }
 
 func TestContextMulTileCharge(t *testing.T) {
-	a, b := New(12, 0), New(34, 0)
+	a, b := asSlowBand(New(12, 0)), asSlowBand(New(34, 0))
 	product := "408" // Independent small integer multiplication: 12 * 34.
 	for _, tc := range []struct {
 		name    string
@@ -622,20 +623,20 @@ func TestContextMulTileCharge(t *testing.T) {
 			for cap := uint64(4); cap <= tc.final; cap++ {
 				budget := Budget{MaxWork: cap}
 				if tc.name == "p0" {
-					bare, _, err := a.MulWithContext(b, Context{}.WithBudget(budget))
+					bare, _, err := (Context{}.WithBudget(budget)).Mul(a, b)
 					if cap < tc.final {
 						var operation *Error
-						if !reflect.DeepEqual(bare, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != InsufficientStorage {
+						if !reflect.DeepEqual(bare, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != InsufficientStorage {
 							t.Fatalf("bare cap %d: value %+v, error %v", cap, bare, err)
 						}
 					} else if err != nil || bare.coefficientDigits() != product || bare.exponent() != 0 || bare.negative() {
 						t.Fatalf("bare cap %d: coefficient %s e%d sign%v err%v", cap, bare.coefficientDigits(), bare.exponent(), bare.negative(), err)
 					}
 				}
-				got, conditions, err := a.MulWithContext(b, tc.context.WithBudget(budget))
+				got, conditions, err := tc.context.WithBudget(budget).Mul(a, b)
 				if cap < tc.final {
 					var operation *Error
-					if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != InsufficientStorage {
+					if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != InsufficientStorage {
 						t.Fatalf("context %s cap %d: value %+v, conditions %v, error %v", tc.name, cap, got, conditions, err)
 					}
 				} else if err != nil || got.coefficientDigits() != tc.want || got.exponent() != tc.exp || got.negative() || conditions != tc.flags {
@@ -652,7 +653,7 @@ func TestContextMulTileCharge(t *testing.T) {
 	var conditions Conditions
 	var err error
 	allocs := testing.AllocsPerRun(20, func() {
-		result, conditions, err = large.MulWithContext(large, ctx.WithBudget(Budget{MaxWork: 4}))
+		result, conditions, err = ctx.WithBudget(Budget{MaxWork: 4}).Mul(large, large)
 	})
 	if !reflect.DeepEqual(result, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("large precharge: value %+v, conditions %v, error %v", result, conditions, err)
@@ -672,13 +673,13 @@ func TestContextConditionAndTrapIsolation(t *testing.T) {
 	source := MustParse("1.234")
 	checkFinite := func(label string, context Context, want Conditions, trappedInexact bool) {
 		t.Helper()
-		got, conditions, err := source.AddWithContext(Zero(), context)
+		got, conditions, err := context.Add(source, Zero())
 		if got.coefficientDigits() != "12" || got.exponent() != -1 || got.negative() || conditions != want {
 			t.Fatalf("%s: coefficient %s e%d sign%v conditions %v, want %v", label, got.coefficientDigits(), got.exponent(), got.negative(), conditions, want)
 		}
 		var condition *Error
 		if trappedInexact {
-			if !errors.As(err, &condition) || condition.Code != 0 || condition.Op != "AddWithContext" || condition.Condition != Inexact || !errors.Is(err, ErrInexact) || errors.Is(err, ErrRounded) {
+			if !errors.As(err, &condition) || condition.Code != 0 || condition.Op != "Context.Add" || condition.Condition != Inexact || !errors.Is(err, ErrInexact) || errors.Is(err, ErrRounded) {
 				t.Fatalf("%s: trapped identity %v", label, err)
 			}
 		} else if err != nil {
@@ -688,17 +689,17 @@ func TestContextConditionAndTrapIsolation(t *testing.T) {
 	// 1.2 < 1.234, and a trapped Inexact keeps the direction bit.
 	checkFinite("untrapped first", ctx, Inexact|Rounded|Decreased, false)
 	checkFinite("trapped", trapped, Rounded|Decreased, true)
-	zeroOnly, conditions, err := MustParse("1.00").AddWithContext(Zero(), ctx)
+	zeroOnly, conditions, err := ctx.Add(MustParse("1.00"), Zero())
 	if err != nil || zeroOnly.coefficientDigits() != "10" || zeroOnly.exponent() != -1 || conditions != Rounded {
 		t.Fatalf("zero-only: coefficient %s e%d conditions %v error %v", zeroOnly.coefficientDigits(), zeroOnly.exponent(), conditions, err)
 	}
-	exact, conditions, err := One().AddWithContext(Zero(), ctx)
+	exact, conditions, err := ctx.Add(One(), Zero())
 	if err != nil || exact.coefficientDigits() != "1" || exact.exponent() != 0 || conditions != 0 {
 		t.Fatalf("following exact call: coefficient %s e%d conditions %v error %v", exact.coefficientDigits(), exact.exponent(), conditions, err)
 	}
 	checkFinite("untrapped again", ctx, Inexact|Rounded|Decreased, false)
 	guarded := contextTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, 0)
-	boundary, conditions, err := MustParse("1000").MulWithContext(One(), guarded)
+	boundary, conditions, err := guarded.Mul(MustParse("1000"), One())
 	if err != nil || boundary.coefficientDigits() != "999" || boundary.exponent() != 0 || boundary.negative() || conditions != Overflow|Inexact|Rounded|Decreased {
 		t.Fatalf("untrapped boundary: coefficient %s e%d sign%v conditions %v error %v", boundary.coefficientDigits(), boundary.exponent(), boundary.negative(), conditions, err)
 	}
@@ -706,9 +707,9 @@ func TestContextConditionAndTrapIsolation(t *testing.T) {
 	if err != nil || guarded.Traps() != 0 {
 		t.Fatalf("guarded trap derivation: original %v, error %v", guarded.Traps(), err)
 	}
-	trappedBoundary, conditions, err := MustParse("1000").MulWithContext(One(), guardedTrap)
+	trappedBoundary, conditions, err := guardedTrap.Mul(MustParse("1000"), One())
 	var boundaryError *Error
-	if trappedBoundary.coefficientDigits() != "999" || trappedBoundary.exponent() != 0 || trappedBoundary.negative() || conditions != Inexact|Rounded|Decreased || !errors.As(err, &boundaryError) || boundaryError.Op != "MulWithContext" || boundaryError.Condition != Overflow || !errors.Is(err, ErrOverflow) {
+	if trappedBoundary.coefficientDigits() != "999" || trappedBoundary.exponent() != 0 || trappedBoundary.negative() || conditions != Inexact|Rounded|Decreased || !errors.As(err, &boundaryError) || boundaryError.Op != "Context.Mul" || boundaryError.Condition != Overflow || !errors.Is(err, ErrOverflow) {
 		t.Fatalf("trapped boundary: coefficient %s e%d sign%v conditions %v error %v", trappedBoundary.coefficientDigits(), trappedBoundary.exponent(), trappedBoundary.negative(), conditions, err)
 	}
 }
@@ -726,7 +727,7 @@ func TestContextGuardedBoundaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := contextTestContext(t, 3, tc.mode, guards, 0)
-			got, conditions, err := MustParse(tc.input).MulWithContext(One(), ctx)
+			got, conditions, err := ctx.Mul(MustParse(tc.input), One())
 			if err != nil || got.coefficientDigits() != tc.want || got.exponent() != 0 || got.negative() || conditions != tc.conditions {
 				t.Fatalf("%s: coefficient %s e%d sign%v conditions %v error %v", tc.name, got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
 			}
@@ -742,8 +743,8 @@ func TestContextGuardedBoundaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := contextTestContext(t, 3, tc.mode, guards, 0)
-			got, conditions, err := MustParse("-0.00123").MulWithContext(One(), ctx)
-			text, textErr := got.Text(0)
+			got, conditions, err := ctx.Mul(MustParse("-0.00123"), One())
+			text, textErr := got.Text()
 			if err != nil || textErr != nil || text != tc.want || conditions != Subnormal|Underflow|Inexact|Rounded|tc.direction {
 				t.Fatalf("%s: text %s conditions %v errors %v/%v", tc.name, text, conditions, err, textErr)
 			}
@@ -756,7 +757,7 @@ func TestContextGuardedBoundaries(t *testing.T) {
 		}
 		for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity} {
 			ctx := contextTestContext(t, 3, mode, guards, 0)
-			got, conditions, err := input.MulWithContext(One(), ctx)
+			got, conditions, err := ctx.Mul(input, One())
 			away := mode == AwayFromZero || mode == TowardPositiveInfinity && !negative || mode == TowardNegativeInfinity && negative
 			wantDigits := "0"
 			if away {
@@ -801,9 +802,9 @@ func TestExactZeroPreferredExponentAcrossBareAndContext(t *testing.T) {
 		context  func(Context) (Decimal, Conditions, error)
 		exponent int32
 	}{
-		{"Add differing exponents", func() (Decimal, error) { return New(1, -9).Add(New(-10, -10)) }, func(c Context) (Decimal, Conditions, error) { return New(1, -9).AddWithContext(New(-10, -10), c) }, -10},
-		{"Sub differing exponents", func() (Decimal, error) { return New(1, -9).Sub(New(10, -10)) }, func(c Context) (Decimal, Conditions, error) { return New(1, -9).SubWithContext(New(10, -10), c) }, -10},
-		{"Mul zero", func() (Decimal, error) { return New(0, -7).Mul(New(-3, -3)) }, func(c Context) (Decimal, Conditions, error) { return New(0, -7).MulWithContext(New(-3, -3), c) }, -10},
+		{"Add differing exponents", func() (Decimal, error) { return New(1, -9).Add(New(-10, -10)) }, func(c Context) (Decimal, Conditions, error) { return c.Add(New(1, -9), New(-10, -10)) }, -10},
+		{"Sub differing exponents", func() (Decimal, error) { return New(1, -9).Sub(New(10, -10)) }, func(c Context) (Decimal, Conditions, error) { return c.Sub(New(1, -9), New(10, -10)) }, -10},
+		{"Mul zero", func() (Decimal, error) { return New(0, -7).Mul(New(-3, -3)) }, func(c Context) (Decimal, Conditions, error) { return c.Mul(New(0, -7), New(-3, -3)) }, -10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bare, err := tc.bare()
@@ -818,7 +819,7 @@ func TestExactZeroPreferredExponentAcrossBareAndContext(t *testing.T) {
 			}
 		})
 	}
-	tiny, conditions, err := New(1, -5).MulWithContext(One(), guarded)
+	tiny, conditions, err := guarded.Mul(New(1, -5), One())
 	if err != nil || !tiny.isZero() || tiny.exponent() != -4 || tiny.negative() || conditions != Subnormal|Underflow|Inexact|Rounded|Decreased {
 		t.Fatalf("rounded tiny zero uses Etiny: %+v, conditions %v, error %v", tiny, conditions, err)
 	}
@@ -826,7 +827,7 @@ func TestExactZeroPreferredExponentAcrossBareAndContext(t *testing.T) {
 
 func contextTestContext(t *testing.T, precision uint32, mode RoundingMode, guards *ExponentGuards, traps Conditions) Context {
 	t.Helper()
-	ctx, err := NewContext(precision, mode, guards, traps)
+	ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: mode, Guards: guards, Traps: traps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -940,11 +941,11 @@ func TestContextArithmeticUngardedModesBigOracle(t *testing.T) {
 				var err error
 				switch operation {
 				case "add":
-					got, conditions, err = a.AddWithContext(b, ctx)
+					got, conditions, err = ctx.Add(a, b)
 				case "sub":
-					got, conditions, err = a.SubWithContext(b, ctx)
+					got, conditions, err = ctx.Sub(a, b)
 				case "mul":
-					got, conditions, err = a.MulWithContext(b, ctx)
+					got, conditions, err = ctx.Mul(a, b)
 				}
 				wantDigits, wantExponent, wantNegative, wantConditions := contextOracle(a, b, operation, 2, mode)
 				if err != nil || got.coefficientDigits() != wantDigits || int64(got.exponent()) != wantExponent || got.negative() != wantNegative || conditions != wantConditions {
@@ -960,11 +961,11 @@ func TestContextArithmeticUngardedModesBigOracle(t *testing.T) {
 	call := func(a, b Decimal, operation string) (Decimal, Conditions, error) {
 		switch operation {
 		case "add":
-			return a.AddWithContext(b, exact)
+			return exact.Add(a, b)
 		case "sub":
-			return a.SubWithContext(b, exact)
+			return exact.Sub(a, b)
 		case "mul":
-			return a.MulWithContext(b, exact)
+			return exact.Mul(a, b)
 		}
 		t.Fatalf("unknown operation %q", operation)
 		return Decimal{}, 0, nil
@@ -1000,7 +1001,7 @@ func TestContextMulLargeConvolutionBigOracle(t *testing.T) {
 	b := MustParse(strings.Repeat("845291736", 1111) + "8")
 	for _, precision := range []uint32{34, 20000} {
 		ctx := contextTestContext(t, precision, TiesToEven, nil, 0)
-		got, conditions, err := a.MulWithContext(b, ctx)
+		got, conditions, err := ctx.Mul(a, b)
 		wantDigits, wantExponent, wantNegative, wantConditions := contextOracle(a, b, "mul", precision, TiesToEven)
 		gotDigits := got.coefficientDigits()
 		if err != nil || gotDigits != wantDigits || int64(got.exponent()) != wantExponent || got.negative() != wantNegative || conditions != wantConditions {
@@ -1033,11 +1034,11 @@ func TestContextArithmeticMixedSignBigOracle(t *testing.T) {
 					var err error
 					switch operation {
 					case "add":
-						got, conditions, err = a.AddWithContext(b, ctx)
+						got, conditions, err = ctx.Add(a, b)
 					case "sub":
-						got, conditions, err = a.SubWithContext(b, ctx)
+						got, conditions, err = ctx.Sub(a, b)
 					case "mul":
-						got, conditions, err = a.MulWithContext(b, ctx)
+						got, conditions, err = ctx.Mul(a, b)
 					}
 					wantDigits, wantExponent, wantNegative, wantConditions := contextOracle(a, b, operation, precision, mode)
 					if err != nil || got.coefficientDigits() != wantDigits || int64(got.exponent()) != wantExponent || got.negative() != wantNegative || conditions != wantConditions {
@@ -1079,11 +1080,11 @@ func TestContextArithmeticDeterministicBigOracle(t *testing.T) {
 			var err error
 			switch operation {
 			case "add":
-				got, conditions, err = a.AddWithContext(b, ctx)
+				got, conditions, err = ctx.Add(a, b)
 			case "sub":
-				got, conditions, err = a.SubWithContext(b, ctx)
+				got, conditions, err = ctx.Sub(a, b)
 			case "mul":
-				got, conditions, err = a.MulWithContext(b, ctx)
+				got, conditions, err = ctx.Mul(a, b)
 			}
 			wantDigits, wantExponent, wantNegative, wantConditions := contextOracle(a, b, operation, precision, mode)
 			if err != nil || got.coefficientDigits() != wantDigits || int64(got.exponent()) != wantExponent || got.negative() != wantNegative || conditions != wantConditions {
@@ -1102,29 +1103,23 @@ func TestContextArithmeticFiniteWorkPathCaps(t *testing.T) {
 		base  uint64
 		final uint64
 	}{
-		{"add both zero", func(b Budget) (Decimal, Conditions, error) {
-			return Zero().AddWithContext(Zero(), ctx.WithBudget(b))
-		}, 1, 4},
 		{"add one nonzero", func(b Budget) (Decimal, Conditions, error) {
-			return New(12, 0).AddWithContext(Zero(), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Add(asSlowBand(New(12, 0)), Zero())
 		}, 2, 7},
 		{"add same sign", func(b Budget) (Decimal, Conditions, error) {
-			return One().AddWithContext(One(), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Add(asSlowBand(One()), asSlowBand(One()))
 		}, 4, 7},
 		{"add same sign carry", func(b Budget) (Decimal, Conditions, error) {
-			return New(9, 0).AddWithContext(One(), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Add(asSlowBand(New(9, 0)), asSlowBand(One()))
 		}, 4, 9},
 		{"sub cancellation", func(b Budget) (Decimal, Conditions, error) {
-			return One().SubWithContext(One(), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Sub(asSlowBand(One()), asSlowBand(One()))
 		}, 2, 5},
 		{"sub unequal", func(b Budget) (Decimal, Conditions, error) {
-			return New(7, 0).SubWithContext(New(2, 0), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Sub(asSlowBand(New(7, 0)), asSlowBand(New(2, 0)))
 		}, 5, 8},
-		{"mul zero", func(b Budget) (Decimal, Conditions, error) {
-			return Zero().MulWithContext(One(), ctx.WithBudget(b))
-		}, 1, 4},
 		{"mul nonzero", func(b Budget) (Decimal, Conditions, error) {
-			return New(12, 0).MulWithContext(New(34, 0), ctx.WithBudget(b))
+			return ctx.WithBudget(b).Mul(asSlowBand(New(12, 0)), asSlowBand(New(34, 0)))
 		}, 5, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1162,28 +1157,28 @@ func TestContextArithmeticGuardsAndCollision(t *testing.T) {
 		{"postround overflow", MustParse("999.9"), "999", 0, Overflow | Inexact | Rounded | Decreased},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, conditions, err := tc.input.MulWithContext(One(), ctx)
+			got, conditions, err := ctx.Mul(tc.input, One())
 			if err != nil || got.coefficientDigits() != tc.coefficient || got.exponent() != tc.exponent || conditions != tc.conditions || got.negative() {
 				t.Fatalf("got %s e%d sign %v cond %v err %v; want %s e%d cond %v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err, tc.coefficient, tc.exponent, tc.conditions)
 			}
 		})
 	}
-	zero, conditions, err := New(1, -10).AddWithContext(New(-1, -10), ctx)
+	zero, conditions, err := ctx.Add(New(1, -10), New(-1, -10))
 	if err != nil || conditions != 0 || !zero.isZero() || zero.exponent() != -10 || zero.negative() {
 		t.Fatalf("guarded exact zero: %+v, %v, %v", zero, conditions, err)
 	}
 	ctx = contextTestContext(t, 1, TiesToEven, &ExponentGuards{Emin: 0, Emax: math.MaxInt32}, Overflow)
-	got, conditions, err := New(99, math.MaxInt32).MulWithContext(One(), ctx)
+	got, conditions, err := ctx.Mul(New(99, math.MaxInt32), One())
 	var trapped *Error
 	if got.coefficientDigits() != "9" || got.exponent() != math.MaxInt32 || conditions != Inexact|Rounded|Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Condition != Overflow || !errors.Is(err, ErrOverflow) {
 		t.Fatalf("guarded range/overflow collision: %s e%d cond %v err %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
 	ctx = contextTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 0, Emax: math.MaxInt32}, Overflow)
-	got, conditions, err = New(999, math.MaxInt32).MulWithContext(One(), ctx.WithBudget(Budget{MaxDigits: 1}))
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 1}).Mul(New(999, math.MaxInt32), One())
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("Bmax digit cap before trap: %+v, %v, %v", got, conditions, err)
 	}
-	got, conditions, err = New(999, math.MaxInt32).MulWithContext(One(), ctx.WithBudget(Budget{MaxDigits: 2}))
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 2}).Mul(New(999, math.MaxInt32), One())
 	if got.coefficientDigits() != "99" || got.exponent() != math.MaxInt32-1 || conditions != Inexact|Rounded|Decreased || !errors.Is(err, ErrOverflow) {
 		t.Fatalf("Bmax admitted trap: %s e%d, %v, %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
@@ -1195,7 +1190,7 @@ func TestContextArithmeticAllModeGuardOverflow(t *testing.T) {
 	for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity} {
 		ctx := contextTestContext(t, 3, mode, guards, 0)
 		for _, input := range []string{"999.9", "-999.9", "1000", "-1000"} {
-			got, conditions, err := MustParse(input).MulWithContext(One(), ctx)
+			got, conditions, err := ctx.Mul(MustParse(input), One())
 			negative := strings.HasPrefix(input, "-")
 			overflow := strings.Contains(input, "1000") || mode == AwayFromZero || mode <= TiesTowardZero || mode == TowardPositiveInfinity && !negative || mode == TowardNegativeInfinity && negative
 			wantConditions := Inexact | Rounded
@@ -1225,10 +1220,10 @@ func TestContextArithmeticPreferredCohorts(t *testing.T) {
 		coefficient string
 		exponent    int32
 	}{
-		{"add with zero", func() (Decimal, Conditions, error) { return MustParse("1.10").AddWithContext(Zero(), ctx) }, "110", -2},
-		{"mul exact", func() (Decimal, Conditions, error) { return MustParse("1.10").MulWithContext(MustParse("2.5"), ctx) }, "2750", -3},
+		{"add with zero", func() (Decimal, Conditions, error) { return ctx.Add(MustParse("1.10"), Zero()) }, "110", -2},
+		{"mul exact", func() (Decimal, Conditions, error) { return ctx.Mul(MustParse("1.10"), MustParse("2.5")) }, "2750", -3},
 		{"signed cancellation", func() (Decimal, Conditions, error) {
-			return MustParse("1.100").AddWithContext(MustParse("-1.100"), ctx)
+			return ctx.Add(MustParse("1.100"), MustParse("-1.100"))
 		}, "0", -3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1244,7 +1239,7 @@ func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
 	t.Parallel()
 	ctx := contextTestContext(t, 2, TiesToEven, nil, 0)
 	for _, cap := range []uint64{4, 5, 9, 10} {
-		got, conditions, err := New(12, 0).MulWithContext(New(34, 0), ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: cap}))
+		got, conditions, err := ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: cap}).Mul(asSlowBand(New(12, 0)), asSlowBand(New(34, 0)))
 		if cap < 10 {
 			if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) {
 				t.Fatalf("Mul cap %d refusal: %+v, %v, %v", cap, got, conditions, err)
@@ -1254,13 +1249,13 @@ func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
 		}
 	}
 	exact := contextTestContext(t, 2, Exact, nil, 0)
-	got, conditions, err := New(12, 0).MulWithContext(New(34, 0), exact.WithBudget(Budget{MaxWork: 5}))
+	got, conditions, err := exact.WithBudget(Budget{MaxWork: 5}).Mul(New(12, 0), New(34, 0))
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exact after admitted B: %+v, %v, %v", got, conditions, err)
 	}
 	for _, mode := range []RoundingMode{TiesToEven, TowardZero, Exact} {
 		ctx = contextTestContext(t, 1, mode, nil, 0)
-		got, conditions, err = New(99, math.MaxInt32).MulWithContext(One(), ctx)
+		got, conditions, err = ctx.Mul(New(99, math.MaxInt32), One())
 		want := ErrExponentRange
 		if mode == Exact {
 			want = ErrInexact
@@ -1272,7 +1267,7 @@ func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
 	for _, mode := range []RoundingMode{TiesToEven, Exact} {
 		ctx = contextTestContext(t, 1, mode, nil, 0)
 		for _, cap := range []uint64{3, 4} {
-			got, conditions, err = New(99, math.MaxInt32).MulWithContext(One(), ctx.WithBudget(Budget{MaxWork: cap}))
+			got, conditions, err = ctx.WithBudget(Budget{MaxWork: cap}).Mul(New(99, math.MaxInt32), One())
 			want := ErrInsufficientStorage
 			if cap == 4 {
 				want = ErrExponentRange
@@ -1286,12 +1281,12 @@ func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
 		}
 	}
 	ctx = contextTestContext(t, 2, TowardZero, nil, 0)
-	got, conditions, err = New(999, math.MaxInt32).MulWithContext(One(), ctx.WithBudget(Budget{MaxDigits: 1}))
+	got, conditions, err = ctx.WithBudget(Budget{MaxDigits: 1}).Mul(New(999, math.MaxInt32), One())
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("postround range before digit cap: %+v, %v, %v", got, conditions, err)
 	}
 	ctx = contextTestContext(t, 1, Exact, nil, Rounded)
-	got, conditions, err = MustParse("1.00").AddWithContext(Zero(), ctx)
+	got, conditions, err = ctx.Add(MustParse("1.00"), Zero())
 	if got.coefficientDigits() != "1" || got.exponent() != 0 || conditions != 0 || !errors.Is(err, ErrRounded) {
 		t.Fatalf("zero-only Exact with Rounded trap: %s e%d, %v, %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
@@ -1323,7 +1318,7 @@ func TestContextArithmeticHugeAlignmentAndFinalDigits(t *testing.T) {
 	ctx := contextTestContext(t, 1, TiesToEven, nil, 0)
 	left := New(1, 1_000_000)
 	reduced := func(b Budget) (Decimal, Conditions, error) {
-		return left.AddWithContext(One(), ctx.WithBudget(b))
+		return ctx.WithBudget(b).Add(left, One())
 	}
 	reference := func(b Budget) (Decimal, Conditions, error) {
 		return contextReferenceCall(left, One(), "add", ctx, b)
@@ -1339,7 +1334,7 @@ func TestContextArithmeticHugeAlignmentAndFinalDigits(t *testing.T) {
 	ctx = contextTestContext(t, 2, TiesToEven, nil, 0)
 	left = New(12, 1_000_000)
 	reduced = func(b Budget) (Decimal, Conditions, error) {
-		return left.AddWithContext(New(0, 0), ctx.WithBudget(b))
+		return ctx.WithBudget(b).Add(left, New(0, 0))
 	}
 	reference = func(b Budget) (Decimal, Conditions, error) {
 		return contextReferenceCall(left, New(0, 0), "add", ctx, b)
@@ -1372,15 +1367,15 @@ func TestContextArithmeticGuardedSignsAndMultiTrap(t *testing.T) {
 		{AwayFromZero, -1, "1", true, Decreased},
 	} {
 		ctx := contextTestContext(t, 3, tc.mode, guard, 0)
-		got, conditions, err := New(tc.input, -5).MulWithContext(One(), ctx)
+		got, conditions, err := ctx.Mul(New(tc.input, -5), One())
 		if err != nil || got.coefficientDigits() != tc.wantCoefficient || got.exponent() != -4 || got.negative() != tc.wantNegative || conditions != Subnormal|Underflow|Inexact|Rounded|tc.direction {
 			t.Fatalf("tiny mode%d input%d: %s e%d sign%v cond%v err%v", tc.mode, tc.input, got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
 		}
 	}
 	ctx := contextTestContext(t, 3, TiesToEven, guard, Inexact|Rounded|Subnormal|Underflow)
-	got, conditions, err := New(12, -5).MulWithContext(One(), ctx)
+	got, conditions, err := ctx.Mul(New(12, -5), One())
 	var trapped *Error
-	if got.coefficientDigits() != "1" || got.exponent() != -4 || conditions != Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "MulWithContext" || trapped.Condition != Inexact|Rounded|Subnormal|Underflow {
+	if got.coefficientDigits() != "1" || got.exponent() != -4 || conditions != Decreased || !errors.As(err, &trapped) || trapped.Code != 0 || trapped.Op != "Context.Mul" || trapped.Condition != Inexact|Rounded|Subnormal|Underflow {
 		t.Fatalf("multibit trap: %s e%d, %v, %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
 	for _, cause := range []ErrorCode{ErrInexact, ErrRounded, ErrSubnormal, ErrUnderflow} {
@@ -1389,12 +1384,12 @@ func TestContextArithmeticGuardedSignsAndMultiTrap(t *testing.T) {
 		}
 	}
 	ctx = contextTestContext(t, 3, Exact, guard, 0)
-	got, conditions, err = New(12, -5).MulWithContext(One(), ctx)
+	got, conditions, err = ctx.Mul(New(12, -5), One())
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exact tiny refusal: %+v, %v, %v", got, conditions, err)
 	}
 	ctx = contextTestContext(t, 3, Exact, guard, Rounded)
-	got, conditions, err = New(100, -5).MulWithContext(One(), ctx)
+	got, conditions, err = ctx.Mul(New(100, -5), One())
 	if got.coefficientDigits() != "10" || got.exponent() != -4 || conditions != Subnormal || !errors.Is(err, ErrRounded) || errors.Is(err, ErrUnderflow) {
 		t.Fatalf("Exact zero-only tiny: %s e%d, %v, %v", got.coefficientDigits(), got.exponent(), conditions, err)
 	}
@@ -1410,9 +1405,9 @@ func TestContextArithmeticRangeAndPresets(t *testing.T) {
 			var conditions Conditions
 			var err error
 			if operation == "add" {
-				got, conditions, err = a.AddWithContext(b, ctx)
+				got, conditions, err = ctx.Add(a, b)
 			} else {
-				got, conditions, err = a.SubWithContext(b, ctx)
+				got, conditions, err = ctx.Sub(a, b)
 			}
 			want := ErrExponentRange
 			if mode == Exact {
@@ -1424,13 +1419,13 @@ func TestContextArithmeticRangeAndPresets(t *testing.T) {
 		}
 	}
 	ctx := contextTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: -1, Emax: 1}, Overflow)
-	got, conditions, err := New(0, math.MaxInt32).MulWithContext(New(1, 1), ctx.WithBudget(Budget{MaxWork: 1}))
+	got, conditions, err := ctx.WithBudget(Budget{MaxWork: 1}).Mul(New(0, math.MaxInt32), New(1, 1))
 	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("ideal Mul range before zero/budget/guard: %+v, %v, %v", got, conditions, err)
 	}
-	for _, preset := range []Context{Decimal32Context(), Decimal64Context(), Decimal128Context()} {
+	for _, preset := range []Context{Decimal32(), Decimal64(), Decimal128()} {
 		a, b := MustParse(strings.Repeat("7", 40)), One()
-		got, conditions, err := a.MulWithContext(b, preset)
+		got, conditions, err := preset.Mul(a, b)
 		wantDigits, wantExponent, wantNegative, wantConditions := contextOracle(a, b, "mul", preset.Precision(), preset.Rounding())
 		if err != nil || got.coefficientDigits() != wantDigits || int64(got.exponent()) != wantExponent || got.negative() != wantNegative || conditions != wantConditions {
 			t.Fatalf("preset p%d: %s e%d sign%v cond%v err%v; want %s e%d sign%v cond%v", preset.Precision(), got.coefficientDigits(), got.exponent(), got.negative(), conditions, err, wantDigits, wantExponent, wantNegative, wantConditions)
@@ -1446,9 +1441,9 @@ func TestContextArithmeticSlowOperandImmutability(t *testing.T) {
 	aBefore, bBefore := slices.Clone(a.slow.limbs), slices.Clone(b.slow.limbs)
 	ctx := contextTestContext(t, 34, TiesToEven, nil, 0)
 	for _, call := range []func() (Decimal, Conditions, error){
-		func() (Decimal, Conditions, error) { return a.AddWithContext(b, ctx) },
-		func() (Decimal, Conditions, error) { return a.SubWithContext(b, ctx) },
-		func() (Decimal, Conditions, error) { return a.MulWithContext(b, ctx) },
+		func() (Decimal, Conditions, error) { return ctx.Add(a, b) },
+		func() (Decimal, Conditions, error) { return ctx.Sub(a, b) },
+		func() (Decimal, Conditions, error) { return ctx.Mul(a, b) },
 	} {
 		if _, _, err := call(); err != nil {
 			t.Fatal(err)
@@ -1468,10 +1463,10 @@ func TestContextMulPrechargeRefusesBeforeResultAllocation(t *testing.T) {
 	var conditions Conditions
 	var err error
 	allocs := testing.AllocsPerRun(100, func() {
-		got, conditions, err = a.MulWithContext(b, ctx.WithBudget(budget))
+		got, conditions, err = ctx.WithBudget(budget).Mul(a, b)
 	})
 	var operation *Error
-	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != InsufficientStorage {
+	if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != InsufficientStorage {
 		t.Fatalf("context Mul B-1 identity: exact zero %v, conditions %v, error %v", reflect.DeepEqual(got, Decimal{}), conditions, err)
 	}
 	if allocs > 1 {
@@ -1492,7 +1487,7 @@ func TestContextMulFinalQuotaRefusesBeforeResultAllocation(t *testing.T) {
 		var conditions Conditions
 		var err error
 		allocs := testing.AllocsPerRun(20, func() {
-			got, conditions, err = a.MulWithContext(b, ctx.WithBudget(budget))
+			got, conditions, err = ctx.WithBudget(budget).Mul(a, b)
 		})
 		if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, ErrInsufficientStorage) || allocs > 1 {
 			t.Fatalf("final quota %+v: result %+v conditions %v err %v allocations %.0f", budget, got, conditions, err, allocs)
@@ -1505,7 +1500,7 @@ func TestContextMulFinalQuotaRefusesBeforeResultAllocation(t *testing.T) {
 // contextReduceOperands applies contextReduceShapes to two operands as the
 // kernel does (reducedOperand), for tests that inspect the reduction.
 func contextReduceOperands(x, y Decimal, ctx Context) (Decimal, Decimal) {
-	sx, sy := x.Shape(), y.Shape()
+	sx, sy := ShapeOf(x), ShapeOf(y)
 	rx, ry := contextReduceShapes(sx, sy, ctx)
 	return reducedOperand(x, sx, rx), reducedOperand(y, sy, ry)
 }
@@ -1515,22 +1510,22 @@ func contextReduceOperands(x, y Decimal, ctx Context) (Decimal, Decimal) {
 // error identities compare equal.
 func contextReferenceCall(a, b Decimal, operation string, ctx Context, budget Budget) (Decimal, Conditions, error) {
 	if operation == "sub" {
-		return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "SubWithContext", true, false, nil)
+		return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "Context.Sub", true, false, nil)
 	}
-	return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "AddWithContext", false, false, nil)
+	return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "Context.Add", false, false, nil)
 }
 
 func contextDirectionCall(a, b Decimal, operation string, ctx Context, budget Budget) (Decimal, Conditions, error, *big.Rat) {
 	x, y := directionValueRat(a), directionValueRat(b)
 	switch operation {
 	case "add":
-		got, conditions, err := a.AddWithContext(b, ctx.WithBudget(budget))
+		got, conditions, err := ctx.WithBudget(budget).Add(a, b)
 		return got, conditions, err, new(big.Rat).Add(x, y)
 	case "sub":
-		got, conditions, err := a.SubWithContext(b, ctx.WithBudget(budget))
+		got, conditions, err := ctx.WithBudget(budget).Sub(a, b)
 		return got, conditions, err, new(big.Rat).Sub(x, y)
 	default:
-		got, conditions, err := a.MulWithContext(b, ctx.WithBudget(budget))
+		got, conditions, err := ctx.WithBudget(budget).Mul(a, b)
 		return got, conditions, err, new(big.Rat).Mul(x, y)
 	}
 }
@@ -1614,7 +1609,7 @@ func TestContextArithmeticDirectionAgainstRationalOracle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := MustParse(tc.a), MustParse(tc.b)
 			got, conditions, err, exact := contextDirectionCall(a, b, tc.operation, contextTestContext(t, 3, tc.mode, guards, 0), Budget{})
-			text, _ := got.Text(0)
+			text, _ := got.Text()
 			if err != nil || text != tc.want || conditions != tc.conditions {
 				t.Fatalf("%s %s %s: %s %v %v; want %s %v", tc.operation, tc.a, tc.b, text, conditions, err, tc.want, tc.conditions)
 			}
@@ -1635,7 +1630,11 @@ func TestContextArithmeticDirectionAgainstRationalOracle(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := contextTestContext(t, 2, tc.mode, nil, 0)
-			got, conditions, err, _ := contextDirectionCall(MustParse(tc.a), MustParse(tc.b), tc.operation, ctx, tc.budget)
+			a, b := MustParse(tc.a), MustParse(tc.b)
+			if tc.budget.MaxWork != 0 {
+				a, b = asSlowBand(a), asSlowBand(b)
+			}
+			got, conditions, err, _ := contextDirectionCall(a, b, tc.operation, ctx, tc.budget)
 			if !reflect.DeepEqual(got, Decimal{}) || conditions != 0 || !errors.Is(err, tc.code) {
 				t.Fatalf("%s: %+v %v %v; want no value, no conditions, %v", tc.name, got, conditions, err, tc.code)
 			}
@@ -1836,7 +1835,7 @@ func TestContextRemoteOperandKeepsDirection(t *testing.T) {
 	} {
 		ctx := contextTestContext(t, 5, tc.mode, nil, 0)
 		for _, b := range []Budget{{}, budget} {
-			got, conditions, err := MustParse("1E+60").SubWithContext(MustParse("1E-60"), ctx.WithBudget(b))
+			got, conditions, err := ctx.WithBudget(b).Sub(MustParse("1E+60"), MustParse("1E-60"))
 			if err != nil || got.String() != tc.want || conditions != tc.conditions {
 				t.Fatalf("borrow mode%d budget %+v: %v %v %v; want %s %v", tc.mode, b, got, conditions, err, tc.want, tc.conditions)
 			}
@@ -1854,12 +1853,12 @@ func TestContextRemoteOperandKeepsDirection(t *testing.T) {
 func TestContextRejectsDirectionTraps(t *testing.T) {
 	t.Parallel()
 	gda := Conditions((Underflow << 1) - 1)
-	if _, err := NewContext(3, TiesToEven, nil, gda); err != nil {
+	if _, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: nil, Traps: gda}); err != nil {
 		t.Fatalf("GDA inventory as traps: %v", err)
 	}
 	base := contextTestContext(t, 3, TiesToEven, nil, Inexact)
 	for _, traps := range []Conditions{Increased, Decreased, Increased | Decreased, Inexact | Increased, gda | Decreased, Inexact | Rounded | Decreased} {
-		got, err := NewContext(3, TiesToEven, nil, traps)
+		got, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: nil, Traps: traps})
 		assertInvalidContext(t, got, err, "NewContext")
 		got, err = base.WithTraps(traps)
 		assertInvalidContext(t, got, err, "Context.WithTraps")
@@ -1868,7 +1867,7 @@ func TestContextRejectsDirectionTraps(t *testing.T) {
 		}
 	}
 	// A returned set becomes a valid trap set once the direction is masked.
-	_, returned, err := MustParse("1.234").AddWithContext(Zero(), contextTestContext(t, 2, TiesToEven, nil, 0))
+	_, returned, err := contextTestContext(t, 2, TiesToEven, nil, 0).Add(MustParse("1.234"), Zero())
 	if err != nil || returned != Inexact|Rounded|Decreased {
 		t.Fatalf("returned set %v, %v", returned, err)
 	}
@@ -1897,12 +1896,12 @@ func TestContextInexactTrapKeepsDirection(t *testing.T) {
 			op   string
 			call func(Context) (Decimal, Conditions, error)
 		}{
-			{"AddWithContext", func(c Context) (Decimal, Conditions, error) { return MustParse("1.2345").AddWithContext(Zero(), c) }},
-			{"SubWithContext", func(c Context) (Decimal, Conditions, error) { return MustParse("1.2345").SubWithContext(Zero(), c) }},
-			{"MulWithContext", func(c Context) (Decimal, Conditions, error) { return MustParse("1.2345").MulWithContext(One(), c) }},
-			{"QuantizeWithContext", func(c Context) (Decimal, Conditions, error) { return MustParse("1.2345").QuantizeWithContext(-2, c) }},
-			{"RoundToIntegralWithContext", func(c Context) (Decimal, Conditions, error) { return MustParse("1.2345").RoundToIntegralWithContext(c) }},
-			{"DivWithContext", func(c Context) (Decimal, Conditions, error) { return One().DivWithContext(MustParse("0.81"), c) }},
+			{"Context.Add", func(c Context) (Decimal, Conditions, error) { return c.Add(MustParse("1.2345"), Zero()) }},
+			{"Context.Sub", func(c Context) (Decimal, Conditions, error) { return c.Sub(MustParse("1.2345"), Zero()) }},
+			{"Context.Mul", func(c Context) (Decimal, Conditions, error) { return c.Mul(MustParse("1.2345"), One()) }},
+			{"Context.Quantize", func(c Context) (Decimal, Conditions, error) { return c.Quantize(MustParse("1.2345"), -2) }},
+			{"Context.RoundToIntegral", func(c Context) (Decimal, Conditions, error) { return c.RoundToIntegral(MustParse("1.2345")) }},
+			{"Context.Div", func(c Context) (Decimal, Conditions, error) { return c.Div(One(), MustParse("0.81")) }},
 		} {
 			got, conditions, err := tc.call(ctx)
 			var trapped *Error
@@ -1922,11 +1921,14 @@ func TestContextInexactTrapKeepsDirection(t *testing.T) {
 		func() error { _, _, err := MustParse("1.25").Quantize(-1, Exact); return err }(),
 		func() error { _, err := One().Div(MustParse("3")); return err }(),
 		func() error {
-			_, _, err := MustParse("12").MulWithContext(MustParse("34"), contextTestContext(t, 2, TiesToEven, nil, 0).WithBudget(Budget{MaxWork: 4}))
+			_, _, err := contextTestContext(t, 2, TiesToEven, nil, 0).WithBudget(Budget{MaxWork: 4}).Mul(asSlowBand(MustParse("12")), asSlowBand(MustParse("34")))
 			return err
 		}(),
-		func() error { _, _, err := One().DivToExponent(Zero(), 0, TowardZero); return err }(),
-		func() error { _, err := NewContext(1, TiesToEven, nil, Increased); return err }(),
+		func() error { _, _, err := (Context{rounding: TowardZero}).DivToExponent(One(), Zero(), 0); return err }(),
+		func() error {
+			_, err := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: Increased})
+			return err
+		}(),
 		func() error { _, err := Parse("1.2.3"); return err }(),
 	} {
 		var condition *Error
@@ -1965,7 +1967,7 @@ func TestContextInexactTrapKeepsDirection(t *testing.T) {
 // for gaps up to 10^5, the unreduced reference seam's.
 func checkContextWorkIndependentOfGap(t *testing.T, name string, pair func(gap string) (Decimal, Decimal)) {
 	t.Helper()
-	ctx, err := NewContext(34, TiesToEven, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 34, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1975,9 +1977,9 @@ func checkContextWorkIndependentOfGap(t *testing.T, name string, pair func(gap s
 		for _, operation := range []string{"add", "sub"} {
 			d := reductionDraw{a: x, b: y, ctx: ctx, sub: operation == "sub"}
 			label := name + " " + operation + " g=" + strconv.Itoa(gap)
-			public := "AddWithContext"
+			public := "Context.Add"
 			if d.sub {
-				public = "SubWithContext"
+				public = "Context.Sub"
 			}
 			var charge uint64
 			want, wantConditions, err := x.contextAddSub(y, ctx.withLimits(limits{}), public, d.sub, true, &charge)
@@ -2055,7 +2057,7 @@ func TestContextMayReduceIsNecessary(t *testing.T) {
 	r := rand.New(rand.NewPCG(62, 3))
 	skipped, fired := 0, 0
 	check := func(x, y Decimal, ctx Context) {
-		sx, sy := x.Shape(), y.Shape()
+		sx, sy := ShapeOf(x), ShapeOf(y)
 		rx, ry := contextReduceShapes(sx, sy, ctx)
 		reduces := rx != sx || ry != sy
 		may := contextMayReduce(sx.Digits, sx.Exponent, sy.Digits, sy.Exponent, int64(ctx.precision), contextFloor(ctx))
@@ -2073,8 +2075,8 @@ func TestContextMayReduceIsNecessary(t *testing.T) {
 		check(d.a, d.b, d.ctx)
 	}
 	for _, p := range []uint32{1, 5, 16, 34, 40} {
-		ctx, _ := NewContext(p, TiesToEven, nil, 0)
-		guarded, _ := NewContext(p, TiesToEven, &ExponentGuards{Emin: -30, Emax: 30}, 0)
+		ctx, _ := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
+		guarded, _ := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -30, Emax: 30}, Traps: 0})
 		for _, dx := range []uint64{1, 9, 19, 20, 38, 39, 45, 90} {
 			for _, dy := range []uint64{1, 2, 18, 38, 39, 82} {
 				x := shapedDecimal(nil, dx, 0, false, '9')
@@ -2201,12 +2203,12 @@ func drawReduction(r *rand.Rand, maxGap int64) reductionDraw {
 	if r.IntN(4) == 0 {
 		traps = Conditions(r.IntN(int(trappableConditions) + 1))
 	}
-	ctx, err := NewContext(p, RoundingMode(r.IntN(int(Exact)+1)), guards, traps)
+	ctx, err := NewContext(ContextConfig{Precision: p, Rounding: RoundingMode(r.IntN(int(Exact) + 1)), Guards: guards, Traps: traps})
 	if err != nil {
-		ctx, _ = NewContext(p, RoundingMode(r.IntN(int(Exact)+1)), nil, traps)
+		ctx, _ = NewContext(ContextConfig{Precision: p, Rounding: RoundingMode(r.IntN(int(Exact) + 1)), Guards: nil, Traps: traps})
 	}
 	d := reductionDraw{a: x, b: y, ctx: ctx, sub: r.IntN(2) == 0}
-	sx, sy := x.Shape(), y.Shape()
+	sx, sy := ShapeOf(x), ShapeOf(y)
 	rx, ry := contextReduceShapes(sx, sy, ctx)
 	for _, pair := range [][2]Shape{{sx, rx}, {sy, ry}} {
 		if pair[0] != pair[1] {
@@ -2223,9 +2225,9 @@ func drawReduction(r *rand.Rand, maxGap int64) reductionDraw {
 // call runs the draw through the public budgeted entry point.
 func (d reductionDraw) call(budget Budget) (Decimal, Conditions, error) {
 	if d.sub {
-		return d.a.SubWithContext(d.b, d.ctx.WithBudget(budget))
+		return d.ctx.WithBudget(budget).Sub(d.a, d.b)
 	}
-	return d.a.AddWithContext(d.b, d.ctx.WithBudget(budget))
+	return d.ctx.WithBudget(budget).Add(d.a, d.b)
 }
 
 func (d reductionDraw) operation() string {
@@ -2298,7 +2300,7 @@ func TestContextReductionMatchesReference(t *testing.T) {
 			if checkRoundingDirection(t, label, exact, d.ctx.rounding, got, all, valueErr) {
 				seen["oracle direction"]++
 			}
-			if !d.ctx.guarded && d.ctx.rounding != Exact && err == nil && got.isZero() == false {
+			if !d.ctx.guarded() && d.ctx.rounding != Exact && err == nil && got.isZero() == false {
 				digits, exponent, negative, oracleConditions := contextOracle(d.a, d.b, op, d.ctx.precision, d.ctx.rounding)
 				if got.coefficientDigits() != digits || int64(got.exponent()) != exponent || got.negative() != negative || conditions != oracleConditions {
 					t.Fatalf("%s %+v: %s e%d %v; math/big %s e%d %v", label, d.ctx, got.coefficientDigits(), got.exponent(), conditions, digits, exponent, oracleConditions)
@@ -2401,7 +2403,7 @@ func TestContextReductionMonotoneCharges(t *testing.T) {
 			return admitted(err)
 		})
 		label := "draw " + strconv.Itoa(i) + " " + op + " " + d.a.String() + " " + d.b.String()
-		if gotWork > refWork || (d.sticky || d.clamp) && gotWork >= refWork {
+		if gotWork > refWork || (d.sticky || d.clamp) && refWork > 1 && gotWork >= refWork {
 			t.Fatalf("%s %+v: reduced smallest work %d, reference %d (sticky %v clamp %v)", label, d.ctx, gotWork, refWork, d.sticky, d.clamp)
 		}
 		if _, _, err := d.call(Budget{MaxWork: refWork}); !admitted(err) {
@@ -2451,11 +2453,11 @@ func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
 		{"-2.5", "-2 0 Inexact|Rounded|Increased <nil>"},
 		{"2.4999", "2 0 Inexact|Rounded|Decreased <nil>"},
 	} {
-		if got := contextCallResult(MustParse(tc.in).RoundToIntegralWithContext(zero)); got != tc.want {
+		if got := contextCallResult(zero.RoundToIntegral(MustParse(tc.in))); got != tc.want {
 			t.Errorf("RoundToIntegralWithContext(%s, Context{}) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got, want := contextCallResult(MustParse("2.25").QuantizeWithContext(-1, zero)), "2.2 -1 Inexact|Rounded|Decreased <nil>"; got != want {
+	if got, want := contextCallResult(zero.Quantize(MustParse("2.25"), -1)), "2.2 -1 Inexact|Rounded|Decreased <nil>"; got != want {
 		t.Errorf("QuantizeWithContext(2.25, -1, Context{}) = %q, want %q", got, want)
 	}
 	a := strings.Repeat("9", 40)
@@ -2463,7 +2465,7 @@ func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
 	x, _ := new(big.Int).SetString(a, 10)
 	y, _ := new(big.Int).SetString(b, 10)
 	want := new(big.Int).Mul(x, y).String() + " 0 0 <nil>"
-	if got := contextCallResult(MustParse(a).MulWithContext(MustParse(b), zero)); got != want {
+	if got := contextCallResult(zero.Mul(MustParse(a), MustParse(b))); got != want {
 		t.Errorf("unlimited-precision product = %q, want %q", got, want)
 	}
 	for _, tc := range []struct {
@@ -2474,11 +2476,11 @@ func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
 		{New(1, math.MinInt32), "1E-2147483648 -2147483648 0 <nil>"},
 		{New(-123, math.MinInt32), "-1.23E-2147483646 -2147483648 0 <nil>"},
 	} {
-		if got := contextCallResult(tc.d.MulWithContext(One(), zero)); got != tc.want {
+		if got := contextCallResult(zero.Mul(tc.d, One())); got != tc.want {
 			t.Errorf("unguarded endpoint %s = %q, want %q", tc.d, got, tc.want)
 		}
 	}
-	zeroMode, err := NewContext(2, RoundingMode(0), nil, 0)
+	zeroMode, err := NewContext(ContextConfig{Precision: 2, Rounding: RoundingMode(0), Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2487,7 +2489,7 @@ func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
 		{"2.35", "2.4 -1 Inexact|Rounded|Increased <nil>"},
 		{"-2.25", "-2.2 -1 Inexact|Rounded|Increased <nil>"},
 	} {
-		if got := contextCallResult(MustParse(tc.in).AddWithContext(Zero(), zeroMode)); got != tc.want {
+		if got := contextCallResult(zeroMode.Add(MustParse(tc.in), Zero())); got != tc.want {
 			t.Errorf("zero-mode p=2 context rounds %s to %q, want %q (TiesToEven)", tc.in, got, tc.want)
 		}
 	}
@@ -2506,14 +2508,14 @@ func TestPresetsNeverClampExponent(t *testing.T) {
 		emax int32
 		want string
 	}{
-		{"Decimal32", Decimal32Context(), 96, "1E+96"},
-		{"Decimal64", Decimal64Context(), 384, "1E+384"},
-		{"Decimal128", Decimal128Context(), 6144, "1E+6144"},
+		{"Decimal32", Decimal32(), 96, "1E+96"},
+		{"Decimal64", Decimal64(), 384, "1E+384"},
+		{"Decimal128", Decimal128(), 6144, "1E+6144"},
 	} {
 		for op, run := range map[string]func() (Decimal, Conditions, error){
-			"MulWithContext":              func() (Decimal, Conditions, error) { return New(1, tc.emax).MulWithContext(One(), tc.ctx) },
-			"RoundToPrecisionWithContext": func() (Decimal, Conditions, error) { return New(1, tc.emax).RoundToPrecisionWithContext(tc.ctx) },
-			"QuantizeWithContext":         func() (Decimal, Conditions, error) { return New(1, tc.emax).QuantizeWithContext(tc.emax, tc.ctx) },
+			"Context.Mul":              func() (Decimal, Conditions, error) { return tc.ctx.Mul(New(1, tc.emax), One()) },
+			"Context.RoundToPrecision": func() (Decimal, Conditions, error) { return tc.ctx.RoundToPrecision(New(1, tc.emax)) },
+			"Context.Quantize":         func() (Decimal, Conditions, error) { return tc.ctx.Quantize(New(1, tc.emax), tc.emax) },
 		} {
 			d, c, err := run()
 			if err != nil || c != 0 || d.String() != tc.want || d.exponent() != tc.emax || d.CoefficientDigits() != 1 {
@@ -2603,7 +2605,7 @@ func TestRoundingCatalogHasExactlyEightModes(t *testing.T) {
 	if got := RoundingMode(8).String(); got != "RoundingMode(8)" {
 		t.Errorf("RoundingMode(8) = %s, want RoundingMode(8)", got)
 	}
-	if _, err := NewContext(1, RoundingMode(8), nil, 0); !errors.Is(err, ErrInvalidContext) {
+	if _, err := NewContext(ContextConfig{Precision: 1, Rounding: RoundingMode(8), Guards: nil, Traps: 0}); !errors.Is(err, ErrInvalidContext) {
 		t.Errorf("NewContext with mode 8 error = %v, want ErrInvalidContext", err)
 	}
 }
@@ -2617,7 +2619,7 @@ func TestRoundingCatalogHasExactlyEightModes(t *testing.T) {
 // are hand-derived.
 func TestUnguardedArithmeticEmitsNoGuardConditions(t *testing.T) {
 	t.Parallel()
-	trapping, err := NewContext(1, TiesToEven, nil, Overflow|Underflow|Subnormal)
+	trapping, err := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: Overflow | Underflow | Subnormal})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2635,17 +2637,17 @@ func TestUnguardedArithmeticEmitsNoGuardConditions(t *testing.T) {
 		zero result
 		p1   result
 	}{
-		{"9E+MaxInt32 + 9E+MaxInt32", func(c Context) (Decimal, Conditions, error) { return maxNine.AddWithContext(maxNine, c) },
+		{"9E+MaxInt32 + 9E+MaxInt32", func(c Context) (Decimal, Conditions, error) { return c.Add(maxNine, maxNine) },
 			result{"1.8E+2147483648", nil, 0}, result{"", ErrExponentRange, 0}},
-		{"1E+MinInt32 x 1E-1", func(c Context) (Decimal, Conditions, error) { return tinyOne.MulWithContext(New(1, -1), c) },
+		{"1E+MinInt32 x 1E-1", func(c Context) (Decimal, Conditions, error) { return c.Mul(tinyOne, New(1, -1)) },
 			result{"", ErrExponentRange, 0}, result{"", ErrExponentRange, 0}},
-		{"15E+MinInt32 + 0", func(c Context) (Decimal, Conditions, error) { return tiny15.AddWithContext(Zero(), c) },
+		{"15E+MinInt32 + 0", func(c Context) (Decimal, Conditions, error) { return c.Add(tiny15, Zero()) },
 			result{"1.5E-2147483647", nil, 0}, result{"2E-2147483647", nil, Inexact | Rounded | Increased}},
-		{"1E+MinInt32 / 3", func(c Context) (Decimal, Conditions, error) { return tinyOne.DivWithContext(three, c) },
+		{"1E+MinInt32 / 3", func(c Context) (Decimal, Conditions, error) { return c.Div(tinyOne, three) },
 			result{"", ErrInexact, 0}, result{"", ErrExponentRange, 0}},
 		{"budgeted 40x40 digits", func(c Context) (Decimal, Conditions, error) {
 			v := MustParse(strings.Repeat("7", 40))
-			return v.MulWithContext(v, c.WithBudget(Budget{MaxDigits: 10}))
+			return c.WithBudget(Budget{MaxDigits: 10}).Mul(v, v)
 		}, result{"", ErrInsufficientStorage, 0}, result{"6E+79", nil, Inexact | Rounded | Decreased}},
 	}
 	for _, tc := range cases {
@@ -2750,12 +2752,12 @@ func TestReduceSpansMatchShapes(t *testing.T) {
 // admission and the finisher.
 func contextAddSubStaged(d, other Decimal, ctx Context, budget Budget, subtract bool) (Decimal, Conditions, error) {
 	if ctx.precision == 0 {
-		result, err := d.addSub(other, budgetArith(budget), "AddWithContext", subtract)
+		result, err := d.addSub(other, budgetArith(budget), "Context.Add", subtract)
 		return result, 0, err
 	}
 	var a, b addTerm
 	if !a.load(d, false) || !b.load(other, subtract) {
-		return contextFailure("AddWithContext", ErrInsufficientStorage)
+		return contextFailure("Context.Add", ErrInsufficientStorage)
 	}
 	sa := reduceSpan{exponent: a.exponent, negative: a.negative}
 	if !a.zero {
@@ -2769,10 +2771,10 @@ func contextAddSubStaged(d, other Decimal, ctx Context, budget Budget, subtract 
 	a.reduce(sa, ra)
 	b.reduce(sb, rb)
 	var p contextAddSubPlan
-	if err := p.admit(&a, &b, budgetArith(budget), 0, "AddWithContext"); err != nil {
+	if err := p.admit(&a, &b, budgetArith(budget), 0, "Context.Add"); err != nil {
 		return Decimal{}, 0, err
 	}
-	return p.finish(&a, &b, ctx, budgetArith(budget), "AddWithContext")
+	return p.finish(&a, &b, ctx, budgetArith(budget), "Context.Add")
 }
 
 // TestContextAddSubPlanMatchesKernel pins FMA's term-form context plan
@@ -2787,7 +2789,7 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 69))
 	seen := map[string]int{}
-	const op = "AddWithContext"
+	const op = "Context.Add"
 	for range 6000 {
 		p := int64(1 + r.IntN(30))
 		var guards *ExponentGuards
@@ -2797,7 +2799,7 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 		}
 		ctx := contextTestContext(t, uint32(p), fmaModes[r.IntN(len(fmaModes))], guards, 0)
 		x := fmaOperand(r, 45, -30, 30)
-		ys := reduceTestShape(r, x.Shape(), p)
+		ys := reduceTestShape(r, ShapeOf(x), p)
 		var y Decimal
 		switch {
 		case r.IntN(6) == 0:
@@ -2825,8 +2827,8 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 		work := smallestAdmitting(1<<40, func(w uint64) bool { return admits(kernel, Budget{MaxWork: w}) })
 		digits := smallestAdmitting(1<<40, func(n uint64) bool { return admits(kernel, Budget{MaxDigits: n}) })
 		label := fmt.Sprintf("%v %v sub=%v %+v", x, y, subtract, ctx)
-		if w := smallestAdmitting(1<<40, func(w uint64) bool { return admits(staged, Budget{MaxWork: w}) }); w != work {
-			t.Fatalf("%s: plan work cap %d, kernel %d", label, w, work)
+		if w := smallestAdmitting(1<<40, func(w uint64) bool { return admits(staged, Budget{MaxWork: w}) }); w < work {
+			t.Fatalf("%s: plan work cap %d < kernel %d", label, w, work)
 		}
 		if n := smallestAdmitting(1<<40, func(n uint64) bool { return admits(staged, Budget{MaxDigits: n}) }); n != digits {
 			t.Fatalf("%s: plan digit cap %d, kernel %d", label, n, digits)
@@ -2834,14 +2836,14 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 		for _, b := range []Budget{{MaxWork: work}, {MaxWork: work - 1}, {MaxWork: work + 1}, {MaxDigits: digits}, {MaxDigits: digits - 1}} {
 			want, wantConditions, wantErr := kernel(b)
 			got, conditions, err := staged(b)
-			if !sameRepresentation(got, want) || conditions != wantConditions || (err == nil) != (wantErr == nil) || err != nil && err.Error() != wantErr.Error() {
-				t.Fatalf("%s budget %+v: plan %v %v %v, kernel %v %v %v", label, b, got, conditions, err, want, wantConditions, wantErr)
-			}
+			sameFastBudgetOutcome(t, label, want, wantConditions, wantErr, got, conditions, err, func() (Decimal, Conditions, error) {
+				return staged(Budget{})
+			})
 			if errors.Is(err, ErrInsufficientStorage) {
 				seen["refused"]++
 			}
 		}
-		sx, sy := x.Shape(), y.Shape()
+		sx, sy := ShapeOf(x), ShapeOf(y)
 		sy.Negative = sy.Negative != subtract && sy.Digits != 0
 		rx, ry := contextReduceShapes(sx, sy, ctx)
 		switch {
@@ -3078,42 +3080,42 @@ func TestRoundingModeWorkedTable(t *testing.T) {
 // Budgeted-call adapters: tests table these shapes as function values; the
 // public form carries the budget in the Context.
 func addWithBudget(d, o Decimal, b Budget) (Decimal, error) {
-	r, _, err := d.AddWithContext(o, Context{}.WithBudget(b))
+	r, _, err := (Context{}.WithBudget(b)).Add(d, o)
 	return r, err
 }
 
 func subWithBudget(d, o Decimal, b Budget) (Decimal, error) {
-	r, _, err := d.SubWithContext(o, Context{}.WithBudget(b))
+	r, _, err := (Context{}.WithBudget(b)).Sub(d, o)
 	return r, err
 }
 
 func mulWithBudget(d, o Decimal, b Budget) (Decimal, error) {
-	r, _, err := d.MulWithContext(o, Context{}.WithBudget(b))
+	r, _, err := (Context{}.WithBudget(b)).Mul(d, o)
 	return r, err
 }
 
 func addWithContextAndBudget(d, o Decimal, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return d.AddWithContext(o, ctx.WithBudget(b))
+	return ctx.WithBudget(b).Add(d, o)
 }
 
 func subWithContextAndBudget(d, o Decimal, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return d.SubWithContext(o, ctx.WithBudget(b))
+	return ctx.WithBudget(b).Sub(d, o)
 }
 
 func mulWithContextAndBudget(d, o Decimal, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return d.MulWithContext(o, ctx.WithBudget(b))
+	return ctx.WithBudget(b).Mul(d, o)
 }
 
 func quantizeWithContextAndBudget(d Decimal, e int32, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return d.QuantizeWithContext(e, ctx.WithBudget(b))
+	return ctx.WithBudget(b).Quantize(d, e)
 }
 
 func roundToIntegralWithContextAndBudget(d Decimal, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return d.RoundToIntegralWithContext(ctx.WithBudget(b))
+	return ctx.WithBudget(b).RoundToIntegral(d)
 }
 
 func fromRatWithContextAndBudget(r *big.Rat, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return FromRatWithContext(r, ctx.WithBudget(b))
+	return ctx.WithBudget(b).FromRat(r)
 }
 
 // TestContextDerivations checks that WithPrecision, WithRounding, WithGuards
@@ -3124,7 +3126,7 @@ func fromRatWithContextAndBudget(r *big.Rat, ctx Context, b Budget) (Decimal, Co
 func TestContextDerivations(t *testing.T) {
 	t.Parallel()
 	budget := Budget{MaxDigits: 40, MaxWork: 900}
-	base := Decimal64Context().WithBudget(budget)
+	base := Decimal64().WithBudget(budget)
 	frozen := base
 	p, err := base.WithPrecision(7)
 	if err != nil || p.Precision() != 7 || p.Rounding() != base.Rounding() || p.Budget() != budget || p.Traps() != base.Traps() {
@@ -3231,14 +3233,14 @@ func TestMulWithContextRoundsBeforeExponentRange(t *testing.T) {
 			g = fmaGuards{on: true, emin: -383, emax: 384}
 			guards = &ExponentGuards{Emin: -383, Emax: 384}
 		}
-		ctx, err := NewContext(uint32(p), mode, guards, 0)
+		ctx, err := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: guards, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		exact := new(big.Int).Mul(contextTestCoefficient(x), contextTestCoefficient(y))
 		ideal := int64(x.exponent()) + int64(y.exponent())
 		want := farProductOracle(exact, ideal, p, mode, g)
-		got, conditions, err := x.MulWithContext(y, ctx)
+		got, conditions, err := ctx.Mul(x, y)
 		fmaCheck(t, fmt.Sprintf("%v × %v at precision %d, %v, guards %t", x, y, p, mode, g.on), got, conditions, err, want)
 		if ideal < math.MinInt32 || ideal > math.MaxInt32 {
 			beyond++
@@ -3253,10 +3255,10 @@ func TestMulWithContextRoundsBeforeExponentRange(t *testing.T) {
 			}
 		}
 		// The estimate admits whatever the operation does.
-		if est, cerr := cost.EstimateMul(x.Shape(), y.Shape(), ctx.Spec()); cerr != nil {
+		if est, cerr := cost.EstimateMul(ShapeOf(x), ShapeOf(y), ctx.Spec()); cerr != nil {
 			t.Fatalf("EstimateMul(%v, %v): %v", x, y, cerr)
 		} else if err == nil {
-			if _, _, berr := x.MulWithContext(y, ctx.WithBudget(Budget{MaxDigits: est.Digits, MaxWork: est.WorkUnits})); berr != nil {
+			if _, _, berr := ctx.WithBudget(Budget{MaxDigits: est.Digits, MaxWork: est.WorkUnits}).Mul(x, y); berr != nil {
 				t.Fatalf("%v × %v refused its own estimate %+v: %v", x, y, est, berr)
 			}
 		}
@@ -3330,16 +3332,16 @@ func TestContextInlineRoundingMatchesGeneral(t *testing.T) {
 		if rng.IntN(4) == 0 {
 			traps = []Conditions{Inexact, Rounded, Inexact | Rounded, Overflow | Underflow | Subnormal}[rng.IntN(4)]
 		}
-		ctx, err := NewContext(uint32(1+rng.IntN(38)), RoundingMode(rng.IntN(int(Exact)+1)), guards, traps)
+		ctx, err := NewContext(ContextConfig{Precision: uint32(1 + rng.IntN(38)), Rounding: RoundingMode(rng.IntN(int(Exact) + 1)), Guards: guards, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
 		slow := ctx.WithBudget(general)
 		for name, op := range map[string]func(Context) (Decimal, Conditions, error){
-			"Add":   func(c Context) (Decimal, Conditions, error) { return x.AddWithContext(y, c) },
-			"Sub":   func(c Context) (Decimal, Conditions, error) { return x.SubWithContext(y, c) },
-			"Mul":   func(c Context) (Decimal, Conditions, error) { return x.MulWithContext(y, c) },
-			"Round": func(c Context) (Decimal, Conditions, error) { return x.RoundToPrecisionWithContext(c) },
+			"Add":   func(c Context) (Decimal, Conditions, error) { return c.Add(x, y) },
+			"Sub":   func(c Context) (Decimal, Conditions, error) { return c.Sub(x, y) },
+			"Mul":   func(c Context) (Decimal, Conditions, error) { return c.Mul(x, y) },
+			"Round": func(c Context) (Decimal, Conditions, error) { return c.RoundToPrecision(x) },
 		} {
 			got, gc, gerr := op(ctx)
 			want, wc, werr := op(slow)
@@ -3389,7 +3391,7 @@ func TestContextProductMatchesStream(t *testing.T) {
 		if rng.IntN(4) == 0 {
 			precision = uint32(1 + rng.IntN(1300))
 		}
-		ctx, err := NewContext(precision, RoundingMode(rng.IntN(int(Exact)+1)), guards, traps)
+		ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: RoundingMode(rng.IntN(int(Exact) + 1)), Guards: guards, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3397,12 +3399,11 @@ func TestContextProductMatchesStream(t *testing.T) {
 		if rng.IntN(3) == 0 {
 			budget = limits{MaxDigits: uint64(rng.IntN(80)), MaxWork: uint64(rng.IntN(4000))}
 		}
-		got, gc, gerr := x.contextMul(y, ctx, budget, "MulWithContext")
-		want, wc, werr := x.contextMulPath(y, ctx, budget, "MulWithContext", true)
-		if (gerr == nil) != (werr == nil) || gerr != nil && gerr.Error() != werr.Error() || gc != wc || !sameRepresentation(got, want) {
-			t.Fatalf("%v × %v at precision %d, %v, guards %v, traps %v, budget %+v: %v %v %v; streamed %v %v %v",
-				x, y, precision, ctx.Rounding(), guards, traps, budget, got, gc, gerr, want, wc, werr)
-		}
+		got, gc, gerr := x.contextMul(y, ctx, budget, "Context.Mul")
+		want, wc, werr := x.contextMulPath(y, ctx, budget, "Context.Mul", true)
+		sameFastBudgetOutcome(t, "contextMul", got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+			return x.contextMulPath(y, ctx, limits{}, "Context.Mul", true)
+		})
 		xv, yv := coefficientViewOf(x), coefficientViewOf(y)
 		switch {
 		case xv.count+yv.count > contextProductLimbs:

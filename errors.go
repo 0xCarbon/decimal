@@ -10,18 +10,15 @@ import (
 
 // Conditions is the set of GDA-named conditions returned by an operation,
 // plus the two result-direction attributes Increased and Decreased, which
-// are not exceptional and cannot be trapped. Mask them with
-// c &^ (Increased|Decreased) before reusing a returned set as traps.
+// are not exceptional and cannot be trapped. Use c.Trappable() before
+// reusing a returned set as traps.
 type Conditions uint16
 
 // The GDA conditions, in the bit order Conditions.String uses.
 const (
-	// Clamped is reserved: it can be selected as a trap, but no operation
-	// reports it, because the library never clamps an exponent.
-	Clamped Conditions = 1 << iota
 	// ConversionSyntax identifies text or a source that is not a decimal
 	// literal; it is the Condition of an error wrapping ErrConversionSyntax.
-	ConversionSyntax
+	ConversionSyntax Conditions = 1 << iota
 	// DivisionByZero identifies a nonzero dividend divided by zero, or the
 	// logarithm of zero; it is the Condition of an ErrDivisionByZero error.
 	DivisionByZero
@@ -76,10 +73,28 @@ const (
 )
 
 var conditionNames = [...]string{
-	"Clamped", "ConversionSyntax", "DivisionByZero", "DivisionImpossible",
+	"ConversionSyntax", "DivisionByZero", "DivisionImpossible",
 	"DivisionUndefined", "Inexact", "InsufficientStorage", "InvalidContext",
 	"InvalidOperation", "Overflow", "Rounded", "Subnormal", "Underflow",
 	"Increased", "Decreased",
+}
+
+// Has reports whether every condition bit in mask is present in c.
+// A zero mask returns false.
+func (c Conditions) Has(mask Conditions) bool {
+	return mask != 0 && c&mask == mask
+}
+
+// IsExact reports whether Inexact is absent from c.
+func (c Conditions) IsExact() bool {
+	return c&Inexact == 0
+}
+
+// Trappable returns the subset of c that may be passed to Context.WithTraps
+// (stripping result-direction attributes Increased and Decreased and any
+// undeclared bits).
+func (c Conditions) Trappable() Conditions {
+	return c & trappableConditions
 }
 
 // Direction returns +1 when the set reports Increased, −1 when it reports
@@ -206,17 +221,38 @@ func errorCodeCondition(c ErrorCode) Conditions {
 	return 0
 }
 
-// Error is every error an operation returns; the Estimate functions and
-// BoundEvaluation return a bare ErrorCode instead. errors.Is matches its Code, or for a trapped
-// condition set the code of each trapped condition, without allocating;
-// errors.As(&e) with e *Error reads the details. The owning function defines its result on
-// failure.
+// maxErrorInputBytes caps the raw input prefix retained in Error.Input and
+// rendered by Error.Error so malformed multi-megabyte inputs never cause
+// unbounded heap copies or log amplification.
+const maxErrorInputBytes = 64
+
+// truncateInput returns s verbatim when len(s) <= maxErrorInputBytes, and
+// otherwise copies only the first maxErrorInputBytes bytes followed by
+// "... (<len> bytes)".
+func truncateInput[T Literal](s T) string {
+	if len(s) <= maxErrorInputBytes {
+		return string(s)
+	}
+	var b [maxErrorInputBytes + 32]byte
+	n := copy(b[:maxErrorInputBytes], s)
+	n += copy(b[n:], "... (")
+	out := strconv.AppendInt(b[:n], int64(len(s)), 10)
+	out = append(out, " bytes)"...)
+	return string(out)
+}
+
+// Error is every error an operation returns; the core/cost Estimate functions
+// and BoundEvaluation return a bare ErrorCode instead. errors.Is matches its
+// Code, or for a trapped condition set the code of each trapped condition,
+// without allocating; errors.As(&e) with e *Error reads the details. The
+// owning function defines its result on failure.
 type Error struct {
 	// Op names the exported function or method that failed. The text
 	// encoders (MarshalText, AppendText, MarshalJSON and Value) report
 	// the Text operation they share.
 	Op string
-	// Input is the complete input text of a parse failure, else empty.
+	// Input is the input text of a parse failure (capped at 64 bytes with a
+	// total-length suffix for longer inputs), else empty.
 	Input string
 	// Remedy names the instruction or source that avoids the refusal, such
 	// as a rounding target for a non-terminating quotient or the dynamic
@@ -226,16 +262,18 @@ type Error struct {
 	Limit uint64
 	// Code is the cause; it is zero for a trapped condition set.
 	Code ErrorCode
-	// Resource names the exhausted quota of an elementary function; it is
-	// zero otherwise.
-	Resource EvaluationResource
+	// Resource names the exhausted Budget axis when a caller-supplied budget
+	// refused the operation; it is AxisNone for physical addressability
+	// refusals and non-budget errors.
+	Resource BudgetAxis
 	// Condition is the GDA condition of the cause, or the trapped set, or
 	// Inexact for an Exact-mode or non-terminating refusal.
 	Condition Conditions
 }
 
-// Error returns "decimal: Op: cause", followed by the remedy and the input
-// when they are set. A trapped set reads "condition Inexact|Rounded".
+// Error returns "decimal: Op: cause", followed by the remedy and the bounded
+// input snippet when they are set. A trapped set reads
+// "condition Inexact|Rounded".
 func (e *Error) Error() string {
 	if e == nil || e.Code == 0 && e.Condition == 0 {
 		return "decimal: error"
@@ -253,7 +291,7 @@ func (e *Error) Error() string {
 		text += ": " + e.Remedy
 	}
 	if e.Input != "" {
-		text += ": " + e.Input
+		text += ": " + truncateInput(e.Input)
 	}
 	return text
 }
@@ -299,19 +337,19 @@ func newError(op string, code ErrorCode) *Error {
 	return &Error{Op: op, Code: code, Condition: errorCodeCondition(code)}
 }
 
+// budgetError returns an *Error reporting that a caller-supplied Budget axis
+// refused the operation.
+func budgetError(op string, axis BudgetAxis, limit uint64) *Error {
+	return &Error{
+		Op:        op,
+		Code:      ErrInsufficientStorage,
+		Condition: InsufficientStorage,
+		Resource:  axis,
+		Limit:     limit,
+	}
+}
+
 // conditionError returns the *Error of a trapped condition set.
 func conditionError(op string, trapped Conditions, remedy string) *Error {
 	return &Error{Op: op, Condition: trapped, Remedy: remedy}
 }
-
-// EvaluationResource identifies the supplied quota exhausted by an adaptive
-// call. It is not a numerical condition or a physical addressability limit.
-type EvaluationResource = cost.EvaluationResource
-
-const (
-	// EvaluationUnits is the evaluation-unit quota, Budget.MaxWork.
-	EvaluationUnits EvaluationResource = cost.EvaluationUnits
-	// EvaluationCoefficientDigits is the result-digit quota,
-	// Budget.MaxDigits.
-	EvaluationCoefficientDigits = cost.EvaluationCoefficientDigits
-)

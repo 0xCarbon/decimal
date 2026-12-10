@@ -330,11 +330,14 @@ func addSubSameCharge(da, db, L uint64) (uint64, bool) {
 	return work, ok1 && ok2 && ok3
 }
 
-// addSub is the budgeted Add/Sub kernel of the context and FMA paths; a
-// call whose budget admits the inline bounds first tries the inline sum.
+// addSub is the budgeted Add/Sub kernel of the context and FMA paths; the
+// inline fast path runs freely whenever actual work (1) fits MaxWork.
 func (d Decimal) addSub(other Decimal, budget limits, op string, subtract bool) (Decimal, error) {
-	if budget.admits(inlineAddSubDigits, inlineAddSubWork) {
+	if d.slow == nil && other.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		if result, ok := inlineAddSub(d, other, subtract); ok {
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
 			return result, nil
 		}
 	}
@@ -342,14 +345,17 @@ func (d Decimal) addSub(other Decimal, budget limits, op string, subtract bool) 
 }
 
 // addSubLimbs is the general aligned base-10^9 path. It owns every budget
-// charge and refusal; the inline path serves only calls it would admit.
+// charge and refusal.
 func (d Decimal) addSubLimbs(other Decimal, budget limits, op string, subtract bool) (Decimal, error) {
 	e := min(d.exponent(), other.exponent())
 	a, b := coefficientViewOf(d), coefficientViewOf(other)
 	aZero, bZero := a.count == 0, b.count == 0
 	if aZero && bZero {
-		if !admitted(budget.MaxDigits, 1, true) || !admitted(budget.MaxWork, 1, true) {
-			return arithmeticFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, err
+		}
+		if err := budget.checkWork(op, 1, true); err != nil {
+			return Decimal{}, err
 		}
 		return zeroDecimal(e), nil
 	}
@@ -388,18 +394,18 @@ func (d Decimal) addSubLimbs(other Decimal, budget limits, op string, subtract b
 		if aZero {
 			negative = bSign
 		}
-		if !admitted(budget.MaxWork, L, true) {
-			return arithmeticFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, L, true); err != nil {
+			return Decimal{}, err
 		}
 	} else if !add {
 		comparison, valid := addSubCompareCharge(da, db)
-		if !admitted(budget.MaxWork, comparison, valid) {
-			return arithmeticFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, comparison, valid); err != nil {
+			return Decimal{}, err
 		}
 		cmp := compareMagnitude(&a, int64(d.exponent()), &b, int64(other.exponent()))
 		if cmp == 0 {
-			if !admitted(budget.MaxDigits, 1, true) {
-				return arithmeticFailure(op, ErrInsufficientStorage)
+			if err := budget.checkDigits(op, 1, true); err != nil {
+				return Decimal{}, err
 			}
 			return zeroDecimal(e), nil
 		}
@@ -409,8 +415,8 @@ func (d Decimal) addSubLimbs(other Decimal, budget limits, op string, subtract b
 		}
 		if budget.MaxWork != 0 {
 			work, ok := addSubOppositeCharge(da, db, L)
-			if !admitted(budget.MaxWork, work, ok) {
-				return arithmeticFailure(op, ErrInsufficientStorage)
+			if err := budget.checkWork(op, work, ok); err != nil {
+				return Decimal{}, err
 			}
 		}
 	} else {
@@ -420,20 +426,20 @@ func (d Decimal) addSubLimbs(other Decimal, budget limits, op string, subtract b
 		}
 		if budget.MaxWork != 0 {
 			work, ok := addSubSameCharge(da, db, L)
-			if !admitted(budget.MaxWork, work, ok) {
-				return arithmeticFailure(op, ErrInsufficientStorage)
+			if err := budget.checkWork(op, work, ok); err != nil {
+				return Decimal{}, err
 			}
 		}
 		if budget.MaxDigits == L {
 			if additionNeedsCarry(&a, sa, &b, sb, L) {
-				return arithmeticFailure(op, ErrInsufficientStorage)
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
 			}
 		} else if budget.MaxDigits == 0 || budget.MaxDigits > L {
 			L = planned
 		}
 	}
-	if !admitted(budget.MaxDigits, L, true) {
-		return arithmeticFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, L, true); err != nil {
+		return Decimal{}, err
 	}
 	count, err := arithmeticLimbCount(L, op)
 	if err != nil {
@@ -454,6 +460,9 @@ func (d Decimal) addSubLimbs(other Decimal, budget limits, op string, subtract b
 		out := inline[:count]
 		fillAddSub(out, &a, sa, &b, sb, add, greaterA)
 		return publishInlineArithmetic(out, e, negative), nil
+	}
+	if err := publishAllocCheck(budget, L, uint64(count), op); err != nil {
+		return Decimal{}, err
 	}
 	// The plan reserves a carry limb, so an 81-digit result may need
 	// slowSmallLimbs+1 limbs of scratch before publishScratch trims it.
@@ -530,8 +539,11 @@ func addSubAdmit(a, b *addTerm, budget limits, pre uint64, op string) (addSubPla
 	p := addSubPlan{e: min(a.exponent, b.exponent), pre: pre}
 	if a.zero && b.zero {
 		work, valid := arithmeticAdd(pre, 1)
-		if !admitted(budget.MaxDigits, 1, true) || !admitted(budget.MaxWork, work, valid) {
-			return p, newError(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return p, err
+		}
+		if err := budget.checkWork(op, work, valid); err != nil {
+			return p, err
 		}
 		p.zero = true
 		return p, nil
@@ -560,15 +572,15 @@ func addSubAdmit(a, b *addTerm, budget limits, pre uint64, op string) (addSubPla
 			p.negative = b.negative
 		}
 		work, valid := arithmeticAdd(pre, p.L)
-		if !admitted(budget.MaxWork, work, valid) {
-			return p, newError(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, work, valid); err != nil {
+			return p, err
 		}
 	case !p.add:
 		p.opposite = true
 		comparison, valid1 := addSubCompareCharge(a.digits, b.digits)
 		work, valid2 := arithmeticAdd(pre, comparison)
-		if !admitted(budget.MaxWork, work, valid1 && valid2) {
-			return p, newError(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, work, valid1 && valid2); err != nil {
+			return p, err
 		}
 		return p, nil
 	default:
@@ -579,8 +591,8 @@ func addSubAdmit(a, b *addTerm, budget limits, pre uint64, op string) (addSubPla
 		if budget.MaxWork != 0 {
 			charge, valid1 := addSubSameCharge(a.digits, b.digits, p.L)
 			work, valid2 := arithmeticAdd(pre, charge)
-			if !admitted(budget.MaxWork, work, valid1 && valid2) {
-				return p, newError(op, ErrInsufficientStorage)
+			if err := budget.checkWork(op, work, valid1 && valid2); err != nil {
+				return p, err
 			}
 		}
 		if budget.MaxDigits == p.L {
@@ -589,8 +601,8 @@ func addSubAdmit(a, b *addTerm, budget limits, pre uint64, op string) (addSubPla
 			p.L = planned
 		}
 	}
-	if !admitted(budget.MaxDigits, p.L, true) {
-		return p, newError(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, p.L, true); err != nil {
+		return p, err
 	}
 	var err error
 	p.count, err = arithmeticLimbCount(p.L, op)
@@ -622,8 +634,8 @@ func addSubFinish(p *addSubPlan, a, b *addTerm, budget limits, op string) (Decim
 	if p.opposite {
 		cmp := compareMagnitude(&a.v, a.exponent, &b.v, b.exponent)
 		if cmp == 0 {
-			if !admitted(budget.MaxDigits, 1, true) {
-				return Decimal{}, newError(op, ErrInsufficientStorage)
+			if err := budget.checkDigits(op, 1, true); err != nil {
+				return Decimal{}, err
 			}
 			return zeroDecimal(int32(p.e)), nil
 		}
@@ -634,16 +646,16 @@ func addSubFinish(p *addSubPlan, a, b *addTerm, budget limits, op string) (Decim
 		if budget.MaxWork != 0 {
 			charge, valid1 := addSubOppositeCharge(a.digits, b.digits, p.L)
 			work, valid2 := arithmeticAdd(p.pre, charge)
-			if !admitted(budget.MaxWork, work, valid1 && valid2) {
-				return Decimal{}, newError(op, ErrInsufficientStorage)
+			if err := budget.checkWork(op, work, valid1 && valid2); err != nil {
+				return Decimal{}, err
 			}
 		}
-		if !admitted(budget.MaxDigits, p.L, true) {
-			return Decimal{}, newError(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, p.L, true); err != nil {
+			return Decimal{}, err
 		}
 	}
 	if p.scan && additionNeedsCarry(&a.v, p.sa, &b.v, p.sb, p.L) {
-		return Decimal{}, newError(op, ErrInsufficientStorage)
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
 	}
 	count := p.count
 	if p.opposite {
@@ -658,6 +670,9 @@ func addSubFinish(p *addSubPlan, a, b *addTerm, budget limits, op string) (Decim
 		out := inline[:count]
 		fillAddSub(out, &a.v, p.sa, &b.v, p.sb, p.add, greaterA)
 		return publishInlineArithmetic(out, e, p.negative), nil
+	}
+	if err := publishAllocCheck(budget, p.L, uint64(count), op); err != nil {
+		return Decimal{}, err
 	}
 	// The plan reserves a carry limb, so an 81-digit result may need
 	// slowSmallLimbs+1 limbs of scratch before publishScratch trims it.
@@ -797,8 +812,11 @@ func (d Decimal) multiply(other Decimal, budget limits, op string) (Decimal, err
 	if e < math.MinInt32 || e > math.MaxInt32 {
 		return arithmeticFailure(op, ErrExponentRange)
 	}
-	if budget.MaxDigits|budget.MaxWork == 0 || d.slow == nil && other.slow == nil && inlineMulAdmitted(d, other, budget, 0) {
+	if d.slow == nil && other.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		if result, ok := inlineMul(d, other); ok {
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
 			return result, nil
 		}
 	}
@@ -810,8 +828,11 @@ func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent
 	e := int64(exponent)
 	a, b := coefficientViewOf(d), coefficientViewOf(other)
 	if a.count == 0 || b.count == 0 {
-		if !admitted(budget.MaxDigits, 1, true) || !admitted(budget.MaxWork, 1, true) {
-			return arithmeticFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, err
+		}
+		if err := budget.checkWork(op, 1, true); err != nil {
+			return Decimal{}, err
 		}
 		return zeroDecimal(int32(e)), nil
 	}
@@ -821,13 +842,16 @@ func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent
 		return arithmeticFailure(op, ErrInsufficientStorage)
 	}
 	digits, ok := arithmeticAdd(da, db)
-	if !ok || !admitted(budget.MaxDigits, digits, true) {
+	if !ok {
 		return arithmeticFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkDigits(op, digits, true); err != nil {
+		return Decimal{}, err
 	}
 	if budget.MaxWork != 0 {
 		work, ok := mulWorkCharge(da, db, digits)
-		if !admitted(budget.MaxWork, work, ok) {
-			return arithmeticFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, work, ok); err != nil {
+			return Decimal{}, err
 		}
 	}
 	// A full n+m limb output buffer avoids an extra scratch limb during
@@ -848,6 +872,9 @@ func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent
 			return arithmeticFailure(op, ErrInsufficientStorage)
 		}
 		return publishInlineArithmetic(out, int32(e), d.negative() != other.negative()), nil
+	}
+	if err := publishAllocCheck(budget, digits, uint64(count), op); err != nil {
+		return Decimal{}, err
 	}
 	if count <= slowSmallLimbs+1 {
 		var scratch [slowSmallLimbs + 1]uint32

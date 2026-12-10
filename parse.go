@@ -47,7 +47,7 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 		return Decimal{}, parseFailure(s, op, code, condition)
 	}
 	if budget.MaxInputBytes != 0 && uint64(len(s)) > budget.MaxInputBytes {
-		return fail(ErrInsufficientStorage, InsufficientStorage)
+		return Decimal{}, parseBudgetError(s, op, AxisInputBytes, budget.MaxInputBytes)
 	}
 	parts, result := scanDecimal(s)
 	switch result {
@@ -68,7 +68,7 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 	}
 	significant := max(len(integral)+len(fraction), 1)
 	if budget.MaxDigits != 0 && uint64(significant) > budget.MaxDigits {
-		return fail(ErrInsufficientStorage, InsufficientStorage)
+		return Decimal{}, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
 	}
 	limbCount := 1 + (significant-1)/9
 	maxInt := int(^uint(0) >> 1)
@@ -87,6 +87,9 @@ func parseGeneral[T Literal](s T, budget textLimits, op string) (Decimal, error)
 				return inlineDecimal(uint128{lo, hi}, exponent, parts.negative), nil
 			}
 		}
+	}
+	if err := publishAllocCheck(limits{MaxAllocBytes: budget.MaxAllocBytes}, uint64(significant), uint64(limbCount), op); err != nil {
+		return Decimal{}, err
 	}
 	if limbCount <= slowSmallLimbs {
 		h := new(slowCoefficient)
@@ -336,25 +339,25 @@ func eightDigits(x uint64) uint32 {
 // digits are stored, so a long literal rounded to a short result allocates
 // nothing when the result is inline. Untrusted text should use
 // ParseToExponentWithBudget: a far target pads up to 2^32 zeros.
-func ParseToExponent[T Literal](s T, exponent int32, mode RoundingMode) (Decimal, Conditions, error) {
-	return parseToExponent(s, exponent, mode, textLimits{}, "ParseToExponent")
+// ParseToExponent parses s and rounds its exact value once to exponent using
+// ctx's rounding mode, traps, and budget (MaxInputBytes, MaxDigits,
+// MaxAllocBytes).
+func ParseToExponent[T Literal](ctx Context, s T, exponent int32) (Decimal, Conditions, error) {
+	result, events, err := parseToExponent(s, exponent, ctx.rounding, ctx.textLimits(), "ParseToExponent")
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return contextOutcome(result, events, ctx.traps, "ParseToExponent")
 }
 
-// ParseToExponentWithBudget is ParseToExponent with Budget quotas:
-// MaxInputBytes counts len(s) before scanning, and MaxDigits caps
-// the result's coefficient digits before it is allocated.
-func ParseToExponentWithBudget[T Literal](s T, exponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return parseToExponent(s, exponent, mode, budgetText(budget), "ParseToExponentWithBudget")
-}
-
-// ParseWithContext rounds the literal's exact value once to the context
-// precision with its guards and traps (GDA to-number in a non-clamping
-// context): a value that fits the precision keeps its written exponent
-// unless guards raise it to Etiny, precision 0 converts exactly, and guards
-// resolve out-of-range exponents by Subnormal, Underflow or Overflow. A zero keeps its written exponent
-// unclamped. Work is O(len(s)) plus the result's digits.
-func ParseWithContext[T Literal](s T, ctx Context) (Decimal, Conditions, error) {
-	return parseWithContext(s, ctx, textLimits{MaxInputBytes: ctx.inputBytes, MaxDigits: ctx.arith.MaxDigits}, "ParseWithContext")
+// ParseContext rounds the literal's exact value once to ctx's precision with
+// its guards, traps, and budget (GDA to-number in a non-clamping context): a
+// value that fits the precision keeps its written exponent unless guards raise
+// it to Etiny, precision 0 converts exactly, and guards resolve out-of-range
+// exponents by Subnormal, Underflow or Overflow. A zero keeps its written
+// exponent unclamped. Work is O(len(s)) plus the result's digits.
+func ParseContext[T Literal](ctx Context, s T) (Decimal, Conditions, error) {
+	return parseWithContext(s, ctx, ctx.textLimits(), "ParseContext")
 }
 
 // parsedDigits is a scanned literal as a rounding source: its significant
@@ -368,7 +371,10 @@ type parsedDigits[T Literal] struct {
 // scanRoundingSource applies the input-byte budget, then the grammar; an
 // effective exponent outside int32 is kept (saturated) for the caller.
 func scanRoundingSource[T Literal](s T, budget textLimits, op string) (parsedDigits[T], error) {
-	if budget.MaxInputBytes != 0 && uint64(len(s)) > budget.MaxInputBytes || uint64(len(s)) >= 1<<58 {
+	if budget.MaxInputBytes != 0 && uint64(len(s)) > budget.MaxInputBytes {
+		return parsedDigits[T]{}, parseBudgetError(s, op, AxisInputBytes, budget.MaxInputBytes)
+	}
+	if uint64(len(s)) >= 1<<58 {
 		return parsedDigits[T]{}, parseFailure(s, op, ErrInsufficientStorage, InsufficientStorage)
 	}
 	parts, result := scanDecimal(s)
@@ -382,14 +388,24 @@ func scanRoundingSource[T Literal](s T, budget textLimits, op string) (parsedDig
 	return parsedDigits[T]{parts: parts, digits: uint64(len(parts.integral) + len(parts.fraction))}, nil
 }
 
-// parseFailure builds the text family's error. A resource refusal of byte
-// input never copies the input, so its Input is empty; every other error,
-// and every error of a string (which is not copied), carries the input.
+// parseFailure builds the text family's error with a DoS-safe bounded Input
+// snippet (at most maxErrorInputBytes bytes copied, never copying multi-MB
+// malformed inputs). A resource refusal of byte input leaves Input empty.
 func parseFailure[T Literal](s T, op string, code ErrorCode, condition Conditions) error {
 	if _, text := any(s).(string); !text && code == ErrInsufficientStorage {
 		return newError(op, code)
 	}
-	return &Error{Op: op, Input: string(s), Code: code, Condition: condition}
+	return &Error{Op: op, Input: truncateInput(s), Code: code, Condition: condition}
+}
+
+// parseBudgetError builds a budget refusal error for the text family,
+// populating Resource and Limit while keeping Input DoS-safe.
+func parseBudgetError[T Literal](s T, op string, axis BudgetAxis, limit uint64) error {
+	err := budgetError(op, axis, limit)
+	if _, text := any(s).(string); text {
+		err.Input = truncateInput(s)
+	}
+	return err
 }
 
 // digit returns significant digit i (0 is the most significant).
@@ -530,13 +546,19 @@ func parseToExponent[T Literal](s T, target int32, mode RoundingMode, budget tex
 	// and every wider shape stays with the rounding source below.
 	// A digit cap of at least 39 admits every inline result: the retained
 	// digits and the rounded coefficient both stay below 2^128.
-	if (budget.MaxDigits == 0 || budget.MaxDigits >= inlineResultDigits) && len(s) <= parseRoundInlineMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
+	if len(s) <= parseRoundInlineMax && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) {
 		if len(s) <= inlineParseMax {
 			if c, exponent, negative, ok := parseInline(s); ok {
 				if c == 0 {
+					if budget.MaxDigits != 0 && 1 > budget.MaxDigits {
+						return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+					}
 					return zeroDecimal(target), 0, nil
 				}
 				if result, events, refused, ok := inlineQuantize(inlineDecimal(uint128{lo: c}, exponent, negative), target, mode); ok && !refused {
+					if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+						return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+					}
 					return result, events, nil
 				}
 			}
@@ -544,9 +566,15 @@ func parseToExponent[T Literal](s T, target int32, mode RoundingMode, budget tex
 		// Up to 38 bytes the exact value is inline in two words.
 		if exact, ok := parseExactWords(s); ok {
 			if exact.isZero() {
+				if budget.MaxDigits != 0 && 1 > budget.MaxDigits {
+					return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+				}
 				return zeroDecimal(target), 0, nil
 			}
 			if result, events, refused, ok := inlineQuantize(exact, target, mode); ok && !refused {
+				if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+				}
 				return result, events, nil
 			}
 		}
@@ -578,9 +606,12 @@ func parseToExponentSource[T Literal](s T, target int32, mode RoundingMode, budg
 	var stack [divStackLimbs]uint32
 	r, class, ok := src.retainedDigits(&stack, drop, pad, budget)
 	if !ok {
+		if budget.MaxDigits != 0 {
+			return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+		}
 		return Decimal{}, 0, parseFailure(s, op, ErrInsufficientStorage, InsufficientStorage)
 	}
-	return parseOutcome(s, op)(finishToExponent(r, class, t, e, src.parts.negative, mode, 0, limits{MaxDigits: budget.MaxDigits}, op))
+	return parseOutcome(s, op)(finishToExponent(r, class, t, e, src.parts.negative, mode, 0, limits{MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes}, op))
 }
 
 func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string) (Decimal, Conditions, error) {
@@ -606,7 +637,7 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 			if budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits {
 				adjusted := int64(exponent) + int64(significant) - 1
 				if c == 0 || uint64(significant) <= uint64(ctx.precision) &&
-					(!ctx.guarded || adjusted >= int64(ctx.guards.Emin) && adjusted <= int64(ctx.guards.Emax)) {
+					(!ctx.guarded() || adjusted >= int64(ctx.emin) && adjusted <= int64(ctx.emax)) {
 					return inlineDecimal(uint128{lo: c}, exponent, negative), 0, nil
 				}
 			}
@@ -622,7 +653,7 @@ func parseWithContext[T Literal](s T, ctx Context, budget textLimits, op string)
 			n := inlineDigits(exact.words)
 			if budget.MaxDigits == 0 || min(n, uint64(ctx.precision)) <= budget.MaxDigits {
 				if n <= uint64(ctx.precision) {
-					if !ctx.guarded || (int64(exact.exponent())+int64(n)-1 >= int64(ctx.guards.Emin) && int64(exact.exponent())+int64(n)-1 <= int64(ctx.guards.Emax)) {
+					if !ctx.guarded() || (int64(exact.exponent())+int64(n)-1 >= int64(ctx.emin) && int64(exact.exponent())+int64(n)-1 <= int64(ctx.emax)) {
 						return exact, 0, nil
 					}
 				} else if rounded, events, ok := contextRoundInlineDigits(exact, n, ctx); ok {
@@ -679,8 +710,8 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	}
 	precision := int64(ctx.precision)
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 	}
 	var stack [divStackLimbs]uint32
 	digits := int64(src.digits)
@@ -691,7 +722,7 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	if digits > precision {
 		tPrime = e + digits - precision
 	}
-	if ctx.guarded {
+	if ctx.guarded() {
 		tPrime = max(tPrime, etiny)
 	}
 	// Direct inline retention when a longer literal rounds to at most 38
@@ -699,7 +730,7 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	// uint128 without building base-10^9 limbs or invoking finishContext.
 	if digits > precision && precision <= 38 && tPrime >= math.MinInt32 && tPrime <= math.MaxInt32 &&
 		(budget.MaxDigits == 0 || uint64(precision) <= budget.MaxDigits) &&
-		(!ctx.guarded || e+digits-1 >= int64(ctx.guards.Emin) && e+digits-1 <= int64(ctx.guards.Emax)) {
+		(!ctx.guarded() || e+digits-1 >= int64(ctx.emin) && e+digits-1 <= int64(ctx.emax)) {
 		if d, events, ok := src.roundInline(&ctx, tPrime); ok {
 			return parseOutcome(s, op)(contextOutcome(d, events, ctx.traps, op))
 		}
@@ -707,9 +738,12 @@ func parseRounded[T Literal](s T, ctx Context, budget textLimits, op string) (De
 	drop := uint64(tPrime - e)
 	r, class, ok := src.retainedDigits(&stack, drop, 0, budget)
 	if !ok {
+		if budget.MaxDigits != 0 {
+			return Decimal{}, 0, parseBudgetError(s, op, AxisDigits, budget.MaxDigits)
+		}
 		return Decimal{}, 0, parseFailure(s, op, ErrInsufficientStorage, InsufficientStorage)
 	}
-	return parseOutcome(s, op)(finishContext(r, class, tPrime, etiny, e, src.parts.negative, &ctx, 0, limits{MaxDigits: budget.MaxDigits}, op))
+	return parseOutcome(s, op)(finishContext(r, class, tPrime, etiny, e, src.parts.negative, &ctx, 0, limits{MaxDigits: budget.MaxDigits, MaxAllocBytes: budget.MaxAllocBytes}, op))
 }
 
 // roundInline rounds a longer scanned literal directly to ctx.precision <= 38
@@ -754,7 +788,7 @@ func (p *parsedDigits[T]) roundInline(ctx *Context, tPrime int64) (Decimal, Cond
 		}
 		q = pow10Wide[k-1]
 	}
-	if ctx.guarded && tPrime+int64(k)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && tPrime+int64(k)-1 > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	return inlineDecimal(q, int32(tPrime), negative), events, true
@@ -771,7 +805,7 @@ func parseOutcome[T Literal](s T, op string) func(Decimal, Conditions, error) (D
 			if _, text := any(s).(string); !text && e.Code == ErrInsufficientStorage {
 				return Decimal{}, 0, e // a resource refusal of bytes never copies them
 			}
-			return Decimal{}, 0, &Error{Op: op, Input: string(s), Code: e.Code, Condition: e.Condition}
+			return Decimal{}, 0, &Error{Op: op, Input: truncateInput(s), Code: e.Code, Condition: e.Condition, Resource: e.Resource, Limit: e.Limit}
 		}
 		return d, c, err
 	}

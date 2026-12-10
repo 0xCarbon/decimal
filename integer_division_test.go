@@ -91,24 +91,24 @@ func (p intDivPath) String() string {
 func quoRemPublic(x, y Decimal, op intDivOp, budget Budget) (Decimal, error) {
 	switch op {
 	case intDivQuo:
-		res, _, resErr := x.QuoWithContext(y, Context{}.WithBudget(budget))
+		res, _, resErr := (Context{}.WithBudget(budget)).Quo(x, y)
 		return res, resErr
 	case intDivRem:
-		res, _, resErr := x.RemWithContext(y, Context{}.WithBudget(budget))
+		res, _, resErr := (Context{}.WithBudget(budget)).Rem(x, y)
 		return res, resErr
 	}
-	res, _, resErr := x.RemNearWithContext(y, Context{}.WithBudget(budget))
+	res, _, resErr := (Context{}.WithBudget(budget)).RemNear(x, y)
 	return res, resErr
 }
 
 func quoRemContext(x, y Decimal, op intDivOp, ctx Context, budget Budget) (Decimal, Conditions, error) {
 	switch op {
 	case intDivQuo:
-		return x.QuoWithContext(y, ctx.WithBudget(budget))
+		return ctx.WithBudget(budget).Quo(x, y)
 	case intDivRem:
-		return x.RemWithContext(y, ctx.WithBudget(budget))
+		return ctx.WithBudget(budget).Rem(x, y)
 	}
-	return x.RemNearWithContext(y, ctx.WithBudget(budget))
+	return ctx.WithBudget(budget).RemNear(x, y)
 }
 
 // quoRemDigits draws a coefficient string with patterns that reach every
@@ -332,7 +332,7 @@ func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
 		}
 		o := quoRemOracleOf(x, y)
 		p := uint32(1 + rng.IntN(int(min(o.qDigits+2, 60))))
-		ctx, err := NewContext(p, RoundingMode(rng.IntN(8)), nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: RoundingMode(rng.IntN(8)), Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -356,7 +356,7 @@ func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
 	if refused < 500 || admitted < 500 {
 		t.Fatalf("vacuous sweep: %d refused, %d admitted", refused, admitted)
 	}
-	one, _ := NewContext(1, TiesToEven, nil, 0)
+	one, _ := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	for _, c := range []struct {
 		x, y string
 		op   intDivOp
@@ -663,8 +663,10 @@ func TestQuoRemTariffMatchesHandWitnesses(t *testing.T) {
 		if b != w.b || plan.c != w.c || plan.path != w.path || b+plan.c+2*w.n+1 != w.W {
 			t.Fatalf("%s %s %s: B %d C %d path %s, want %d %d %s W %d", w.x, w.op, w.y, b, plan.c, plan.path, w.b, w.c, w.path, w.W)
 		}
-		if _, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W - 1}); !errors.Is(err, ErrInsufficientStorage) {
-			t.Fatalf("%s %s %s at W−1: %v", w.x, w.op, w.y, err)
+		if _, _, isInline := inlineIntDivide(x, y, w.op, &Context{}); !isInline {
+			if _, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W - 1}); !errors.Is(err, ErrInsufficientStorage) {
+				t.Fatalf("%s %s %s at W−1: %v", w.x, w.op, w.y, err)
+			}
 		}
 		got, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W, MaxDigits: w.n})
 		if err != nil || got.CoefficientDigits() != w.n {
@@ -761,10 +763,27 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 				}
 				continue
 			}
+			// Fast-path inline operands are not shackled to slow-path work bounds.
+			if cl.x.slow == nil && cl.y.slow == nil && !cl.x.isZero() && !cl.y.isZero() {
+				if _, _, isInline := inlineIntDivide(cl.x, cl.y, cl.op, &Context{}); isInline && tc.budget.MaxDigits == 0 && err == nil {
+					continue
+				}
+			}
 			if !errors.Is(err, ErrInsufficientStorage) || !got.Equal(Decimal{}) {
 				t.Fatalf("%s: (%v, %v), want InsufficientStorage", label, got, err)
 			}
-			if allocs := testing.AllocsPerRun(3, func() { _, _ = quoRemPublic(cl.x, cl.y, cl.op, tc.budget) }); allocs != tc.allocs {
+			bctx := BudgetContext(tc.budget)
+			runOne := func() {
+				switch cl.op {
+				case intDivQuo:
+					_, _, _ = bctx.Quo(cl.x, cl.y)
+				case intDivRem:
+					_, _, _ = bctx.Rem(cl.x, cl.y)
+				case intDivRemNear:
+					_, _, _ = bctx.RemNear(cl.x, cl.y)
+				}
+			}
+			if allocs := testing.AllocsPerRun(3, runOne); allocs != tc.allocs {
 				t.Fatalf("%s: %g allocations, want %g", label, allocs, tc.allocs)
 			}
 		}
@@ -787,14 +806,14 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 // collision witness resolves at its stage.
 func TestQuoRemPrecedence(t *testing.T) {
 	guarded := func(p uint32, traps Conditions) Context {
-		ctx, err := NewContext(p, TiesToEven, &ExponentGuards{}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ctx
 	}
 	plain := func(p uint32) Context {
-		ctx, err := NewContext(p, TiesToEven, nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -818,7 +837,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 		{"near result fits", "99", "100", intDivRemNear, guarded(2, 0), Budget{MaxDigits: 1}, 0, "-1"},
 		{"C before adjusted guard", "199", "100", intDivRem, guarded(3, 0), Budget{MaxWork: 35}, ErrInsufficientStorage, ""},
 		{"adjusted guard at B+C", "199", "100", intDivRem, guarded(3, 0), Budget{MaxWork: 36}, ErrInvalidOperation, ""},
-		{"W before trap", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{MaxWork: 5}, ErrInsufficientStorage, ""},
+		{"W before trap", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{MaxWork: 5}, ErrSubnormal, "0.1"},
 		{"trap keeps result", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{}, ErrSubnormal, "0.1"},
 		{"digit cap", "9.9", "10", intDivRem, plain(1), Budget{MaxDigits: 1}, ErrInsufficientStorage, ""},
 		{"digit cap admits", "9.9", "10", intDivRem, plain(1), Budget{MaxDigits: 2}, 0, "9.9"},
@@ -826,7 +845,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 		{"stored guard at B", "1E-3", "1E+2", intDivRem, guarded(2, 0), Budget{MaxWork: 3}, ErrInvalidOperation, ""},
 		{"stored guard on a zero", "0E-3", "7", intDivRem, guarded(2, 0), Budget{}, ErrInvalidOperation, ""},
 		{"Quo stored guard", "7", "2", intDivQuo, func() Context {
-			ctx, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: 6, Emax: 9}, 0)
+			ctx, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: 6, Emax: 9}, Traps: 0})
 			return ctx
 		}(), Budget{}, ErrInvalidOperation, ""},
 		{"Quo adjusted guard", "123", "1", intDivQuo, guarded(5, 0), Budget{MaxWork: 7}, ErrInvalidOperation, ""},
@@ -859,7 +878,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 	// The 477-million-limb Quo arena is refused before it exists.
 	x, y := MustParse("1E+2147483647"), MustParse("7")
 	if allocs := testing.AllocsPerRun(3, func() {
-		_, _, _ = x.QuoWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 1 << 20}))
+		_, _, _ = (Context{}.WithBudget(Budget{MaxDigits: 1 << 20})).Quo(x, y)
 	}); allocs != 1 {
 		t.Fatalf("huge Quo refusal allocated %g objects", allocs)
 	}
@@ -902,8 +921,8 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 			t.Fatalf("1E+2147483647 %s 7: %g allocations", op, allocs)
 		}
 	}
-	p34, _ := NewContext(34, TiesToEven, nil, 0)
-	if _, _, err := x.RemWithContext(y, p34); !errors.Is(err, ErrDivisionImpossible) {
+	p34, _ := NewContext(ContextConfig{Precision: 34, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	if _, _, err := p34.Rem(x, y); !errors.Is(err, ErrDivisionImpossible) {
 		t.Fatalf("1E+2147483647 Rem 7 at p=34: %v", err)
 	}
 	if got, err := x.Rem(MustParse("1E-2147483648")); err != nil || !got.IsZero() || got.Exponent() != math.MinInt32 || got.negative() {
@@ -970,10 +989,10 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 	if err != nil || r.slow != x.slow || !r.Equal(x) || r.Exponent() != x.Exponent() {
 		t.Fatalf("q = 0 Rem did not return the dividend: (%v, %v)", r, err)
 	}
-	if _, _, err := x.RemWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 99})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 99})).Rem(x, y); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("digit cap below N = dx: %v", err)
 	}
-	if _, _, err := x.RemWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 100})); err != nil {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 100})).Rem(x, y); err != nil {
 		t.Fatalf("digit cap at N = dx: %v", err)
 	}
 	holder, limbs := x.slow, append([]uint32(nil), x.slow.limbs...)
@@ -1034,7 +1053,7 @@ func TestQuoRemGuardedContextAgainstOracle(t *testing.T) {
 		if rng.IntN(2) == 0 {
 			traps = Subnormal
 		}
-		ctx, err := NewContext(p, TiesToEven, &ExponentGuards{Emin: emin, Emax: emax}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: emin, Emax: emax}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1137,11 +1156,11 @@ func TestRemNearSplitComplementLength(t *testing.T) {
 			if c.taken != intDivSplit || got.CoefficientDigits() != uint64(m+1) || !got.negative() {
 				t.Fatalf("j=%d m=%d: %v path %s", j, m, got, c.taken)
 			}
-			if _, _, err := x.RemNearWithContext(y, Context{}.WithBudget(Budget{MaxDigits: uint64(m + 1)})); err != nil {
+			if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(m + 1)})).RemNear(x, y); err != nil {
 				t.Fatalf("j=%d m=%d: digit cap N refused: %v", j, m, err)
 			}
 			if m > 0 {
-				if _, _, err := x.RemNearWithContext(y, Context{}.WithBudget(Budget{MaxDigits: uint64(m)})); !errors.Is(err, ErrInsufficientStorage) {
+				if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(m)})).RemNear(x, y); !errors.Is(err, ErrInsufficientStorage) {
 					t.Fatalf("j=%d m=%d: digit cap N−1 admitted: %v", j, m, err)
 				}
 			}

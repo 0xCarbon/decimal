@@ -70,7 +70,7 @@ before timing.
 | F8Database | valuer-scan, sqldecimal-compose, null-roundtrip | a `database/sql` round trip through an in-memory fake driver: `Value`/`Scan`, the decompose convention, and a nullable wrapper |
 | F9Transcendentals | 19 ops × p16, p34, p100, p300 | Exp, Ln, Log10, Pow, PowDecimal, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Sqrt |
 | F10WideArith | div-p16/34/100, quorem, addgap, mulctx-200d/1500d, frombigint/bigint, fromrat/rat | wide division, integer division/remainder, zero-gap context add, >128-limb context multiply, big.Int & big.Rat conversions |
-| F11IOSIMD | parse/json/scan 22d/34d, appendtext financial scales, slow Fixed/Scientific, fmt.Fprintf, FromFloat64WithContext, 6B–64KB scan sweep | 20–38 digit inline I/O, financial formatting, float64 ingress, and SIMD/SWAR digit-scan throughput |
+| F11IOSIMD | parse/json/scan 22d/34d, appendtext financial scales, slow Fixed/Scientific, fmt.Fprintf, Context.FromFloat64, 6B–64KB scan sweep | 20–38 digit inline I/O, financial formatting, float64 ingress, and SIMD/SWAR digit-scan throughput |
 | F12GCBatch | gc-slice-1m, sum-samescale-1k, sum-mixedscale-1k | live 1M-element slice GC mark/scan pause and batch Sum throughput |
 
 ## Comparing

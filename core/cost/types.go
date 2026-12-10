@@ -5,8 +5,9 @@ package cost
 import (
 	"math"
 	"math/bits"
-	"runtime"
 	"strconv"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // ErrorCode identifies a decimal refusal without mutable package sentinels.
@@ -103,29 +104,6 @@ func (c ErrorCode) Message() string {
 	}
 }
 
-// EvaluationResource identifies the supplied quota exhausted by an adaptive
-// call. It is not a numerical condition or a physical addressability limit.
-type EvaluationResource uint8
-
-const (
-	// EvaluationUnits is the evaluation-unit quota, Budget.MaxWork.
-	EvaluationUnits EvaluationResource = iota + 1
-	// EvaluationCoefficientDigits is the result-digit quota, Budget.MaxDigits.
-	EvaluationCoefficientDigits
-)
-
-// String returns the identifier of r.
-func (r EvaluationResource) String() string {
-	switch r {
-	case EvaluationUnits:
-		return "EvaluationUnits"
-	case EvaluationCoefficientDigits:
-		return "EvaluationCoefficientDigits"
-	default:
-		return "EvaluationResource(" + strconv.Itoa(int(r)) + ")"
-	}
-}
-
 // BudgetAxis identifies a resource cap axis in a Budget.
 type BudgetAxis uint8
 
@@ -212,6 +190,7 @@ func (c Cost) Budget() Budget {
 		MaxInputDigits: c.InputDigits,
 		MaxDigits:      c.Digits,
 		MaxOutputBytes: c.OutputBytes,
+		MaxAllocBytes:  c.HeapBytes,
 		MaxWork:        c.WorkUnits,
 	}
 }
@@ -240,6 +219,8 @@ type Budget struct {
 	MaxDigits uint64
 	// MaxOutputBytes caps rendered text.
 	MaxOutputBytes uint64
+	// MaxAllocBytes caps heap allocation bytes.
+	MaxAllocBytes uint64
 	// MaxWork caps the family's work units.
 	MaxWork uint64
 }
@@ -409,40 +390,17 @@ type targetLimits struct {
 	wordBits, maxInt, maxAddressBytes, maxObjectBytes uint64
 }
 
-func runtimeTargetFor(goos, goarch string, wordBits uint64) targetLimits {
-	var heapBits uint
-	switch wordBits {
-	case 32:
-		heapBits = 32
-		if goarch == "mips" || goarch == "mipsle" {
-			heapBits = 31
-		}
-	case 64:
-		heapBits = 48
-		if goarch == "wasm" {
-			heapBits = 32
-		} else if goos == "ios" && goarch == "arm64" {
-			heapBits = 40
-		}
-	default:
-		return targetLimits{}
-	}
-	addressSpace := uint64(1) << heapBits
-	maxObject := addressSpace
-	maxAddress := addressSpace - 1
-	if wordBits == 32 {
-		maxObject--
-		maxAddress = 1<<31 - 1
-	}
+func currentTargetLimits() targetLimits {
+	rt := tariff.RuntimeTarget()
 	return targetLimits{
-		wordBits:        wordBits,
-		maxInt:          1<<(wordBits-1) - 1,
-		maxAddressBytes: maxAddress,
-		maxObjectBytes:  maxObject,
+		wordBits:        rt.WordBits,
+		maxInt:          rt.MaxInt,
+		maxAddressBytes: rt.MaxAddressBytes,
+		maxObjectBytes:  rt.MaxObjectBytes,
 	}
 }
 
-var currentTarget = runtimeTargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+var currentTarget = currentTargetLimits()
 
 func roundObject(size uint64) (uint64, bool) {
 	withRemainder, ok := checkedAdd(size, bigIntPage-1)

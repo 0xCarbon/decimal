@@ -117,7 +117,7 @@ func TestAllocationBudgets(t *testing.T) {
 		want float64
 		fn   func()
 	}{
-		{"Text", 1, func() { s, _ := value.Text(0); sink += len(s) }},
+		{"Text", 1, func() { s, _ := value.Text(); sink += len(s) }},
 		{"String", 1, func() { sink += len(value.String()) }},
 		{"MarshalText", 1, func() { b, _ := value.MarshalText(); sink += len(b) }},
 		{"MarshalJSON", 1, func() { b, _ := value.MarshalJSON(); sink += len(b) }},
@@ -176,10 +176,11 @@ func TestAllocationBudgets(t *testing.T) {
 // refusal must carry the same typed error as every other checked operation.
 func TestTextRefusalIsTypedOperationError(t *testing.T) {
 	t.Parallel()
-	_, err := decimal.MustParse("12345").Text(3)
+	_, err := decimal.BudgetContext(decimal.Budget{MaxOutputBytes: 3}).Text(decimal.MustParse("12345"))
 	var operation *decimal.Error
-	if !errors.As(err, &operation) || operation.Op != "Text" || operation.Condition != decimal.InsufficientStorage ||
-		!errors.Is(err, decimal.ErrInsufficientStorage) || err.Error() != "decimal: Text: insufficient storage" {
+	if !errors.As(err, &operation) || operation.Op != "Context.Text" || operation.Condition != decimal.InsufficientStorage ||
+		operation.Resource != decimal.AxisOutputBytes || operation.Limit != 3 ||
+		!errors.Is(err, decimal.ErrInsufficientStorage) || err.Error() != "decimal: Context.Text: insufficient storage" {
 		t.Fatalf("Text(3) error = %#v", err)
 	}
 }
@@ -190,7 +191,7 @@ func TestTextRefusalIsTypedOperationError(t *testing.T) {
 // decimal and decNumber agree: 0.00999 at p=3, Emin=-2 rounds to 0.0100.
 func TestContextSubnormalCarryKeepsEtiny(t *testing.T) {
 	t.Parallel()
-	ctx, err := decimal.NewContext(3, decimal.TiesToEven, &decimal.ExponentGuards{Emin: -2, Emax: 5}, 0)
+	ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 3, Rounding: decimal.TiesToEven, Guards: &decimal.ExponentGuards{Emin: -2, Emax: 5}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,17 +203,17 @@ func TestContextSubnormalCarryKeepsEtiny(t *testing.T) {
 		run  func() (decimal.Decimal, decimal.Conditions, error)
 	}{
 		{"0.00999+0", func() (decimal.Decimal, decimal.Conditions, error) {
-			return decimal.MustParse("0.00999").AddWithContext(decimal.MustParse("0"), ctx)
+			return ctx.Add(decimal.MustParse("0.00999"), decimal.MustParse("0"))
 		}},
 		{"0.00999-0", func() (decimal.Decimal, decimal.Conditions, error) {
-			return decimal.MustParse("0.00999").SubWithContext(decimal.MustParse("0"), ctx)
+			return ctx.Sub(decimal.MustParse("0.00999"), decimal.MustParse("0"))
 		}},
 		{"0.0999*0.1", func() (decimal.Decimal, decimal.Conditions, error) {
-			return decimal.MustParse("0.0999").MulWithContext(decimal.MustParse("0.1"), ctx)
+			return ctx.Mul(decimal.MustParse("0.0999"), decimal.MustParse("0.1"))
 		}},
 	} {
 		got, conditions, err := tc.run()
-		text, _ := got.Text(0)
+		text, _ := got.Text()
 		if err != nil || text != want || conditions != flags {
 			t.Errorf("%s = %q, %b, %v; want %q, %b, nil", tc.name, text, conditions, err, want, flags)
 		}
@@ -242,7 +243,7 @@ func TestContextSubnormalRoundsOnceAtEtiny(t *testing.T) {
 		{"0.001250001", "0.0013", decimal.TiesToEven, inexact | decimal.Increased},
 		{"0.0012", "0.0012", decimal.TiesToEven, decimal.Subnormal},
 	} {
-		ctx, err := decimal.NewContext(3, tc.mode, &decimal.ExponentGuards{Emin: -2, Emax: 2}, 0)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 3, Rounding: tc.mode, Guards: &decimal.ExponentGuards{Emin: -2, Emax: 2}, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -251,17 +252,17 @@ func TestContextSubnormalRoundsOnceAtEtiny(t *testing.T) {
 			run  func(decimal.Decimal) (decimal.Decimal, decimal.Conditions, error)
 		}{
 			{"Mul", func(x decimal.Decimal) (decimal.Decimal, decimal.Conditions, error) {
-				return x.MulWithContext(decimal.One(), ctx)
+				return ctx.Mul(x, decimal.One())
 			}},
 			{"Add", func(x decimal.Decimal) (decimal.Decimal, decimal.Conditions, error) {
-				return x.AddWithContext(decimal.Zero(), ctx)
+				return ctx.Add(x, decimal.Zero())
 			}},
 			{"RoundToPrecision", func(x decimal.Decimal) (decimal.Decimal, decimal.Conditions, error) {
-				return x.RoundToPrecisionWithContext(ctx)
+				return ctx.RoundToPrecision(x)
 			}},
 		} {
 			got, conditions, err := op.run(decimal.MustParse(tc.input))
-			text, textErr := got.Text(0)
+			text, textErr := got.Text()
 			if err != nil || textErr != nil || text != tc.want || got.Exponent() != -4 || conditions != tc.conditions {
 				t.Errorf("%s(%s) mode %v = %q e%d, %v, %v/%v; want %q e-4, %v", op.name, tc.input, tc.mode, text, got.Exponent(), conditions, err, textErr, tc.want, tc.conditions)
 			}
@@ -281,20 +282,20 @@ func TestContextSubnormalRoundsOnceAtEtiny(t *testing.T) {
 // profile or engine identifier and Context has no exported field.
 func TestEngineRulesComposeFromCoreOperations(t *testing.T) {
 	t.Parallel()
-	ctx38, err := decimal.NewContext(38, decimal.TiesAwayFromZero, nil, 0)
+	ctx38, err := decimal.NewContext(decimal.ContextConfig{Precision: 38, Rounding: decimal.TiesAwayFromZero, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wide, _, err := decimal.MustParse("1").DivWithContext(decimal.MustParse("3"), ctx38)
+	wide, _, err := ctx38.Div(decimal.MustParse("1"), decimal.MustParse("3"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sqlServer, _, err := wide.Quantize(-6, decimal.TiesAwayFromZero)
-	if text, _ := sqlServer.Text(0); err != nil || text != "0.333333" {
+	if text, _ := sqlServer.Text(); err != nil || text != "0.333333" {
 		t.Errorf("SQL Server decimal(38,6) 1/3 = %q, %v; want 0.333333", text, err)
 	}
-	mysql, conditions, err := decimal.MustParse("2").DivToExponent(decimal.MustParse("3"), -4, decimal.TiesAwayFromZero)
-	if text, _ := mysql.Text(0); err != nil || text != "0.6667" || conditions != decimal.Inexact|decimal.Rounded|decimal.Increased {
+	mysql, conditions, err := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesAwayFromZero}).DivToExponent(decimal.MustParse("2"), decimal.MustParse("3"), -4)
+	if text, _ := mysql.Text(); err != nil || text != "0.6667" || conditions != decimal.Inexact|decimal.Rounded|decimal.Increased {
 		t.Errorf("MySQL 2/3 at scale 4 = %q, %v, %v; want 0.6667, Inexact|Rounded|Increased", text, conditions, err)
 	}
 	postgres, conditions, err := decimal.New(15, -16384).Quantize(-16383, decimal.TiesToEven)
@@ -367,7 +368,7 @@ func TestContextRoundingAgainstBigIntOracle(t *testing.T) {
 		if guarded {
 			guards = &decimal.ExponentGuards{Emin: int32(emin), Emax: int32(emax)}
 		}
-		ctx, err := decimal.NewContext(uint32(p), mode, guards, 0)
+		ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: uint32(p), Rounding: mode, Guards: guards, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -385,22 +386,22 @@ func TestContextRoundingAgainstBigIntOracle(t *testing.T) {
 			y := new(big.Int).Mul(bc, pow10Big(be-exponent))
 			if op == 0 {
 				exact = x.Add(x, y)
-				got, conditions, err = a.AddWithContext(b, ctx)
+				got, conditions, err = ctx.Add(a, b)
 			} else {
 				exact = x.Sub(x, y)
-				got, conditions, err = a.SubWithContext(b, ctx)
+				got, conditions, err = ctx.Sub(a, b)
 			}
 		default:
 			exponent = ae + be
 			exact = new(big.Int).Mul(ac, bc)
-			got, conditions, err = a.MulWithContext(b, ctx)
+			got, conditions, err = ctx.Mul(a, b)
 		}
 		want, wantConditions, ok := oracleContextRound(exact, exponent, p, guarded, emin, emax, mode)
 		if !ok {
 			continue
 		}
 		checked++
-		text, _ := got.Text(0)
+		text, _ := got.Text()
 		if err != nil || text != want || conditions != wantConditions {
 			t.Fatalf("p=%d mode=%d guards=%v [%d,%d]: %s op %s = %q, %b, %v; oracle %q, %b",
 				p, mode, guarded, emin, emax, a, b, text, conditions, err, want, wantConditions)
@@ -518,13 +519,13 @@ func TestContextAddRemoteOperandIsSticky(t *testing.T) {
 		{decimal.TowardZero, true, "9.999999999999999E+199999999", decimal.Decreased},
 		{decimal.TiesToEven, true, "1.000000000000000E+200000000", decimal.Increased},
 	} {
-		c, _ := decimal.NewContext(16, tc.mode, nil, 0)
+		c, _ := decimal.NewContext(decimal.ContextConfig{Precision: 16, Rounding: tc.mode, Guards: nil, Traps: 0})
 		var got decimal.Decimal
 		var conditions decimal.Conditions
 		if tc.sub {
-			got, conditions, err = big.SubWithContext(tiny, c)
+			got, conditions, err = c.Sub(big, tiny)
 		} else {
-			got, conditions, err = big.AddWithContext(tiny, c)
+			got, conditions, err = c.Add(big, tiny)
 		}
 		if err != nil || got.String() != tc.want || conditions != decimal.Inexact|decimal.Rounded|tc.direction {
 			t.Errorf("mode %v sub %v: %s, %v, %v; want %s", tc.mode, tc.sub, got, conditions, err, tc.want)
@@ -540,19 +541,19 @@ func TestContextAddRemoteOperandIsSticky(t *testing.T) {
 // digit, so a digit cap one below that length refuses.
 func TestContextBudgetCountsCarriedEtinyDigit(t *testing.T) {
 	t.Parallel()
-	ctx, err := decimal.NewContext(34, decimal.TiesAwayFromZero, &decimal.ExponentGuards{Emin: -17, Emax: 66}, 0)
+	ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 34, Rounding: decimal.TiesAwayFromZero, Guards: &decimal.ExponentGuards{Emin: -17, Emax: 66}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	a, b := decimal.MustParse("999E-56"), decimal.MustParse("-99999999999999999999E-54")
-	got, _, err := a.AddWithContext(b, ctx)
+	got, _, err := ctx.Add(a, b)
 	if err != nil || got.String() != "-1.0000000000000000E-34" || got.Exponent() != -50 {
 		t.Fatalf("unbudgeted = %s (exponent %d), %v", got, got.Exponent(), err)
 	}
-	if _, _, err := a.AddWithContext(b, ctx.WithBudget(decimal.Budget{MaxDigits: 16})); !errors.Is(err, decimal.ErrInsufficientStorage) {
+	if _, _, err := ctx.WithBudget(decimal.Budget{MaxDigits: 16}).Add(a, b); !errors.Is(err, decimal.ErrInsufficientStorage) {
 		t.Fatalf("16-digit cap: %v, want ErrInsufficientStorage", err)
 	}
-	if _, _, err := a.AddWithContext(b, ctx.WithBudget(decimal.Budget{MaxDigits: 17})); err != nil {
+	if _, _, err := ctx.WithBudget(decimal.Budget{MaxDigits: 17}).Add(a, b); err != nil {
 		t.Fatalf("17-digit cap: %v", err)
 	}
 }
@@ -739,7 +740,7 @@ func TestConditionAndModeNames(t *testing.T) {
 		{decimal.Conditions(0), "0"},
 		{decimal.Inexact, "Inexact"},
 		{decimal.Inexact | decimal.Rounded | decimal.Subnormal, "Inexact|Rounded|Subnormal"},
-		{decimal.Clamped | decimal.Underflow, "Clamped|Underflow"},
+		{decimal.Rounded | decimal.Underflow, "Rounded|Underflow"},
 		{decimal.Conditions(1 << 15), "Conditions(0x8000)"},
 		{decimal.Rounded | decimal.Conditions(1<<15), "Rounded|Conditions(0x8000)"},
 		{decimal.TiesToEven, "TiesToEven"},
@@ -757,12 +758,12 @@ func TestConditionAndModeNames(t *testing.T) {
 // its conditions instead of a generic "decimal condition" message.
 func TestConditionErrorNamesTrapped(t *testing.T) {
 	t.Parallel()
-	ctx, err := decimal.NewContext(2, decimal.TiesToEven, nil, decimal.Inexact|decimal.Rounded)
+	ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 2, Rounding: decimal.TiesToEven, Guards: nil, Traps: decimal.Inexact | decimal.Rounded})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = decimal.MustParse("1.25").AddWithContext(decimal.Zero(), ctx)
-	if err == nil || err.Error() != "decimal: AddWithContext: condition Inexact|Rounded" {
+	_, _, err = ctx.Add(decimal.MustParse("1.25"), decimal.Zero())
+	if err == nil || err.Error() != "decimal: Context.Add: condition Inexact|Rounded" {
 		t.Fatalf("trapped error = %v", err)
 	}
 	_, _, err = decimal.MustParse("1.25").Quantize(-1, decimal.Exact)
@@ -789,7 +790,7 @@ func TestZeroValueEqualityHashCohort(t *testing.T) {
 		if !zero.Equal(value) || zero.Compare(value) != 0 || !(decimal.Hasher{}).Equal(zero, value) || digest(value) != wantHash {
 			t.Fatalf("zero value disagrees with cohort %q", tc.input)
 		}
-		text, err := value.Text(0)
+		text, err := value.Text()
 		if err != nil || text != tc.text || value.Reduce().String() != "0" {
 			t.Fatalf("zero cohort %q emitted %q, error %v", tc.input, text, err)
 		}
@@ -836,8 +837,8 @@ func TestZeroValueBehavesAsZero(t *testing.T) {
 		{"BigInt", func(z decimal.Decimal) string { return show(z.BigInt(nil)) }, "0|<nil>"},
 		{"Rat", func(z decimal.Decimal) string { return show(z.Rat(nil)) }, "0/1|<nil>"},
 		{"Float64", func(z decimal.Decimal) string { f, c := z.Float64(); return fmt.Sprint(f, c) }, "0 0"},
-		{"Text", func(z decimal.Decimal) string { return show(z.Text(0)) }, "0|<nil>"},
-		{"Fixed", func(z decimal.Decimal) string { return show(z.Fixed(2)) }, "0.00|<nil>"},
+		{"Text", func(z decimal.Decimal) string { return show(z.Text()) }, "0|<nil>"},
+		{"Fixed", func(z decimal.Decimal) string { return show(z.Fixed(2, decimal.TiesToEven)) }, "0.00|<nil>"},
 		{"Engineering", func(z decimal.Decimal) string { return show(z.Engineering()) }, "0E+0|<nil>"},
 		{"MarshalJSON", func(z decimal.Decimal) string { b, err := z.MarshalJSON(); return show(string(b), err) }, "0|<nil>"},
 		{"Value", func(z decimal.Decimal) string { return show(z.Value()) }, "0|<nil>"},
@@ -888,50 +889,63 @@ func TestConstructorsNeverPanic(t *testing.T) {
 	}
 	drop := func(d decimal.Decimal, _ decimal.Conditions, err error) (decimal.Decimal, error) { return d, err }
 	badMode := decimal.RoundingMode(200)
-	ctx := decimal.Decimal128Context()
+	ctx := decimal.Decimal128()
 	for _, f := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
 		call("FromFloat64", func() (decimal.Decimal, error) { return decimal.FromFloat64(f) }, decimal.ErrConversionSyntax)
 		call("FromFloat64Exact", func() (decimal.Decimal, error) { return decimal.FromFloat64Exact(f) }, decimal.ErrConversionSyntax)
-		call("FromFloat64ToExponent", func() (decimal.Decimal, error) { return drop(decimal.FromFloat64ToExponent(f, 0, decimal.TiesToEven)) }, decimal.ErrConversionSyntax)
-		call("FromFloat64ToExponentWithBudget", func() (decimal.Decimal, error) {
-			return drop(decimal.FromFloat64ToExponentWithBudget(f, 0, decimal.TiesToEven, decimal.Budget{}))
+		call("FromFloat64ToExponent", func() (decimal.Decimal, error) {
+			return drop(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).FromFloat64ToExponent(f, 0))
 		}, decimal.ErrConversionSyntax)
-		call("FromFloat64WithContext", func() (decimal.Decimal, error) { return drop(decimal.FromFloat64WithContext(f, ctx)) }, decimal.ErrConversionSyntax)
+		call("Context.FromFloat64ToExponent", func() (decimal.Decimal, error) {
+			return drop(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven, Budget: decimal.Budget{}}).FromFloat64ToExponent(f, 0))
+		}, decimal.ErrConversionSyntax)
+		call("Context.FromFloat64", func() (decimal.Decimal, error) { return drop(ctx.FromFloat64(f)) }, decimal.ErrConversionSyntax)
 	}
-	call("FromFloat64ToExponent bad mode", func() (decimal.Decimal, error) { return drop(decimal.FromFloat64ToExponent(0.1, -2, badMode)) }, decimal.ErrInvalidContext)
+	call("FromFloat64ToExponent bad mode", func() (decimal.Decimal, error) {
+		_, err := decimal.NewContext(decimal.ContextConfig{Rounding: badMode})
+		return decimal.Decimal{}, err
+	}, decimal.ErrInvalidContext)
 	call("FromBigInt nil", func() (decimal.Decimal, error) { return decimal.FromBigInt(nil) }, decimal.ErrConversionSyntax)
-	call("FromBigIntWithBudget nil", func() (decimal.Decimal, error) {
-		return decimal.FromBigIntWithBudget(nil, decimal.Budget{})
+	call("Context.FromBigInt nil", func() (decimal.Decimal, error) {
+		return decimal.BudgetContext(decimal.Budget{}).FromBigInt(nil)
 	}, decimal.ErrConversionSyntax)
 	call("FromRat nil", func() (decimal.Decimal, error) { return decimal.FromRat(nil) }, decimal.ErrConversionSyntax)
 	call("FromRatWithContext at Context{} with a budget, nil", func() (decimal.Decimal, error) {
-		res, _, resErr := decimal.FromRatWithContext(nil, decimal.Context{}.WithBudget(decimal.Budget{}))
+		res, _, resErr := (decimal.Context{}.WithBudget(decimal.Budget{})).FromRat(nil)
 		return res, resErr
 	}, decimal.ErrConversionSyntax)
-	call("FromRatWithContext nil", func() (decimal.Decimal, error) { return drop(decimal.FromRatWithContext(nil, ctx)) }, decimal.ErrConversionSyntax)
-	call("FromRatToExponent nil", func() (decimal.Decimal, error) { return drop(decimal.FromRatToExponent(nil, 0, decimal.TiesToEven)) }, decimal.ErrConversionSyntax)
+	call("FromRatWithContext nil", func() (decimal.Decimal, error) { return drop(ctx.FromRat(nil)) }, decimal.ErrConversionSyntax)
+	call("FromRatToExponent nil", func() (decimal.Decimal, error) {
+		return drop(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).FromRatToExponent(nil, 0))
+	}, decimal.ErrConversionSyntax)
 	call("FromRatToExponent bad mode", func() (decimal.Decimal, error) {
-		return drop(decimal.FromRatToExponent(big.NewRat(1, 3), 0, badMode))
+		_, err := decimal.NewContext(decimal.ContextConfig{Rounding: badMode})
+		return decimal.Decimal{}, err
 	}, decimal.ErrInvalidContext)
 	call("FromRatWithContext with a budget, nil", func() (decimal.Decimal, error) {
-		return drop(decimal.FromRatWithContext(nil, ctx.WithBudget(decimal.Budget{})))
+		return drop(ctx.WithBudget(decimal.Budget{}).FromRat(nil))
 	}, decimal.ErrConversionSyntax)
 	call("FromRatToExponentWithBudget nil", func() (decimal.Decimal, error) {
-		return drop(decimal.FromRatToExponentWithBudget(nil, 0, decimal.TiesToEven, decimal.Budget{}))
+		return drop(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven, Budget: decimal.Budget{}}).FromRatToExponent(nil, 0))
 	}, decimal.ErrConversionSyntax)
-	call("FromRatToExponentWithBudget bad mode", func() (decimal.Decimal, error) {
-		return drop(decimal.FromRatToExponentWithBudget(big.NewRat(1, 3), 0, badMode, decimal.Budget{}))
+	call("Context.FromRatToExponent bad mode", func() (decimal.Decimal, error) {
+		_, err := decimal.NewContext(decimal.ContextConfig{Rounding: badMode, Budget: decimal.Budget{}})
+		return decimal.Decimal{}, err
 	}, decimal.ErrInvalidContext)
-	call("NewTwosComplementWithBudget nil order", func() (decimal.Decimal, error) {
-		return decimal.NewTwosComplementWithBudget([]byte{1}, nil, 0, decimal.Budget{})
+	call("Context.NewTwosComplement nil order", func() (decimal.Decimal, error) {
+		return decimal.BudgetContext(decimal.Budget{}).NewTwosComplement([]byte{1}, nil, 0)
 	}, decimal.ErrInvalidOperation)
-	call("ParseToExponentWithBudget bad mode", func() (decimal.Decimal, error) {
-		return drop(decimal.ParseToExponentWithBudget("1.25", -1, badMode, decimal.Budget{}))
+	call("ParseToExponent bad mode with budget", func() (decimal.Decimal, error) {
+		_, err := decimal.NewContext(decimal.ContextConfig{Rounding: badMode, Budget: decimal.Budget{}})
+		return decimal.Decimal{}, err
 	}, decimal.ErrInvalidContext)
 	call("NewTwosComplement nil bytes", func() (decimal.Decimal, error) { return decimal.NewTwosComplement(nil, binary.BigEndian, 0) }, decimal.ErrConversionSyntax)
 	call("NewTwosComplement nil order", func() (decimal.Decimal, error) { return decimal.NewTwosComplement([]byte{1}, nil, 0) }, decimal.ErrInvalidOperation)
-	call("ParseJSONWithBudget nil", func() (decimal.Decimal, error) { return decimal.ParseJSONWithBudget(nil, decimal.Budget{}) }, decimal.ErrConversionSyntax)
-	call("ParseToExponent bad mode", func() (decimal.Decimal, error) { return drop(decimal.ParseToExponent("1.25", -1, badMode)) }, decimal.ErrInvalidContext)
+	call("Context.ParseJSON nil", func() (decimal.Decimal, error) { return decimal.BudgetContext(decimal.Budget{}).ParseJSON(nil) }, decimal.ErrConversionSyntax)
+	call("ParseToExponent bad mode", func() (decimal.Decimal, error) {
+		_, err := decimal.NewContext(decimal.ContextConfig{Rounding: badMode})
+		return decimal.Decimal{}, err
+	}, decimal.ErrInvalidContext)
 	for _, n := range []struct {
 		hi  int64
 		lo  uint64
@@ -955,24 +969,26 @@ func TestConstructorsNeverPanic(t *testing.T) {
 			}
 		}
 		call("Parse", func() (decimal.Decimal, error) { return decimal.Parse(b) }, nil)
-		call("ParseJSONWithBudget", func() (decimal.Decimal, error) { return decimal.ParseJSONWithBudget(b, decimal.Budget{}) }, nil)
-		call("ParseWithContext", func() (decimal.Decimal, error) { return drop(decimal.ParseWithContext(b, ctx)) }, nil)
-		call("ParseToExponent", func() (decimal.Decimal, error) { return drop(decimal.ParseToExponent(b, -2, decimal.TiesToEven)) }, nil)
+		call("Context.ParseJSON", func() (decimal.Decimal, error) { return decimal.BudgetContext(decimal.Budget{}).ParseJSON(b) }, nil)
+		call("ParseContext", func() (decimal.Decimal, error) { return drop(decimal.ParseContext(ctx, b)) }, nil)
+		call("ParseToExponent", func() (decimal.Decimal, error) {
+			return drop(decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}), b, -2))
+		}, nil)
 		call("NewTwosComplement", func() (decimal.Decimal, error) {
 			return decimal.NewTwosComplement(b, binary.LittleEndian, int32(rng.Uint32()))
 		}, nil)
-		call("NewTwosComplementWithBudget", func() (decimal.Decimal, error) {
-			return decimal.NewTwosComplementWithBudget(b, binary.BigEndian, int32(rng.Uint32()), decimal.Budget{MaxInputDigits: 40})
+		call("Context.NewTwosComplement", func() (decimal.Decimal, error) {
+			return decimal.BudgetContext(decimal.Budget{MaxInputDigits: 40}).NewTwosComplement(b, binary.BigEndian, int32(rng.Uint32()))
 		}, nil)
-		call("ParseWithContext", func() (decimal.Decimal, error) {
-			res, _, resErr := decimal.ParseWithContext(b, decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 32}))
+		call("ParseContext", func() (decimal.Decimal, error) {
+			res, _, resErr := decimal.ParseContext(decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 32}), b)
 			return res, resErr
 		}, nil)
-		call("ParseWithContext", func() (decimal.Decimal, error) {
-			return drop(decimal.ParseWithContext(b, ctx.WithBudget(decimal.Budget{MaxInputBytes: 32})))
+		call("ParseContext", func() (decimal.Decimal, error) {
+			return drop(decimal.ParseContext(ctx.WithBudget(decimal.Budget{MaxInputBytes: 32}), b))
 		}, nil)
-		call("ParseToExponentWithBudget", func() (decimal.Decimal, error) {
-			return drop(decimal.ParseToExponentWithBudget(b, int32(rng.Uint32()), decimal.TowardZero, decimal.Budget{MaxInputBytes: 32, MaxDigits: 64}))
+		call("ParseToExponent", func() (decimal.Decimal, error) {
+			return drop(decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardZero, Budget: decimal.Budget{MaxInputBytes: 32, MaxDigits: 64}}), b, int32(rng.Uint32())))
 		}, nil)
 	}
 }
@@ -1001,9 +1017,12 @@ func TestChainingSelectionIsErrorFreeGrowthIsChecked(t *testing.T) {
 	nines, one := decimal.MustParse("999"), decimal.One()
 	tight := decimal.Budget{MaxDigits: 3}
 	for name, run := range map[string]func() (decimal.Decimal, error){
-		"SumWithBudget": func() (decimal.Decimal, error) { return decimal.SumWithBudget([]decimal.Decimal{nines, one}, tight) },
-		"AddWithContext": func() (decimal.Decimal, error) {
-			res, _, resErr := nines.AddWithContext(one, decimal.Context{}.WithBudget(tight))
+		"Context.Sum": func() (decimal.Decimal, error) {
+			res, _, err := decimal.BudgetContext(tight).Sum(nines, one)
+			return res, err
+		},
+		"Context.Add": func() (decimal.Decimal, error) {
+			res, _, resErr := (decimal.Context{}.WithBudget(tight)).Add(nines, one)
 			return res, resErr
 		},
 	} {
@@ -1014,8 +1033,8 @@ func TestChainingSelectionIsErrorFreeGrowthIsChecked(t *testing.T) {
 			t.Errorf("%s(999, 1) at 3 digits = %s, %v; want Decimal{} and %s ErrInsufficientStorage", name, d, err, name)
 		}
 	}
-	if sum, err := decimal.SumWithBudget([]decimal.Decimal{nines, one}, decimal.Budget{MaxDigits: 4}); err != nil || sum.String() != "1000" {
-		t.Errorf("SumWithBudget(999, 1) at 4 digits = %s, %v; want 1000", sum, err)
+	if sum, _, err := decimal.BudgetContext(decimal.Budget{MaxDigits: 4}).Sum(nines, one); err != nil || sum.String() != "1000" {
+		t.Errorf("Context.Sum(999, 1) at 4 digits = %s, %v; want 1000", sum, err)
 	}
 }
 
@@ -1047,9 +1066,9 @@ func TestNonFiniteTextRefusedAtEveryCarrier(t *testing.T) {
 		check("Parse string", d, err)
 		d, err = decimal.Parse([]byte(text))
 		check("Parse []byte", d, err)
-		d, err = decimal.ParseJSONWithBudget([]byte(strconv.Quote(text)), decimal.Budget{})
+		d, err = decimal.BudgetContext(decimal.Budget{}).ParseJSON([]byte(strconv.Quote(text)))
 		check("ParseJSONWithBudget quoted", d, err)
-		d, err = decimal.ParseJSONWithBudget([]byte(text), decimal.Budget{})
+		d, err = decimal.BudgetContext(decimal.Budget{}).ParseJSON([]byte(text))
 		check("ParseJSONWithBudget bare", d, err)
 		receivers := map[string]func(*decimal.Decimal) error{
 			"UnmarshalText": func(r *decimal.Decimal) error { return r.UnmarshalText([]byte(text)) },
@@ -1147,6 +1166,13 @@ func TestBareFormsNeverRoundSilently(t *testing.T) {
 	d := decimal.MustParse[string]
 	half, two, three := d("0.5"), d("2"), d("3")
 	type unary = func(decimal.Decimal) (decimal.Decimal, error)
+	exactCtx := decimal.ExactContext()
+	wrapCtx := func(fn func(decimal.Context, decimal.Decimal) (decimal.Decimal, decimal.Conditions, error)) unary {
+		return func(x decimal.Decimal) (decimal.Decimal, error) {
+			res, _, err := fn(exactCtx, x)
+			return res, err
+		}
+	}
 	for _, tc := range []struct {
 		op             string
 		f              unary
@@ -1156,23 +1182,29 @@ func TestBareFormsNeverRoundSilently(t *testing.T) {
 		{"Div", func(x decimal.Decimal) (decimal.Decimal, error) { return decimal.One().Div(x) }, three, d("8"), "0.125"},
 		{"Sqrt", decimal.Decimal.Sqrt, two, d("2.25"), "1.5"},
 		{"Pow", func(x decimal.Decimal) (decimal.Decimal, error) { return x.Pow(-3) }, three, two, "0.125"},
-		{"Exp", decimal.Decimal.Exp, half, decimal.Zero(), "1"},
-		{"Ln", decimal.Decimal.Ln, two, decimal.One(), "0"},
-		{"Log10", decimal.Decimal.Log10, two, d("0.001"), "-3"},
-		{"PowDecimal", func(x decimal.Decimal) (decimal.Decimal, error) { return x.PowDecimal(half) }, two, d("4"), "2"},
-		{"Sin", decimal.Decimal.Sin, half, decimal.Zero(), "0"},
-		{"Cos", decimal.Decimal.Cos, half, decimal.Zero(), "1"},
-		{"Tan", decimal.Decimal.Tan, half, decimal.Zero(), "0"},
-		{"Asin", decimal.Decimal.Asin, half, decimal.Zero(), "0"},
-		{"Acos", decimal.Decimal.Acos, half, decimal.One(), "0"},
-		{"Atan", decimal.Decimal.Atan, half, decimal.Zero(), "0"},
-		{"Sinh", decimal.Decimal.Sinh, half, decimal.Zero(), "0"},
-		{"Cosh", decimal.Decimal.Cosh, half, decimal.Zero(), "1"},
-		{"Tanh", decimal.Decimal.Tanh, half, decimal.Zero(), "0"},
-		{"Asinh", decimal.Decimal.Asinh, half, decimal.Zero(), "0"},
-		{"Acosh", decimal.Decimal.Acosh, d("1.5"), decimal.One(), "0"},
-		{"Atanh", decimal.Decimal.Atanh, half, decimal.Zero(), "0"},
-		{"Atan2", func(y decimal.Decimal) (decimal.Decimal, error) { return y.Atan2(decimal.One()) }, half, decimal.Zero(), "0"},
+		{"Context.Exp", wrapCtx(decimal.Context.Exp), half, decimal.Zero(), "1"},
+		{"Context.Ln", wrapCtx(decimal.Context.Ln), two, decimal.One(), "0"},
+		{"Context.Log10", wrapCtx(decimal.Context.Log10), two, d("0.001"), "-3"},
+		{"Context.PowDecimal", func(x decimal.Decimal) (decimal.Decimal, error) {
+			res, _, err := exactCtx.PowDecimal(x, half)
+			return res, err
+		}, two, d("4"), "2"},
+		{"Context.Sin", wrapCtx(decimal.Context.Sin), half, decimal.Zero(), "0"},
+		{"Context.Cos", wrapCtx(decimal.Context.Cos), half, decimal.Zero(), "1"},
+		{"Context.Tan", wrapCtx(decimal.Context.Tan), half, decimal.Zero(), "0"},
+		{"Context.Asin", wrapCtx(decimal.Context.Asin), half, decimal.Zero(), "0"},
+		{"Context.Acos", wrapCtx(decimal.Context.Acos), half, decimal.One(), "0"},
+		{"Context.Atan", wrapCtx(decimal.Context.Atan), half, decimal.Zero(), "0"},
+		{"Context.Sinh", wrapCtx(decimal.Context.Sinh), half, decimal.Zero(), "0"},
+		{"Context.Cosh", wrapCtx(decimal.Context.Cosh), half, decimal.Zero(), "1"},
+		{"Context.Tanh", wrapCtx(decimal.Context.Tanh), half, decimal.Zero(), "0"},
+		{"Context.Asinh", wrapCtx(decimal.Context.Asinh), half, decimal.Zero(), "0"},
+		{"Context.Acosh", wrapCtx(decimal.Context.Acosh), d("1.5"), decimal.One(), "0"},
+		{"Context.Atanh", wrapCtx(decimal.Context.Atanh), half, decimal.Zero(), "0"},
+		{"Context.Atan2", func(y decimal.Decimal) (decimal.Decimal, error) {
+			res, _, err := exactCtx.Atan2(y, decimal.One())
+			return res, err
+		}, half, decimal.Zero(), "0"},
 	} {
 		got, err := tc.f(tc.inexact)
 		requireInexactRefusal(t, tc.op, got, err)

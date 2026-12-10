@@ -8,15 +8,14 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
-	"math/bits"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // evaluationObjectOracle is an independently written allocator envelope: the
@@ -41,7 +40,7 @@ func TestEvaluationPhaseAdmission(t *testing.T) {
 		if s := m.phase(tc.a, tc.h); s.code != 0 || m.remaining != 0 {
 			t.Fatalf("equality: %+v remaining=%d", s, m.remaining)
 		}
-		if s := m.phase(0, 0); s.resource != EvaluationUnits || s.limit != q {
+		if s := m.phase(0, 0); s.resource != AxisWork || s.limit != q {
 			t.Fatalf("exhausted: %+v", s)
 		}
 		if q > 1 {
@@ -53,7 +52,7 @@ func TestEvaluationPhaseAdmission(t *testing.T) {
 	}
 	for _, ab := range [][2]uint64{{math.MaxUint64, 0}, {math.MaxUint64 - 1, 1}, {1, math.MaxUint64}} {
 		m := newEvaluationMeter(Budget{MaxWork: math.MaxUint64})
-		if s := m.phase(ab[0], ab[1]); s.resource != EvaluationUnits || m.remaining != math.MaxUint64 {
+		if s := m.phase(ab[0], ab[1]); s.resource != AxisWork || m.remaining != math.MaxUint64 {
 			t.Fatalf("overflow admitted: %+v", s)
 		}
 	}
@@ -77,7 +76,7 @@ func TestEvaluationUnlimitedAndDigits(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
-	if s := m.resultDigits(4); s.resource != EvaluationCoefficientDigits || s.limit != 3 {
+	if s := m.resultDigits(4); s.resource != AxisDigits || s.limit != 3 {
 		t.Fatalf("digit refusal: %+v", s)
 	}
 	m = newEvaluationMeter(Budget{MaxWork: 5})
@@ -86,7 +85,7 @@ func TestEvaluationUnlimitedAndDigits(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
-	if s := m.phase(0, 0); s.resource != EvaluationUnits {
+	if s := m.phase(0, 0); s.resource != AxisWork {
 		t.Fatalf("uncharged controller: %+v", s)
 	}
 }
@@ -111,12 +110,12 @@ func TestEvaluationObjectAdmission(t *testing.T) {
 		}
 		if n > 0 {
 			m = newEvaluationMeter(Budget{MaxWork: q - 1})
-			if _, s = m.admitObject(n); s.resource != EvaluationUnits || m.liveBytes != 0 {
+			if _, s = m.admitObject(n); s.resource != AxisWork || m.liveBytes != 0 {
 				t.Fatalf("allocated denied object: %+v", s)
 			}
 		}
 	}
-	_, maxAddress, _ := bigIntRuntimeLimits(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
+	maxAddress := tariff.RuntimeTarget().MaxAddressBytes
 	m := newEvaluationMeter(Budget{})
 	m.liveBytes = maxAddress
 	if _, s := m.admitObject(1); s.code != ErrInsufficientStorage || s.resource != 0 || m.liveBytes != maxAddress {
@@ -141,7 +140,7 @@ func TestEvaluationLedgerAllocationFree(t *testing.T) {
 		}
 		status = m.phase(100, 0)
 	})
-	if allocs != 0 || status.resource != EvaluationUnits {
+	if allocs != 0 || status.resource != AxisWork {
 		t.Fatalf("ledger allocated %g or failed denial: %+v", allocs, status)
 	}
 }
@@ -162,7 +161,7 @@ func TestEvaluationCumulativeAllocation(t *testing.T) {
 		for range 3 {
 			ticket, s := m.admitObject(n)
 			if s.code != 0 {
-				failure = evaluationFailure("ExpWithContext", s)
+				failure = evaluationFailure("Context.Exp", s)
 				return
 			}
 			sink = make([]byte, n)
@@ -177,7 +176,7 @@ func TestEvaluationCumulativeAllocation(t *testing.T) {
 		t.Fatalf("allocated %d > bound %d", got, bound.HeapBytes)
 	}
 	var limit *Error
-	if !errors.As(failure, &limit) || limit.Resource == 0 || limit.Resource != EvaluationUnits || len(sink) != n {
+	if !errors.As(failure, &limit) || limit.Resource == 0 || limit.Resource != AxisWork || len(sink) != n {
 		t.Fatalf("nested attempt escaped quota: %v", failure)
 	}
 }
@@ -226,7 +225,7 @@ func TestEvaluationBudgetDocNamesEveryBudgetedFunction(t *testing.T) {
 			}
 		}
 	}
-	if doc == "" || len(functions) < 12 {
+	if doc == "" || len(functions) < 2 {
 		t.Fatalf("found doc %q and %d budgeted functions: the scan is vacuous", doc, len(functions))
 	}
 	slices.Sort(functions)

@@ -91,7 +91,7 @@ engine profile: the library keeps
 exact values and their scale, and the caller applies the column rule with
 a `Context` and `Quantize`.
 
-- `QuantizeWithContext(-s, ctx)` with `ctx` of precision p rounds to the
+- `ctx.Quantize(d, -s)` with `ctx` of precision p rounds to the
   column's scale once and refuses, with `ErrInvalidOperation`, a value
   whose result needs more than p digits, which is the
   assignment rule of engines that raise an error on precision overflow.
@@ -100,25 +100,25 @@ a `Context` and `Quantize`.
   from zero.
 - Arithmetic stays exact until the assignment, so a product is rounded
   once. A division rounds once to the engine's result scale with
-  `DivToExponent`; that scale is the engine's rule (MySQL: the dividend's
-  scale plus `div_precision_increment`; PostgreSQL and SQL Server use
-  other formulas, and `AVG`'s result type is implementation-defined).
-  Storing the
-  quotient in a narrower column rounds a second time, as the engine does.
-- `ParseToExponent` is the scale half of `CAST(text AS DECIMAL(p,s))`:
-  it rounds the literal once and stores only the result's digits. A
-  following `QuantizeWithContext` at the same exponent is exact and adds
-  the precision check.
+  `Context.DivToExponent`; that scale is the engine's rule (MySQL: the
+  dividend's scale plus `div_precision_increment`; PostgreSQL and SQL
+  Server use other formulas, and `AVG`'s result type is
+  implementation-defined). Storing the quotient in a narrower column rounds
+  a second time, as the engine does.
+- `ParseToExponent(ctx, text, -s)` is the scale half of
+  `CAST(text AS DECIMAL(p,s))`: it rounds the literal once and stores only
+  the result's digits. A following `ctx.Quantize` at the same exponent is
+  exact and adds the precision check.
 
 <!-- example: ExampleContext_sqlDecimal -->
 ```go
 // NUMERIC(5,2): five digits, two after the point, ties away from zero.
-column, err := decimal.NewContext(5, decimal.TiesAwayFromZero, nil, 0)
+column, err := decimal.NewContext(decimal.ContextConfig{Precision: 5, Rounding: decimal.TiesAwayFromZero, Guards: nil, Traps: 0})
 if err != nil {
 	panic(err)
 }
 for _, text := range []string{"123.456", "7", "-0.005", "999.995", "1234.5"} {
-	stored, conditions, err := decimal.MustParse(text).QuantizeWithContext(-2, column)
+	stored, conditions, err := column.Quantize(decimal.MustParse(text), -2)
 	if err != nil {
 		fmt.Println(text, "->", err, errors.Is(err, decimal.ErrInvalidOperation))
 		continue
@@ -129,23 +129,23 @@ for _, text := range []string{"123.456", "7", "-0.005", "999.995", "1234.5"} {
 // Arithmetic is exact; the assignment rounds once.
 price, quantity := decimal.MustParse("19.99"), decimal.MustParse("0.333")
 line, _ := price.Mul(quantity) // exact: 6.65667
-stored, conditions, _ := line.QuantizeWithContext(-2, column)
+stored, conditions, _ := column.Quantize(line, -2)
 fmt.Println(line, "->", stored, conditions)
 
 // A quotient at MySQL's division scale (the dividend's scale 2 plus
 // div_precision_increment 4), then assigned to the column: two roundings,
 // as the engine performs them.
 sum, _ := decimal.Sum(decimal.MustParse("10.00"), decimal.MustParse("20.00"), decimal.MustParse("20.00"))
-quotient, conditions, _ := sum.DivToExponent(decimal.FromInt64(3), -2-4, decimal.TiesAwayFromZero)
+quotient, conditions, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesAwayFromZero}).DivToExponent(sum, decimal.FromInt64(3), -2-4)
 fmt.Println(sum, "/ 3 ->", quotient, conditions)
-stored, conditions, _ = quotient.QuantizeWithContext(-2, column)
+stored, conditions, _ = column.Quantize(quotient, -2)
 fmt.Println(quotient, "->", stored, conditions)
 // Output:
 // 123.456 -> 123.46 Inexact|Rounded|Increased
 // 7 -> 7.00 0
 // -0.005 -> -0.01 Inexact|Rounded|Decreased
-// 999.995 -> decimal: QuantizeWithContext: invalid operation true
-// 1234.5 -> decimal: QuantizeWithContext: invalid operation true
+// 999.995 -> decimal: Context.Quantize: invalid operation true
+// 1234.5 -> decimal: Context.Quantize: invalid operation true
 // 6.65667 -> 6.66 Inexact|Rounded|Increased
 // 50.00 / 3 -> 16.666667 Inexact|Rounded|Increased
 // 16.666667 -> 16.67 Inexact|Rounded|Increased
@@ -154,9 +154,9 @@ fmt.Println(quotient, "->", stored, conditions)
 999.995 rounds to 1000.00, six digits, so `NUMERIC(5,2)` refuses it, as
 it refuses 1234.5. Engine result-type rules compose from the same calls;
 `TestEngineRulesComposeFromCoreOperations` builds a SQL Server
-`decimal(38,6)` quotient from `DivWithContext` at precision 38 and
+`decimal(38,6)` quotient from `Context.Div` at precision 38 and
 `Quantize(-6, …)`, and MySQL's division scale (the dividend's scale plus
-`div_precision_increment`) from `DivToExponent`.
+`div_precision_increment`) from `Context.DivToExponent`.
 
 ## JSON and text formats
 
@@ -199,7 +199,7 @@ negated column scale) travels separately.
 lane := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x2e}
 d, _ := decimal.NewTwosComplement(lane, binary.BigEndian, -2)
 fmt.Println(d)
-out, _ := d.AppendTwosComplement(nil, 4, binary.LittleEndian)
+out, _ := decimal.AppendTwosComplement(nil, d, 4, binary.LittleEndian)
 fmt.Printf("% x\n", out)
 // Output:
 // -12.34
@@ -212,38 +212,37 @@ fmt.Printf("% x\n", out)
 value with a nonzero fraction (`ErrNonIntegral`). `Rat` returns the value
 as an exact `*big.Rat` in lowest terms. `FromRat` converts a terminating
 rational exactly and refuses one such as 1/3 with a remedy;
-`FromRatWithContext` and `FromRatToExponent` round it once, as
-`DivWithContext` and `DivToExponent` do. `BigInt` and `Rat` fill a
+`Context.FromRat` and `Context.FromRatToExponent` round it once, as
+`Context.Div` and `Context.DivToExponent` do. `BigInt` and `Rat` fill a
 caller's destination (`d.BigInt(z)`, `d.Rat(z)`; nil allocates). Each
-conversion is bounded by a `Budget`: `FromRatWithContext` reads it from
-`Context.WithBudget` (use `Context{}.WithBudget(b)` for budgeted exact
-`FromRat`), the others take it in a `…WithBudget` form
-(`FromBigIntWithBudget`, `BigIntWithBudget`, `RatWithBudget`,
-`FromRatToExponentWithBudget`), and a `big.Float` is never converted
-implicitly.
+conversion is bounded by a `Budget` attached to a `Context`
+(`ctx.FromRat`, `ctx.FromRatToExponent`, `ctx.FromBigInt`, `ctx.BigInt`,
+`ctx.Rat`, via `ctx.WithBudget(b)` or `BudgetContext(b)`), and a
+`big.Float` is never converted implicitly.
 
 ## Binary floating point
 
 A `float64` is an exact binary rational, so `0.1` as a double is not the
 decimal 0.1. `FromFloat64` keeps strconv's shortest digits, and
-`FromFloat64Exact` the exact value; `FromFloat64ToExponent` rounds the
-exact value once to a scale.
-`Float64Rounded` returns the double below or above the decimal, and
-`CompareFloat64` orders the two without converting. For a map key
-that a decimal and a double share exactly when they are equal, see the
+`FromFloat64Exact` the exact value; `Context.FromFloat64ToExponent` and
+`Context.FromFloat64` round the exact value once.
+`Context.Float64` returns the double selected by the context's rounding
+mode (so `TowardNegativeInfinity` and `TowardPositiveInfinity` bracket the
+decimal), and `CompareFloat64` orders the two without converting. For a map
+key that a decimal and a double share exactly when they are equal, see the
 [cookbook](cookbook.md#keys-that-span-decimal-and-float64).
 
-<!-- example: ExampleDecimal_Float64Rounded -->
+<!-- example: ExampleContext_Float64 -->
 ```go
 d := decimal.MustParse("0.1")
-lo, lc, _ := d.Float64Rounded(decimal.TowardNegativeInfinity)
-hi, hc, _ := d.Float64Rounded(decimal.TowardPositiveInfinity)
+lo, lc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardNegativeInfinity}).Float64(d)
+hi, hc, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardPositiveInfinity}).Float64(d)
 fmt.Println(lo, lc)
 fmt.Println(hi, hc)
-cmp, _ := d.CompareFloat64(0.1)
+cmp, _ := decimal.CompareFloat64(d, 0.1)
 fmt.Println(cmp)
 exact, _ := decimal.FromFloat64Exact(0.1)
-cast, _, _ := decimal.FromFloat64ToExponent(2.675, -2, decimal.TiesToEven)
+cast, _, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).FromFloat64ToExponent(2.675, -2)
 fmt.Println(exact, cast)
 // Output:
 // 0.09999999999999999 Inexact|Rounded|Decreased

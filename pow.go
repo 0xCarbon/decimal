@@ -27,7 +27,7 @@ import (
 // interval are rigorous bounds, and every rounding is decided from an
 // exact prefix and an exact class; the kernel uses no math/big.
 
-const powRemedy = "non-terminating power: supply a finite-precision context (PowWithContext)"
+const powRemedy = "non-terminating power: supply a finite-precision context (Context.Pow)"
 
 // Pow returns x^n exactly. For n ≥ 0 the result is the
 // repeated-multiplication cohort: C^n at exponent n·e, so 1.10² is
@@ -35,7 +35,7 @@ const powRemedy = "non-terminating power: supply a finite-precision context (Pow
 // deviation). For n < 0 the result is the reciprocal of x^|n| when it
 // terminates, at the reciprocal-then-multiply exponent (2⁻³ is 0.125);
 // otherwise, as for 3⁻¹, Pow returns a *Error with Condition Inexact
-// and a remedy naming PowWithContext. 0ⁿ with n < 0 returns
+// and a remedy naming Context.Pow. 0ⁿ with n < 0 returns
 // ErrDivisionByZero, and an exponent outside int32 returns
 // ErrExponentRange.
 func (d Decimal) Pow(n int32) (Decimal, error) {
@@ -43,13 +43,12 @@ func (d Decimal) Pow(n int32) (Decimal, error) {
 	return result, err
 }
 
-// PowWithContext rounds x^n once to the context precision in the
-// context's mode, with guards and traps. An exact power keeps the exponent
-// nearest the cohort's that fits the precision, reporting Rounded when
-// only zeros are dropped. n = 1 is RoundToPrecisionWithContext and n = −1
-// is DivWithContext of one by x. Context{} behaves as Pow.
-func (d Decimal) PowWithContext(n int32, ctx Context) (Decimal, Conditions, error) {
-	return d.powContext(n, ctx, ctx.arith, "PowWithContext", nil)
+// Pow rounds d^n once to c's precision in c's mode, with guards and traps. An
+// exact power keeps the exponent nearest the cohort's that fits the precision,
+// reporting Rounded when only zeros are dropped. n = 1 is RoundToPrecision and
+// n = −1 is Div of one by d. ExactContext behaves as Decimal.Pow.
+func (c Context) Pow(d Decimal, n int32) (Decimal, Conditions, error) {
+	return d.powContext(n, c, c.limits(), "Context.Pow", nil)
 }
 
 // powCount records kernel work for the counted-loop tests and carries the
@@ -494,7 +493,7 @@ func (d Decimal) powUnlimited(n int32, budget limits, op string, cnt *powCount) 
 	case d.isZero():
 		return powZero(n, d.exponent(), 1, budget, op)
 	case n == 1:
-		return d.roundToPrecision(Context{arith: budget}, op)
+		return d.roundToPrecision(Context{}.withLimits(budget), op)
 	case n == -1:
 		result, conditions, err := One().divUnlimited(d, budget, op)
 		if ce, ok := err.(*Error); ok && ce.Remedy == divRemedy {
@@ -971,8 +970,8 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 		return d.powUnlimited(n, budget, op, cnt)
 	}
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 	}
 	switch {
 	case n == 0:
@@ -986,24 +985,32 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 	case n == -1:
 		return One().divContext(d, ctx, budget, op)
 	}
-	if n > 1 && cnt == nil && budget == (limits{}) && d.slow == nil {
-		// The exact power of a short operand, rounded once as MulWithContext
-		// rounds an exact product: the same cohort exponent n·e, the same
-		// finisher outcomes, and every guard or Exact case deferred.
+	if n > 1 && cnt == nil && d.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		if a, b, ok := powInlineFactors(d, n); ok {
 			if exact, ok := inlineMul(a, b); ok {
 				if contextExactFits(exact, ctx) {
+					if budget.MaxDigits != 0 && exact.CoefficientDigits() > budget.MaxDigits {
+						return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+					}
 					return exact, 0, nil
 				}
 				if rounded, events, ok := contextRoundInline(exact, ctx); ok {
+					if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+						return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+					}
 					return contextOutcome(rounded, events, ctx.traps, op)
 				}
 			} else if rounded, events, ok := contextRoundWide(mulWide(a.words, b.words), int64(a.exponent())+int64(b.exponent()), a.negative() != b.negative(), ctx); ok {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		} else if power, exponent, ok := powWideOdd(d, n); ok {
-			// An odd power takes the operand's sign.
 			if rounded, events, ok := contextRoundWide(power, exponent, d.negative(), ctx); ok {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return contextOutcome(rounded, events, ctx.traps, op)
 			}
 		}
@@ -1037,8 +1044,8 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 		adjLo, adjHi = -mE-int64(dhi), -mE-int64(dlo)
 	}
 	precision := int64(p)
-	if ctx.guarded {
-		if adjLo > int64(ctx.guards.Emax) {
+	if ctx.guarded() {
+		if adjLo > int64(ctx.emax) {
 			if ctx.rounding == Exact {
 				return contextExactRefusal(op)
 			}
@@ -1066,10 +1073,16 @@ func (d Decimal) powContext(n int32, ctx Context, budget limits, op string, cnt 
 		level, ok := powLevelCharge(w, m, p, reciprocal)
 		charge, ok2 = arithmeticAdd(charge, level)
 		chargeOK = chargeOK && ok && ok2
-		if !admitted(budget.MaxWork, charge, chargeOK) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, charge, chargeOK); err != nil {
+			return Decimal{}, 0, err
 		}
-		arena, admittedLevel := powScratch(&stack, powLevelLimbs(w, p, reciprocal), p+1)
+		levelLimbs := powLevelLimbs(w, p, reciprocal)
+		if levelLimbs > powStackLimbs {
+			if err := budget.checkAlloc(op, levelLimbs*4); err != nil {
+				return Decimal{}, 0, err
+			}
+		}
+		arena, admittedLevel := powScratch(&stack, levelLimbs, p+1)
 		if !admittedLevel {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
@@ -1106,14 +1119,17 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 		charge, ok = arithmeticAdd(charge, div)
 		ok = ok && ok2
 	}
-	if !admitted(budget.MaxWork, charge, ok) || !plan.ok {
+	if !plan.ok {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(op, charge, ok); err != nil {
+		return Decimal{}, 0, err
 	}
 	strip := powStripLimbs(&o.v, o.z, o.d)
 	// A guarded overflow is already certain from the exact power's lower
 	// digit bound. Apply the same finisher, charge and Exact precedence
 	// before restoring any cohort zeros.
-	if !reciprocal && ctx.guarded && mE+int64(plan.lo)-1 > int64(ctx.guards.Emax) {
+	if !reciprocal && ctx.guarded() && mE+int64(plan.lo)-1 > int64(ctx.emax) {
 		if ctx.rounding == Exact {
 			return contextExactRefusal(op)
 		}
@@ -1123,7 +1139,7 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 	// below Etiny are discarded exactly; finishContext still records
 	// Rounded from the original ideal exponent me.
 	zeros := uint64(mE - me)
-	if !reciprocal && ctx.guarded {
+	if !reciprocal && ctx.guarded() {
 		zeros = min(zeros, uint64(max(int64(0), mE-etiny)))
 	}
 	pad := p
@@ -1136,10 +1152,10 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 	if !reciprocal && plan.hi <= p && budget.MaxDigits != 0 {
 		loExponent := mE - int64(min(zeros, p-plan.lo))
 		hiExponent := mE - int64(min(zeros, p-plan.hi))
-		exact := !ctx.guarded || mE >= etiny && mE+int64(plan.hi)-1 <= int64(ctx.guards.Emax)
+		exact := !ctx.guarded() || mE >= etiny && mE+int64(plan.hi)-1 <= int64(ctx.emax)
 		least := plan.lo + min(zeros, p-plan.lo)
 		if exact && loExponent >= math.MinInt32 && hiExponent <= math.MaxInt32 && least > budget.MaxDigits {
-			return contextFailure(op, ErrInsufficientStorage)
+			return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
 		}
 	}
 	var stack [powStackLimbs]uint32
@@ -1147,6 +1163,11 @@ func (o *powOperand) powContextExact(m uint64, me, mE int64, negative, reciproca
 	if reciprocal {
 		// Size the power independently of unused quotient precision.
 		limbs, resultBound = 2*(plan.limbs+1)+strip, 0
+	}
+	if limbs > powStackLimbs {
+		if err := budget.checkAlloc(op, limbs*4); err != nil {
+			return Decimal{}, 0, err
+		}
 	}
 	arena, admittedPlan := powScratch(&stack, limbs, resultBound)
 	if !admittedPlan {

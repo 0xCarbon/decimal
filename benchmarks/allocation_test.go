@@ -82,7 +82,8 @@ func allocationRows(tb testing.TB) []allocationRow {
 		}
 		return new(big.Rat).Quo(new(big.Rat).SetInt(n), scale).RatString()
 	}
-	ctx := decimal.Decimal128Context()
+	ctx := decimal.Decimal128()
+	exactCtx := decimal.ExactContext()
 	// x38/y38 rounded half to even to 34 significant digits, by math/big.
 	divContextWant := sigRound(new(big.Rat).Quo(r(nines38), r(sevens38)), 34)
 
@@ -93,11 +94,11 @@ func allocationRows(tb testing.TB) []allocationRow {
 	d60a, d60b := strings.Repeat("8", 60), strings.Repeat("6", 60)
 	x60, y60 := mustDecimal(tb, d60a), mustDecimal(tb, d60b)
 	raw81, raw60 := big81.Bytes(), bytes60.Bytes()
-	ctx60, err := decimal.NewContext(60, decimal.TiesToEven, nil, 0)
+	ctx60, err := decimal.NewContext(decimal.ContextConfig{Precision: 60, Rounding: decimal.TiesToEven})
 	if err != nil {
 		tb.Fatal(err)
 	}
-	guarded60, err := decimal.NewContext(60, decimal.TiesToEven, &decimal.ExponentGuards{Emin: -99, Emax: 99}, 0)
+	guarded60, err := decimal.NewContext(decimal.ContextConfig{Precision: 60, Rounding: decimal.TiesToEven, Guards: &decimal.ExponentGuards{Emin: -99, Emax: 99}})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -115,17 +116,17 @@ func allocationRows(tb testing.TB) []allocationRow {
 		}, quo(r(money), r("1"), -1), 0},
 		{"inline/div-exact", func() (decimal.Decimal, error) { return m.Div(four) }, str(new(big.Rat).Quo(r(money), r("4"))), 0},
 		{"inline/div-to-exponent", func() (decimal.Decimal, error) {
-			d, _, err := a19.DivToExponent(b19, -2, decimal.TiesToEven)
+			d, _, err := exactCtx.DivToExponent(a19, b19, -2)
 			return d, err
 		}, quo(r(d19a), r(d19b), -2), 0},
 		{"inline/div-context34", func() (decimal.Decimal, error) {
-			d, _, err := x38.DivWithContext(y38, ctx)
+			d, _, err := ctx.Div(x38, y38)
 			return d, err
 		}, divContextWant, 0},
 		{"inline/fma19", func() (decimal.Decimal, error) { return fmaExact(a19, b19, four) },
 			str(new(big.Rat).Add(new(big.Rat).Mul(r(d19a), r(d19b)), r("4"))), 0},
 		{"inline/fma-context34", func() (decimal.Decimal, error) {
-			d, _, err := x38.FMAWithContext(y38, z18, ctx)
+			d, _, err := ctx.FMA(x38, y38, z18)
 			return d, err
 		}, sigRound(new(big.Rat).Add(new(big.Rat).Mul(r(nines38), r(sevens38)), r(threes18)), 34), 0},
 		{"slow/fma38x38", func() (decimal.Decimal, error) { return fmaExact(x38, y38, z18) },
@@ -135,7 +136,7 @@ func allocationRows(tb testing.TB) []allocationRow {
 		{"slow/mul38x18", func() (decimal.Decimal, error) { return x38.Mul(z18) }, str(new(big.Rat).Mul(r(nines38), r(threes18))), 1},
 		{"slow/mul38x38", func() (decimal.Decimal, error) { return x38.Mul(y38) }, str(new(big.Rat).Mul(r(nines38), r(sevens38))), 1},
 		{"slow/div-to-exponent-30", func() (decimal.Decimal, error) {
-			d, _, err := x38.DivToExponent(z18, -30, decimal.TiesToEven)
+			d, _, err := exactCtx.DivToExponent(x38, z18, -30)
 			return d, err
 		}, quo(r(nines38), r(threes18), -30), 1},
 		{"slow/quantize62", func() (decimal.Decimal, error) {
@@ -154,13 +155,13 @@ func allocationRows(tb testing.TB) []allocationRow {
 		}, bytes60.String(), 1},
 		{"slow/from-float64-exact", func() (decimal.Decimal, error) { return decimal.FromFloat64Exact(1e-5) }, str(new(big.Rat).SetFloat64(1e-5)), 1},
 		{"slow/context60-add", func() (decimal.Decimal, error) {
-			d, _, err := x50.AddWithContext(y49, ctx60)
+			d, _, err := ctx60.Add(x50, y49)
 			return d, err
 		}, str(new(big.Rat).Add(r(p50a), r(p49b))), 1},
 		{"slow/context60-overflow", func() (decimal.Decimal, error) {
 			// Overflow under guards publishes the largest finite value:
 			// sixty nines at Emax (conditions checked elsewhere).
-			d, _, err := top.MulWithContext(ten, guarded60)
+			d, _, err := guarded60.Mul(top, ten)
 			return d, err
 		}, strings.Repeat("9", 60) + strings.Repeat("0", 40), 1},
 		{"wide/from-big-int82", func() (decimal.Decimal, error) { return decimal.FromBigInt(big82) }, ten81, 2},
@@ -214,7 +215,7 @@ func TestAllocationBudgets(t *testing.T) {
 			t.Fatalf("%s: %v", row.name, err)
 		}
 		if row.want != "" {
-			if text, _ := got.Text(0); ratOf(t, text).Cmp(ratOf(t, row.want)) != 0 {
+			if text, _ := got.Text(); ratOf(t, text).Cmp(ratOf(t, row.want)) != 0 {
 				t.Fatalf("%s = %s, math/big %s", row.name, text, row.want)
 			}
 		}
@@ -251,13 +252,14 @@ func TestAllocationBudgets(t *testing.T) {
 	}); allocs != 0 {
 		t.Errorf("F2Aggregate/mixed1000: %v allocs per batch, budget 0; %s", allocs, exceeded)
 	}
+	exactCtx := decimal.ExactContext()
 	for variant, pair := range portfolioF6Inputs {
 		left, right := mustDecimal(t, pair[0]), mustDecimal(t, pair[1])
 		ops := map[string]func(){
 			"add19":    func() { sinkDecimal, _ = left.Add(right) },
 			"mul19":    func() { sinkDecimal, _ = left.Mul(right) },
 			"mulsmall": func() { sinkDecimal, _ = left.Mul(right) },
-			"div2dp":   func() { sinkDecimal, _, _ = left.DivToExponent(right, -2, decimal.TiesToEven) },
+			"div2dp":   func() { sinkDecimal, _, _ = exactCtx.DivToExponent(left, right, -2) },
 			"divby4":   func() { sinkDecimal, _ = left.Div(right) },
 			"cmp19":    func() { sinkInt = left.Compare(right) },
 		}
@@ -282,7 +284,7 @@ func TestAllocationBudgets(t *testing.T) {
 			sum, _ = sum.Add(step)
 			oracle.Add(oracle, stepRat)
 		})
-		if text, _ := sum.Text(0); ratOf(t, text).Cmp(oracle) != 0 {
+		if text, _ := sum.Text(); ratOf(t, text).Cmp(oracle) != 0 {
 			t.Fatalf("%s = %s, math/big %s", tc.name, text, oracle.RatString())
 		}
 		// The oracle's own allocations are measured out separately.
@@ -312,10 +314,11 @@ func TestAllocationClassBoundaries(t *testing.T) {
 	x81, x82 := dec(p80), dec(p81)
 	n80e1 := mustDecimal(t, nines(80)+"E1")
 	q60 := mustDecimal(t, strings.Repeat("7", 60))
-	ctx81, _ := decimal.NewContext(81, decimal.TiesToEven, nil, 0)
-	ctx82, _ := decimal.NewContext(82, decimal.TiesToEven, nil, 0)
-	g81, _ := decimal.NewContext(81, decimal.TiesToEven, &decimal.ExponentGuards{Emin: -99, Emax: 99}, 0)
-	g82, _ := decimal.NewContext(82, decimal.TiesToEven, &decimal.ExponentGuards{Emin: -99, Emax: 99}, 0)
+	exactCtx := decimal.ExactContext()
+	ctx81, _ := decimal.NewContext(decimal.ContextConfig{Precision: 81, Rounding: decimal.TiesToEven})
+	ctx82, _ := decimal.NewContext(decimal.ContextConfig{Precision: 82, Rounding: decimal.TiesToEven})
+	g81, _ := decimal.NewContext(decimal.ContextConfig{Precision: 81, Rounding: decimal.TiesToEven, Guards: &decimal.ExponentGuards{Emin: -99, Emax: 99}})
+	g82, _ := decimal.NewContext(decimal.ContextConfig{Precision: 82, Rounding: decimal.TiesToEven, Guards: &decimal.ExponentGuards{Emin: -99, Emax: 99}})
 	top, ten := mustDecimal(t, "9E99"), mustDecimal(t, "10")
 	b81, b82 := new(big.Int).Sub(p81, one), new(big.Int).Sub(pow(82), one)
 	raw81, raw82 := b81.Bytes(), b82.Bytes()
@@ -346,17 +349,17 @@ func TestAllocationClassBoundaries(t *testing.T) {
 		{"mul/41x41-82", func() (decimal.Decimal, error) { return p41.Mul(p41) }, new(big.Int).Mul(new(big.Int).Sub(pow(41), one), new(big.Int).Sub(pow(41), one)).String(), 2},
 		{"quantize/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-21, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), 1},
 		{"quantize/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return q60.Quantize(-22, decimal.TiesToEven) }), ratOf(t, strings.Repeat("7", 60)).RatString(), 2},
-		{"context-stream/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return x80.AddWithContext(y80, ctx81) }), new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), 1},
-		{"context-stream/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return x82.AddWithContext(one1, ctx82) }), new(big.Int).Add(p81, one).String(), 2},
-		{"context-overflow/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return top.MulWithContext(ten, g81) }), nines(81) + strings.Repeat("0", 19), 1},
-		{"context-overflow/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return top.MulWithContext(ten, g82) }), nines(82) + strings.Repeat("0", 18), 2},
+		{"context-stream/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx81.Add(x80, y80) }), new(big.Rat).Add(ratOf(t, d80a), ratOf(t, d80b)).RatString(), 1},
+		{"context-stream/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return ctx82.Add(x82, one1) }), new(big.Int).Add(p81, one).String(), 2},
+		{"context-overflow/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g81.Mul(top, ten) }), nines(81) + strings.Repeat("0", 19), 1},
+		{"context-overflow/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) { return g82.Mul(top, ten) }), nines(82) + strings.Repeat("0", 18), 2},
 		{"parse/81", func() (decimal.Decimal, error) { return decimal.Parse(text81) }, text81, 1},
 		{"parse/82", func() (decimal.Decimal, error) { return decimal.Parse(text82) }, text82, 2},
 		{"div-to-exponent/81", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
-			return x81.DivToExponent(one1, 0, decimal.TiesToEven)
+			return exactCtx.DivToExponent(x81, one1, 0)
 		}), p80.String(), 1},
 		{"div-to-exponent/82", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
-			return x82.DivToExponent(one1, 0, decimal.TiesToEven)
+			return exactCtx.DivToExponent(x82, one1, 0)
 		}), p81.String(), 2},
 		{"from-big-int/81", func() (decimal.Decimal, error) { return decimal.FromBigInt(b81) }, b81.String(), 1},
 		{"from-big-int/82", func() (decimal.Decimal, error) { return decimal.FromBigInt(b82) }, b82.String(), 2},
@@ -382,14 +385,14 @@ func TestAllocationClassBoundaries(t *testing.T) {
 		// buffer follows its operands (the operand envelope).
 		{"operand/sub-cancel-100", func() (decimal.Decimal, error) { return h100a.Sub(h100b) }, "1", 1},
 		{"operand/div-600-by-599", ctx(func() (decimal.Decimal, decimal.Conditions, error) {
-			return num.DivToExponent(den, 0, decimal.TiesToEven)
+			return exactCtx.DivToExponent(num, den, 0)
 		}), quo600Int.String(), 1},
 	} {
 		got, err := tc.op()
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if text, _ := got.Text(0); ratOf(t, text).Cmp(ratOf(t, tc.want)) != 0 {
+		if text, _ := got.Text(); ratOf(t, text).Cmp(ratOf(t, tc.want)) != 0 {
 			t.Fatalf("%s = %s, math/big %s", tc.name, text, tc.want)
 		}
 		if allocs := testing.AllocsPerRun(100, func() { sinkDecimal, _ = tc.op() }); allocs != tc.budget {

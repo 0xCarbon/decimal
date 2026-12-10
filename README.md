@@ -17,11 +17,11 @@ decimal rounding:
   only where the code asks for it, once, under a named mode, and every
   rounding reports what it did.
 - **No panics on input.** Every failure is a returned `*Error`; only
-  `MustParse`, meant for literals, panics.
+  `MustParse` and `MustNewContext` panic.
 - **Resource-bounded.** Coefficients are unbounded, so every operation
-  whose work depends on input size has a budgeted form that refuses before
-  allocating. Untrusted text, JSON and database values cannot make a call
-  do unbounded work.
+  whose work depends on input size obeys a `Budget` attached to a `Context`
+  and refuses before allocating. Untrusted text, JSON and database values
+  cannot make a call do unbounded work.
 - **Allocation-disciplined.** Values below 2^128 are stored inline:
   arithmetic, parsing and formatting into a caller's buffer (`AppendText`,
   `AppendFixed`, …) allocate nothing on them; the string-returning forms
@@ -77,8 +77,8 @@ func main() {
 Rounding with a context, and reading what the rounding did:
 
 ```go
-ctx := decimal.Decimal64Context() // 16 digits, TiesToEven
-q, conditions, err := decimal.MustParse("1").DivWithContext(decimal.MustParse("3"), ctx)
+ctx := decimal.Decimal64() // 16 digits, TiesToEven
+q, conditions, err := ctx.Div(decimal.MustParse("1"), decimal.MustParse("3"))
 fmt.Println(q, conditions, err) // 0.3333333333333333 Inexact|Rounded|Decreased <nil>
 
 _, err = decimal.MustParse("1").Div(decimal.MustParse("3"))
@@ -100,31 +100,41 @@ More runnable examples are in [example_test.go](example_test.go) and on
   `TowardPositiveInfinity` and `TowardNegativeInfinity`; `Exact` refuses
   any rounding that changes the value. Each rounding returns `Conditions`
   (`Inexact`, `Rounded`, guard events) and its direction.
-- **Contexts.** A `Context` carries precision, rounding mode, optional
-  exponent guards, traps and a resource budget. It is an immutable value
-  passed to each call; there is no global state. `Decimal32Context`,
-  `Decimal64Context` and `Decimal128Context` give the IEEE 754 precisions.
-- **Rounding to a target.** `Quantize`, `RoundToPrecision`,
-  `RoundToIntegral`, `RoundToMultiple` (cash increments), `DivToExponent`
-  and `ParseToExponent` (SQL `CAST(text AS DECIMAL(p,s))`) round exactly
-  once.
-- **Integer division and fused multiply-add.** `Quo`, `Rem` and `RemNear`
-  are exact; `FMAWithContext` rounds x·y + z once.
+- **Contexts, sessions and streaming sums.** A `Context` is a compact
+  (24-byte), immutable value carrying precision, rounding mode, optional
+  exponent guards, traps and a resource `Budget`; there is no global state.
+  `Decimal32`, `Decimal64` and `Decimal128` give the IEEE 754 precisions,
+  `ExactContext` gives unlimited exact arithmetic, and `BudgetContext`
+  attaches a budget to it. `Context.NewSession` creates a goroutine-local
+  `Session` that chains operations with sticky conditions and a single
+  `Err()` check; `NewAccumulator` and `Context.NewAccumulator` accumulate
+  exact sums and products (`Add`, `AddMul`, `AddSeq`) with zero allocations
+  on inline streams and at most one rounding on `Result`.
+- **Rounding to a target.** `Quantize`, `Round`, `Context.RoundToPrecision`,
+  `Context.RoundToIntegral`, `Context.RoundToMultiple` (cash increments),
+  `Context.DivToExponent` and `ParseToExponent` (SQL
+  `CAST(text AS DECIMAL(p,s))`) round exactly once.
+- **Integer division, fused multiply-add and dot products.** `Quo`, `Rem`
+  and `RemNear` are exact; `Context.FMA` rounds x·y + z once; `Context.Sum`
+  and `Context.Dot` accumulate exactly and round at most once.
 - **Correctly rounded functions.** `Sqrt`, `Pow`, `Exp`, `Ln`, `Log10`,
   `PowDecimal`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Atan2`,
   `Sinh`, `Cosh`, `Tanh`, `Asinh`, `Acosh` and `Atanh` are correctly
-  rounded in every mode under a context: the exact result, rounded once.
-  The bare forms return the exact value or refuse. The argument and the
+  rounded in every mode under a `Context`: the exact result, rounded once.
+  `Decimal.Sqrt`, `Decimal.Pow` and the transcendental methods under
+  `ExactContext` return the exact value or refuse. The argument and the
   tests behind each claim are in
   [docs/reference/correct-rounding.md](docs/reference/correct-rounding.md).
 - **Display.** `Text`/`String` (canonical, round-trips), `Fixed`,
-  `Scientific`, `Engineering`, `Append…` forms and the `fmt` verbs
-  `%v %s %f %e` with width and precision.
+  `Scientific`, `Engineering`, `Append…` forms (`Decimal.AppendText`,
+  `Context.AppendFixed`, …) and the `fmt` verbs `%v %s %f %e` with width
+  and precision.
 - **Interoperation.** `encoding.TextMarshaler`/`TextUnmarshaler`/
   `TextAppender`; JSON as a bare number out and a number or string in,
   never through `float64`; `database/sql` `Valuer` and `Scanner`,
-  `NullDecimal` and the decompose-based `SQLDecimal`; exact conversion to
-  and from `int64`, `uint64`, `big.Int`, `big.Rat` and 128-bit or
+  `NullDecimal` (`NullOf`) and the decompose-based `SQLDecimal`; exact
+  conversion to and from Go integers (`FromInt`, `FromUint`, `FromInt64`,
+  `FromUint64`, `Int64`, `Uint64`), `big.Int`, `big.Rat` and 128-bit or
   two's-complement coefficients (Parquet, Arrow); `float64` conversion
   that treats a double as the exact binary rational it is, with
   `FromFloat64` for shortest digits and `CompareFloat64` for ordering
@@ -132,38 +142,42 @@ More runnable examples are in [example_test.go](example_test.go) and on
 
 ## API overview
 
-Operations that may round come in two forms:
+Operations come in two forms:
 
 | Form | Returns | Meaning |
 | --- | --- | --- |
-| `x.Add(y)` | `(Decimal, error)` | the exact result, or an error |
-| `x.AddWithContext(y, ctx)` | `(Decimal, Conditions, error)` | rounded once under `ctx`, with the conditions it raised |
+| `x.Add(y)` | `(Decimal, error)` | exact arithmetic on `Decimal`, or an error |
+| `ctx.Add(x, y)` | `(Decimal, Conditions, error)` | rounded once under `ctx`, with the conditions it raised and `ctx`'s `Budget` |
 
-`Context{}` is exact, so `AddWithContext(y, Context{}.WithBudget(b))` is
-the budgeted exact sum. Operations that round to a fixed target or never
-round take a `Budget` in one `…WithBudget` form (`DivToExponentWithBudget`,
-`SumWithBudget`, `ParseJSONWithBudget`, `ScanWithBudget`).
+`ExactContext()` (the zero `Context{}`) is exact, and `BudgetContext(b)`
+attaches a resource `Budget` to it, so `BudgetContext(b).Add(x, y)`,
+`BudgetContext(b).Sum(xs...)`, `BudgetContext(b).ParseJSON(raw)` and
+`BudgetContext(b).Scan(src)` are the budgeted exact forms.
 
-- **`Budget`** caps input bytes, digits, output bytes and work units. A
-  zero field means no limit on that axis; a refusal is an error matching
-  `ErrInsufficientStorage`, raised before anything is allocated. A budget
-  never changes a result.
-- **Estimators.** `EstimateAdd`, `EstimateParse`, `EstimateFixed` and their
-  peers compute a call's `Cost` from operand `Shape`s before the call;
-  `Cost.Budget()` builds a budget that admits it. `BoundEvaluation` turns
-  the budget of an adaptive function (`Exp`, `Ln`, `Log10`, `PowDecimal`
-  and the trigonometric and hyperbolic functions, whose working precision
-  grows until the rounding is proved) into a heap bound.
+- **`Budget`** caps input bytes (`MaxInputBytes`), input digits
+  (`MaxInputDigits`), result digits (`MaxDigits`), output bytes
+  (`MaxOutputBytes`), heap allocation bytes (`MaxAllocBytes`) and work
+  units (`MaxWork`). A zero field means no limit on that axis; a refusal is
+  an error matching `ErrInsufficientStorage`, raised before anything is
+  allocated. A budget never changes a result.
+- **Estimators.** Package `core/cost` (`EstimateAdd`, `EstimateParse`,
+  `EstimateFixed` and their peers) computes a call's `Cost` from operand
+  `Shape`s (`ShapeOf(d)`) and `ctx.Spec()` before the call; `Cost.Budget()`
+  builds a budget that admits it. `core/cost.BoundEvaluation` turns the
+  budget of an adaptive function (`Exp`, `Ln`, `Log10`, `PowDecimal` and
+  the trigonometric and hyperbolic functions, whose working precision grows
+  until the rounding is proved) into a heap bound.
 - **`Error`.** Every operation failure is an `*Error` with the operation,
   an `ErrorCode` cause for `errors.Is` (`ErrInexact`, `ErrDivisionByZero`,
   `ErrConversionSyntax`, `ErrInsufficientStorage`, …), and the condition,
-  remedy, input or exhausted quota where they apply.
+  remedy, bounded input snippet (capped at 64 bytes) or exhausted
+  `Resource`/`Limit` where they apply.
 
-For untrusted input, parse with a budget:
+For untrusted input, parse with a budgeted context:
 
 ```go
-ctx := decimal.Context{}.WithBudget(decimal.Budget{MaxInputBytes: 64, MaxDigits: 40})
-d, _, err := decimal.ParseWithContext(input, ctx)
+ctx := decimal.BudgetContext(decimal.Budget{MaxInputBytes: 64, MaxDigits: 40})
+d, _, err := decimal.ParseContext(ctx, input)
 ```
 
 ## Documentation

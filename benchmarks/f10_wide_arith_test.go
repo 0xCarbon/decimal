@@ -31,7 +31,7 @@ func TestF10WideArithOracle(t *testing.T) {
 }
 
 // BenchmarkF10WideArith measures wide division, QuoRem, zero-gap context add,
-// >128-limb MulWithContext, large FromBigInt/BigInt, and Decimal128 FromRat/Rat.
+// >128-limb Context.Mul, large FromBigInt/BigInt, and Decimal128 FromRat/Rat.
 func BenchmarkF10WideArith(b *testing.B) {
 	workloads.BenchDecimalF10WideArith(b)
 }
