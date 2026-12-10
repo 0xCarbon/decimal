@@ -552,7 +552,7 @@ func TestInlineDigitsAgainstDecimalWidth(t *testing.T) {
 			t.Fatalf("inlineDigits(%x) = %d, want %d", w, got, want)
 		}
 	}
-	for k := range pow10Wide {
+	for k := range 39 {
 		p := pow10Wide[k]
 		check(p)
 		if k > 0 {

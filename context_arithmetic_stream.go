@@ -209,6 +209,153 @@ func contextRun(p contextPlan, ctx Context, budget limits, op string) (Decimal, 
 
 const contextSumLimbs = 64
 
+// contextMulTopStack caps stack scratch for Mulders' short-product at 4 KB
+// (512 uint64 limbs), ensuring zero heap allocations on the MulTop fast path.
+const contextMulTopStack = 512
+
+// contextRunMulTop computes Context.Mul for long operands (> contextProductLimbs)
+// using Mulders' short-product (core/limbs.MulTop) on the stack, certifying
+// the rounding class from the error bound 0 <= exact - approx <= maxErr <= 2.
+// Falls back (ok = false) to contextRunStream on near-boundary ambiguity or
+// when the required precision exceeds the stack budget.
+func contextRunMulTop(p *contextPlan, ctx *Context, budget limits, op string) (Decimal, Conditions, error, bool) {
+	as, bs := p.a.limbs(), p.b.limbs()
+	na, nb := len(as), len(bs)
+	prec := uint64(ctx.precision)
+	pLimbs := int(digitLimbs(prec))
+	k := pLimbs + 3
+	if k >= na+nb {
+		return Decimal{}, 0, nil, false
+	}
+	scratchNeed := limbs.MulTopScratch(na, nb, k)
+	totalNeed := (k + 1) + scratchNeed
+	if totalNeed > contextMulTopStack {
+		return Decimal{}, 0, nil, false
+	}
+	var stack [contextMulTopStack]uint64
+	dst := stack[: k : k+1]
+	work := stack[k+1 : totalNeed]
+	limbs.MulTop(dst, as, bs, work)
+	qLo := trimLimbs(dst)
+	if len(qLo) == 0 {
+		return Decimal{}, 0, nil, false
+	}
+	shiftLimbs := na + nb - k
+	shiftDigits, ok := arithmeticMul(uint64(shiftLimbs), decimalLimbDigits)
+	if !ok {
+		return Decimal{}, 0, nil, false
+	}
+	e, ok := contextExponentAdd(p.ideal, shiftDigits)
+	if !ok {
+		return Decimal{}, 0, nil, false
+	}
+	dLo := limbsDigits(qLo)
+	adjusted := e + int64(dLo) - 1
+	var etiny int64
+	t := adjusted - int64(prec) + 1
+	if ctx.guarded() {
+		if adjusted > int64(ctx.emax) {
+			if ctx.rounding == Exact {
+				res, cond, err := contextExactRefusal(op)
+				return res, cond, err, true
+			}
+			res, cond, err := contextOverflow(p.base, p.negative, *ctx, budget, op)
+			return res, cond, err, true
+		}
+		etiny = int64(ctx.emin) - int64(prec-1)
+		t = max(t, etiny)
+	}
+	if t <= e {
+		return Decimal{}, 0, nil, false
+	}
+	drop := uint64(t - e)
+	if drop < 3 || drop >= dLo {
+		return Decimal{}, 0, nil, false
+	}
+	class, certified := mulTopClassify(qLo, drop)
+	if !certified {
+		return Decimal{}, 0, nil, false
+	}
+	limbs.ShiftRightDigits(qLo, drop)
+	r := trimLimbs(qLo)
+	if len(r) < cap(r) {
+		r[:len(r)+1][len(r)] = 0
+	}
+	res, cond, err := finishContext(r, class, t, etiny, p.ideal, p.negative, ctx, p.base, budget, op)
+	return res, cond, err, true
+}
+
+// mulTopClassify certifies the rounding half-class of P / 10^t from q = floor(P / B^s) - err
+// where 0 <= err <= 2 (so P / B^s in [q, q + 3)), for drop >= 3 discarded digits.
+// Returns (class, true) iff every value in [q, q + 3) yields the exact same
+// quotient and strict half-class (divBelow or divAbove); otherwise returns (0, false).
+func mulTopClassify(q []uint64, drop uint64) (divHalf, bool) {
+	gPos := drop - 1
+	gLimb := int(gPos / decimalLimbDigits)
+	gOff := int(gPos % decimalLimbDigits)
+	qv := q[gLimb]
+	if gOff > 0 {
+		qv, _ = divPow10Word(qv, gOff)
+	}
+	guard := qv % 10
+	switch guard {
+	case 1, 2, 3:
+		return divBelow, true
+	case 6, 7, 8:
+		return divAbove, true
+	case 0, 5:
+		// Need strictly nonzero tail below gPos so value > exact (for 0) or > half (for 5).
+		sticky := false
+		for i := range gLimb {
+			if q[i] != 0 {
+				sticky = true
+				break
+			}
+		}
+		if !sticky && gOff > 0 {
+			_, rem := divPow10Word(q[gLimb], gOff)
+			sticky = rem != 0
+		}
+		if !sticky {
+			return 0, false
+		}
+		if guard == 0 {
+			return divBelow, true
+		}
+		return divAbove, true
+	default:
+		// guard == 4 or 9: need tail + 3 <= 10^gPos so q + 3 cannot cross the
+		// half (for 4) or integer (for 9) boundary.
+		safe := false
+		if gLimb == 0 {
+			_, rem := divPow10Word(q[0], gOff)
+			safe = rem+3 <= pow10Words[gOff&31]
+		} else {
+			if q[0] < decimalLimbBase-10 {
+				safe = true
+			} else {
+				for i := 1; i < gLimb; i++ {
+					if q[i] != decimalLimbBase-1 {
+						safe = true
+						break
+					}
+				}
+				if !safe && gOff > 0 {
+					_, rem := divPow10Word(q[gLimb], gOff)
+					safe = rem != pow10Words[gOff&31]-1
+				}
+			}
+		}
+		if !safe {
+			return 0, false
+		}
+		if guard == 4 {
+			return divBelow, true
+		}
+		return divAbove, true
+	}
+}
+
 func contextRunSum(p *contextPlan, ctx *Context, budget limits, op string) (Decimal, Conditions, error) {
 	var stack [contextSumLimbs + 1]uint64
 	fillAddSub(stack[:p.groups], &p.a, p.sa, &p.b, p.sb, p.add, p.greaterA)

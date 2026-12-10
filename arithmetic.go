@@ -12,21 +12,137 @@ import (
 // Add returns the exact sum at the minimum operand exponent, or Decimal{}
 // with a checked resource error. It uses no caller quota and never rounds.
 func (d Decimal) Add(other Decimal) (Decimal, error) {
-	result, _, err := d.addSubExact(other, exactLimbs)
-	return result, err
+	if (uint64(d.meta^other.meta)|(uint64(d.meta)>>32))|(d.words.hi|other.words.hi) == 0 {
+		d.words.lo, d.words.hi = bits.Add64(d.words.lo, other.words.lo, 0)
+		return d, nil
+	}
+	return d.addExact(other)
 }
 
 // Sub returns the exact difference at the minimum operand exponent, or
 // Decimal{} with a checked resource error. Exact zero is unsigned.
 func (d Decimal) Sub(other Decimal) (Decimal, error) {
-	result, _, err := d.addSubExact(other, exactLimbs|exactSubtract)
-	return result, err
+	if (uint64(d.meta^other.meta)|(uint64(d.meta)>>32))|(d.words.hi|other.words.hi) == 0 && d.words.lo >= other.words.lo {
+		d.words.lo -= other.words.lo
+		return d, nil
+	}
+	return d.subExact(other)
 }
 
 // Mul returns the exact product at the checked exponent sum. An out-of-int32
 // sum returns Decimal{} and ErrExponentRange, including for a zero operand.
 // Checked resource refusal returns Decimal{} and ErrInsufficientStorage.
 func (d Decimal) Mul(other Decimal) (Decimal, error) {
+	if (uint64(d.meta|other.meta)>>32)|(d.words.hi|other.words.hi) == 0 {
+		if e := int64(int32(d.meta)) + int64(int32(other.meta)); int64(int32(e)) == e {
+			d.words.hi, d.words.lo = bits.Mul64(d.words.lo, other.words.lo)
+			d.meta = signExponent(uint32(e))
+			return d, nil
+		}
+	}
+	return d.mulSlow(other)
+}
+
+//go:noinline
+func (d Decimal) addExact(other Decimal) (Decimal, error) {
+	if d.slow != nil || other.slow != nil {
+		return d.addSubLimbs(other, limits{}, "Add", false)
+	}
+	a, b := d.words, other.words
+	ae, e := d.exponent(), other.exponent()
+	sign := d.meta & decimalSignBit
+	bSign := other.meta & decimalSignBit
+	if ae > e {
+		k := uint64(int64(ae) - int64(e))
+		if a.hi != 0 || k > 19 {
+			res, _, err := d.addSubWide(other, exactLimbs)
+			return res, err
+		}
+		a.hi, a.lo = bits.Mul64(a.lo, pow10Words[k&31])
+	} else if ae < e {
+		k := uint64(int64(e) - int64(ae))
+		if b.hi != 0 || k > 19 {
+			res, _, err := d.addSubWide(other, exactLimbs)
+			return res, err
+		}
+		b.hi, b.lo = bits.Mul64(b.lo, pow10Words[k&31])
+		e = ae
+	}
+	var sum uint128
+	if sign == bSign {
+		var carry uint64
+		sum.lo, carry = bits.Add64(a.lo, b.lo, 0)
+		sum.hi, carry = bits.Add64(a.hi, b.hi, carry)
+		if carry != 0 {
+			return d.addSubLimbs(other, limits{}, "Add", false)
+		}
+	} else {
+		var borrow uint64
+		sum.lo, borrow = bits.Sub64(a.lo, b.lo, 0)
+		sum.hi, borrow = bits.Sub64(a.hi, b.hi, borrow)
+		if borrow != 0 {
+			sum.lo, borrow = bits.Sub64(0, sum.lo, 0)
+			sum.hi, _ = bits.Sub64(0, sum.hi, borrow)
+			sign = bSign
+		}
+	}
+	if sum.lo|sum.hi == 0 {
+		sign = 0
+	}
+	return Decimal{words: sum, meta: signExponent(uint32(e)) | sign}, nil
+}
+
+//go:noinline
+func (d Decimal) subExact(other Decimal) (Decimal, error) {
+	if d.slow != nil || other.slow != nil {
+		return d.addSubLimbs(other, limits{}, "Sub", true)
+	}
+	a, b := d.words, other.words
+	ae, e := d.exponent(), other.exponent()
+	sign := d.meta & decimalSignBit
+	bSign := (other.meta & decimalSignBit) ^ decimalSignBit
+	if ae > e {
+		k := uint64(int64(ae) - int64(e))
+		if a.hi != 0 || k > 19 {
+			res, _, err := d.addSubWide(other, exactLimbs|exactSubtract)
+			return res, err
+		}
+		a.hi, a.lo = bits.Mul64(a.lo, pow10Words[k&31])
+	} else if ae < e {
+		k := uint64(int64(e) - int64(ae))
+		if b.hi != 0 || k > 19 {
+			res, _, err := d.addSubWide(other, exactLimbs|exactSubtract)
+			return res, err
+		}
+		b.hi, b.lo = bits.Mul64(b.lo, pow10Words[k&31])
+		e = ae
+	}
+	var sum uint128
+	if sign == bSign {
+		var carry uint64
+		sum.lo, carry = bits.Add64(a.lo, b.lo, 0)
+		sum.hi, carry = bits.Add64(a.hi, b.hi, carry)
+		if carry != 0 {
+			return d.addSubLimbs(other, limits{}, "Sub", true)
+		}
+	} else {
+		var borrow uint64
+		sum.lo, borrow = bits.Sub64(a.lo, b.lo, 0)
+		sum.hi, borrow = bits.Sub64(a.hi, b.hi, borrow)
+		if borrow != 0 {
+			sum.lo, borrow = bits.Sub64(0, sum.lo, 0)
+			sum.hi, _ = bits.Sub64(0, sum.hi, borrow)
+			sign = bSign
+		}
+	}
+	if sum.lo|sum.hi == 0 {
+		sign = 0
+	}
+	return Decimal{words: sum, meta: signExponent(uint32(e)) | sign}, nil
+}
+
+//go:noinline
+func (d Decimal) mulSlow(other Decimal) (Decimal, error) {
 	result, _, err := d.mulExact(other, exactLimbs)
 	return result, err
 }
@@ -58,16 +174,16 @@ func (d Decimal) addSubExact(other Decimal, mode exactMode) (Decimal, bool, erro
 	}
 	if ae > e {
 		k := uint64(int64(ae) - int64(e))
-		if a.hi != 0 || k >= uint64(len(pow10Words)) {
+		if a.hi != 0 || k > 19 {
 			return d.addSubWide(other, mode)
 		}
-		a.hi, a.lo = bits.Mul64(a.lo, pow10Words[k])
+		a.hi, a.lo = bits.Mul64(a.lo, pow10Words[k&31])
 	} else if ae < e {
 		k := uint64(int64(e) - int64(ae))
-		if b.hi != 0 || k >= uint64(len(pow10Words)) {
+		if b.hi != 0 || k > 19 {
 			return d.addSubWide(other, mode)
 		}
-		b.hi, b.lo = bits.Mul64(b.lo, pow10Words[k])
+		b.hi, b.lo = bits.Mul64(b.lo, pow10Words[k&31])
 		e = ae
 	}
 	var sum uint128
@@ -94,6 +210,7 @@ func (d Decimal) addSubExact(other Decimal, mode exactMode) (Decimal, bool, erro
 	return Decimal{words: sum, meta: signExponent(uint32(e)) | sign}, true, nil
 }
 
+//go:noinline
 func (d Decimal) addSubWide(other Decimal, mode exactMode) (Decimal, bool, error) {
 	x, y := d, other
 	ok := false
@@ -112,6 +229,7 @@ func (d Decimal) addSubWide(other Decimal, mode exactMode) (Decimal, bool, error
 	return d.addSubDeclined(other, mode)
 }
 
+//go:noinline
 func (d Decimal) addSubDeclined(other Decimal, mode exactMode) (Decimal, bool, error) {
 	if mode&exactLimbs == 0 {
 		return Decimal{}, false, nil
@@ -151,6 +269,7 @@ func (d Decimal) mulExact(other Decimal, mode exactMode) (Decimal, bool, error) 
 	return Decimal{words: uint128{low, high}, meta: signExponent(uint32(e)) | sign}, true, nil
 }
 
+//go:noinline
 func (d Decimal) mulDeclined(other Decimal, mode exactMode) (Decimal, bool, error) {
 	if mode&exactLimbs == 0 {
 		return Decimal{}, false, nil
@@ -618,39 +737,47 @@ func addSubFinish(p *addSubPlan, a, b *addTerm, budget limits, op string) (Decim
 
 // shiftStream yields base-10^18 limbs of a*10^shift in ascending index order.
 type shiftStream struct {
-	limbs []uint64
-	whole uint64
-	mul   uint64 // 10^(shift%18) when shift%18 != 0; 0 otherwise
-	carry uint64
+	limbs    []uint64
+	n        uint64
+	whole    uint64
+	scale    uint64 // 10^(shift%18) when shift%18 != 0; 0 otherwise
+	div      uint64 // 10^(18 - shift%18)
+	recMul   uint64 // reciprocal multiplier for div
+	carry    uint64
+	rsh      uint8 // 18 - shift%18
+	recShift uint8 // reciprocal post-shift for div
 }
 
 func newShiftStream(v *coefficientView, shift uint64) shiftStream {
-	var mul uint64
-	if rem := shift % decimalLimbDigits; rem != 0 {
-		mul = pow10Words[rem]
+	ls := v.limbs()
+	s := shiftStream{limbs: ls, n: uint64(len(ls)), whole: shift / decimalLimbDigits}
+	if rem := int(shift % decimalLimbDigits); rem != 0 {
+		d := decimalLimbDigits - rem
+		e := pow10Reciprocals[d&31]
+		s.scale = pow10Words[rem&31]
+		s.div = pow10Words[d&31]
+		s.recMul = e.mul
+		s.rsh = uint8(d)
+		s.recShift = e.shift
 	}
-	return shiftStream{limbs: v.limbs(), whole: shift / decimalLimbDigits, mul: mul}
+	return s
 }
 
 func (s *shiftStream) next(i uint64) uint64 {
-	if i < s.whole {
-		return 0
-	}
-	idx := i - s.whole
-	if s.mul == 0 {
-		if idx < uint64(len(s.limbs)) {
-			return s.limbs[idx]
+	if idx := i - s.whole; idx < s.n {
+		x := s.limbs[idx]
+		if s.scale == 0 {
+			return x
 		}
-		return 0
+		q, _ := bits.Mul64(x>>s.rsh, s.recMul)
+		q >>= s.recShift
+		res := (x-q*s.div)*s.scale + s.carry
+		s.carry = q
+		return res
 	}
-	var lo, nextCarry uint64
-	if idx < uint64(len(s.limbs)) {
-		pHi, pLo := bits.Mul64(s.limbs[idx], s.mul)
-		nextCarry, lo = limbs.DivBase128(pHi, pLo)
-	}
-	res := lo + s.carry
-	s.carry = nextCarry
-	return res
+	c := s.carry
+	s.carry = 0
+	return c
 }
 
 func fillAddSub(out []uint64, a *coefficientView, sa uint64, b *coefficientView, sb uint64, add, greaterA bool) {
@@ -750,6 +877,10 @@ func (d Decimal) multiply(other Decimal, budget limits, op string) (Decimal, err
 }
 
 func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent int32) (Decimal, error) {
+	return d.multiplyLimbsWithScratch(other, budget, op, exponent, nil)
+}
+
+func (d Decimal) multiplyLimbsWithScratch(other Decimal, budget limits, op string, exponent int32, mulScratch []uint64) (Decimal, error) {
 	e := int64(exponent)
 	a, b := coefficientViewOf(d), coefficientViewOf(other)
 	if a.count == 0 || b.count == 0 {
@@ -790,7 +921,7 @@ func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent
 	if digits <= 38 {
 		var inline [4]uint64
 		out := inline[:count]
-		if !fillMultiply(out, &a, &b) {
+		if !fillMultiplyWithScratch(out, &a, &b, mulScratch) {
 			return arithmeticFailure(op, ErrInsufficientStorage)
 		}
 		return publishInlineArithmetic(out, int32(e), d.negative() != other.negative()), nil
@@ -801,13 +932,13 @@ func (d Decimal) multiplyLimbs(other Decimal, budget limits, op string, exponent
 	if count <= slowStackLimbs {
 		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
-		if !fillMultiply(out, &a, &b) {
+		if !fillMultiplyWithScratch(out, &a, &b, mulScratch) {
 			return arithmeticFailure(op, ErrInsufficientStorage)
 		}
 		return publishScratch(out, int32(e), d.negative() != other.negative()), nil
 	}
 	out := make([]uint64, count)
-	if !fillMultiply(out, &a, &b) {
+	if !fillMultiplyWithScratch(out, &a, &b, mulScratch) {
 		return arithmeticFailure(op, ErrInsufficientStorage)
 	}
 	return publishOwned(out, int32(e), d.negative() != other.negative()), nil

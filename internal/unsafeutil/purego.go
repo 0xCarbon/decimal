@@ -33,3 +33,8 @@ func StringBytes(s string) []byte {
 func Sizeof[T any]() uintptr {
 	return reflect.TypeFor[T]().Size()
 }
+
+// Uint64View returns nil under -tags purego so callers use their scalar path.
+func Uint64View[T any](s []T) []uint64 {
+	return nil
+}

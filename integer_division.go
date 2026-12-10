@@ -499,35 +499,15 @@ func inlineDivMod(x, y uint128) (q, r uint128) {
 }
 
 // classifyIntDiv decides q = 0, or q's digit count Q, from the exponents
-// and one comparison of the significands aligned at their leading digits.
-// It reads at most dx + dy digits and never scans an exponent gap.
+// and one limb-wise comparison of the significands aligned at their leading
+// digits. It charges at most dx + dy units and never scans an exponent gap.
 func classifyIntDiv(x, y *coefficientView, s intDivShape, c *divCount) (qZero bool, q uint64) {
 	c.add(1) // exponent metadata
 	delta := s.delta()
 	if delta < 0 {
 		return true, 1
 	}
-	cmp := 0
-	for i := range max(s.dx, s.dy) {
-		if i >= s.dy {
-			cmp = 1 // equal prefix and x is longer: x's significand is at least y's
-			break
-		}
-		var a uint32
-		if i < s.dx {
-			a = quantizeDigit(x, s.dx-1-i)
-			c.add(1)
-		}
-		b := quantizeDigit(y, s.dy-1-i)
-		c.add(1)
-		if a != b {
-			cmp = 1
-			if a < b {
-				cmp = -1
-			}
-			break
-		}
-	}
+	cmp := classifyCompareSignificands(x, s.dx, y, s.dy, c)
 	if delta == 0 {
 		return cmp < 0, 1
 	}
@@ -535,6 +515,81 @@ func classifyIntDiv(x, y *coefficientView, s intDivShape, c *divCount) (qZero bo
 		return false, uint64(delta)
 	}
 	return false, uint64(delta) + 1
+}
+
+// classifyCompareSignificands compares two nonzero coefficients aligned at
+// their leading digits (equivalently comparing x * 10^(dy-dx) against y)
+// limb-by-limb in base-10^18 instead of digit-by-digit.
+func classifyCompareSignificands(x *coefficientView, dx uint64, y *coefficientView, dy uint64, c *divCount) int {
+	if dx == dy {
+		xs, ys := x.limbs(), y.limbs()
+		for i := len(xs) - 1; i >= 0; i-- {
+			c.add(2)
+			if xs[i] != ys[i] {
+				if xs[i] < ys[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+		return 0
+	}
+	sign := 1
+	a, b, da, db := x, y, dx, dy
+	if da > db {
+		a, b, da, db, sign = y, x, dy, dx, -1
+	}
+	shift := db - da
+	whole, rem := shift/decimalLimbDigits, int(shift%decimalLimbDigits)
+	as, bs := a.limbs(), b.limbs()
+	if rem == 0 {
+		w := int(whole)
+		for i := len(bs) - 1; i >= 0; i-- {
+			var av uint64
+			if i >= w {
+				av = as[i-w]
+				c.add(1)
+			}
+			bv := bs[i]
+			c.add(1)
+			if av != bv {
+				if av < bv {
+					return -sign
+				}
+				return sign
+			}
+		}
+		return 0
+	}
+	mul := pow10Words[rem&31]
+	idx := len(bs) - 1 - int(whole)
+	var loCarry uint64
+	if idx < len(as) {
+		pHi, pLo := bits.Mul64(as[idx], mul)
+		_, loCarry = limbs.DivBase128(pHi, pLo)
+	}
+	for i := len(bs) - 1; i >= 0; i-- {
+		av := loCarry
+		idx--
+		if idx >= 0 {
+			pHi, pLo := bits.Mul64(as[idx], mul)
+			hi, lo := limbs.DivBase128(pHi, pLo)
+			loCarry = lo
+			av += hi
+			c.add(1)
+		} else {
+			loCarry = 0
+		}
+		bv := bs[i]
+		c.add(1)
+		if av != bv {
+			if av < bv {
+				return -sign
+			}
+			return sign
+		}
+	}
+	return 0
 }
 
 // intDivEmit names how a result's coefficient is produced after the caps.
@@ -899,7 +954,263 @@ func emitSplit(out []uint64, x *coefficientView, j uint64, high []uint64, comple
 	}
 }
 
+// mod64Recip holds precomputed Möller–Granlund 2-by-1 reciprocal constants
+// for fast division-free modular multiplication mod m (m >= 2).
+type mod64Recip struct {
+	m, norm, inv uint64
+	lz           uint
+}
+
+func newMod64Recip(m uint64) mod64Recip {
+	lz := uint(bits.LeadingZeros64(m))
+	norm := m << lz
+	inv, _ := bits.Div64(^norm, ^uint64(0), norm)
+	return mod64Recip{m: m, norm: norm, inv: inv, lz: lz}
+}
+
+func (r mod64Recip) reduce128(hi, lo uint64) uint64 {
+	if hi == 0 {
+		if lo < r.m {
+			return lo
+		}
+		_, rem := divPow10Step(lo>>(64-r.lz), lo<<r.lz, r.norm, r.inv)
+		return rem >> r.lz
+	}
+	// First reduce hi mod m if needed so u1 < norm.
+	if hi >= r.m {
+		if r.lz == 0 {
+			hi -= r.m
+		} else {
+			_, rem := divPow10Step(hi>>(64-r.lz), hi<<r.lz, r.norm, r.inv)
+			hi = rem >> r.lz
+		}
+	}
+	var u1, u0 uint64
+	if r.lz == 0 {
+		u1, u0 = hi, lo
+	} else {
+		u1 = hi<<r.lz | lo>>(64-r.lz)
+		u0 = lo << r.lz
+	}
+	_, rem := divPow10Step(u1, u0, r.norm, r.inv)
+	return rem >> r.lz
+}
+
+func (r mod64Recip) mulMod(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return r.reduce128(hi, lo)
+}
+
+func (r mod64Recip) pow10Mod(k uint64) uint64 {
+	res := uint64(1)
+	if r.m == 1 {
+		return 0
+	}
+	base := uint64(10) % r.m
+	for k > 0 {
+		if k&1 != 0 {
+			res = r.mulMod(res, base)
+		}
+		k >>= 1
+		if k != 0 {
+			base = r.mulMod(base, base)
+		}
+	}
+	return res
+}
+
+// mod128Reduce computes w mod m for 256-bit w and 128-bit m (m.hi != 0)
+// using normalized 3-by-2 schoolbook reduction.
+func mod128Reduce(w wide256, m uint128) uint128 {
+	s := uint(bits.LeadingZeros64(m.hi))
+	var mNorm uint128
+	if s == 0 {
+		mNorm = m
+	} else {
+		mNorm = uint128{lo: m.lo << s, hi: m.hi<<s | m.lo>>(64-s)}
+	}
+	inv, _ := bits.Div64(^mNorm.hi, ^uint64(0), mNorm.hi)
+	// Shift w left by s into 5 words u[0..4].
+	var u [5]uint64
+	if s == 0 {
+		u[0], u[1], u[2], u[3] = w[0], w[1], w[2], w[3]
+	} else {
+		u[0] = w[0] << s
+		u[1] = w[1]<<s | w[0]>>(64-s)
+		u[2] = w[2]<<s | w[1]>>(64-s)
+		u[3] = w[3]<<s | w[2]>>(64-s)
+		u[4] = w[3] >> (64 - s)
+	}
+	// Reduce from top word down: 3 steps (i = 2, 1, 0).
+	for i := 2; i >= 0; i-- {
+		u2, u1, u0 := u[i+2], u[i+1], u[i]
+		if u2 == 0 && (u1 < mNorm.hi || u1 == mNorm.hi && u0 < mNorm.lo) {
+			continue
+		}
+		var q uint64
+		if u2 >= mNorm.hi {
+			q = ^uint64(0)
+		} else {
+			q, _ = divPow10Step(u2, u1, mNorm.hi, inv)
+		}
+		// Compute q * mNorm (3 words: p2, p1, p0).
+		p1a, p0 := bits.Mul64(q, mNorm.lo)
+		p2, p1b := bits.Mul64(q, mNorm.hi)
+		p1, carry := bits.Add64(p1a, p1b, 0)
+		p2 += carry
+		// Subtract p from (u2, u1, u0); add back mNorm at most twice if underflow.
+		var b uint64
+		u0, b = bits.Sub64(u0, p0, 0)
+		u1, b = bits.Sub64(u1, p1, b)
+		u2, b = bits.Sub64(u2, p2, b)
+		for b != 0 {
+			var c uint64
+			u0, c = bits.Add64(u0, mNorm.lo, 0)
+			u1, c = bits.Add64(u1, mNorm.hi, c)
+			u2, c = bits.Add64(u2, 0, c)
+			b -= c
+		}
+		for u2 != 0 || u1 > mNorm.hi || (u1 == mNorm.hi && u0 >= mNorm.lo) {
+			var b2 uint64
+			u0, b2 = bits.Sub64(u0, mNorm.lo, 0)
+			u1, b2 = bits.Sub64(u1, mNorm.hi, b2)
+			u2 -= b2
+		}
+		u[i], u[i+1], u[i+2] = u0, u1, u2
+	}
+	if s == 0 {
+		return uint128{lo: u[0], hi: u[1]}
+	}
+	return uint128{lo: u[0]>>s | u[1]<<(64-s), hi: u[1] >> s}
+}
+
+func mulMod128(a, b, m uint128) uint128 {
+	return mod128Reduce(mulWide(a, b), m)
+}
+
+func pow10Mod128(k uint64, m uint128) uint128 {
+	res := uint128{lo: 1}
+	base := uint128{lo: 10}
+	for k > 0 {
+		if k&1 != 0 {
+			res = mulMod128(res, base, m)
+		}
+		k >>= 1
+		if k != 0 {
+			base = mod128Reduce(sqrWide(base), m)
+		}
+	}
+	return res
+}
+
+// modularResult64 computes modularResult in 64-bit registers using
+// Möller–Granlund reciprocal reduction when 2*Cy < 2^64.
+func modularResult64(arena []uint64, op intDivOp, x *coefficientView, cy uint64, k uint64, xNeg bool, c *divCount) intDivResult {
+	m := cy * 2
+	rec := newMod64Recip(m)
+	baseMod := decimalLimbBase % m
+	var acc uint64
+	for i := x.count - 1; i >= 0; i-- {
+		if acc != 0 {
+			acc = rec.mulMod(acc, baseMod)
+		}
+		xi := x.limb(i)
+		if xi >= m {
+			xi %= m
+		}
+		acc += xi
+		if acc >= m {
+			acc -= m
+		}
+	}
+	pw := rec.pow10Mod(k)
+	z := rec.mulMod(acc, pw)
+	c.add(uint64(x.count) + uint64(bits.Len64(k)) + 2)
+	odd := z >= cy
+	r := z
+	if odd {
+		r -= cy
+	}
+	if op == intDivRemNear && r != 0 {
+		rest := cy - r
+		if r > rest || (r == rest && odd) {
+			r = rest
+			xNeg = !xNeg
+		}
+	}
+	if r == 0 {
+		return intDivResult{n: 1, zero: true}
+	}
+	if r < decimalLimbBase {
+		arena[0] = r
+		return remainderLimbs(arena[:1], xNeg)
+	}
+	q, rem := divPow10Word(r, decimalLimbDigits)
+	arena[0], arena[1] = rem, q
+	return remainderLimbs(arena[:2], xNeg)
+}
+
+// modularResult128 computes modularResult in 128-bit registers when
+// 2^64 <= 2*Cy < 2^128 (covers all Decimal128 / <=38-digit divisors).
+func modularResult128(arena []uint64, op intDivOp, x *coefficientView, y uint128, k uint64, xNeg bool, c *divCount) intDivResult {
+	m := uint128{lo: y.lo << 1, hi: y.hi<<1 | y.lo>>63}
+	baseMod := uint128{lo: decimalLimbBase} // < 2^60 < m
+	var acc uint128
+	for i := x.count - 1; i >= 0; i-- {
+		if acc.lo|acc.hi != 0 {
+			acc = mulMod128(acc, baseMod, m)
+		}
+		var carry uint64
+		acc.lo, carry = bits.Add64(acc.lo, x.limb(i), 0)
+		acc.hi += carry
+		if inlineCompare(acc, m) >= 0 {
+			var b uint64
+			acc.lo, b = bits.Sub64(acc.lo, m.lo, 0)
+			acc.hi -= m.hi + b
+		}
+	}
+	pw := pow10Mod128(k, m)
+	z := mulMod128(acc, pw, m)
+	c.add(uint64(x.count) + uint64(bits.Len64(k)) + 4)
+	odd := inlineCompare(z, y) >= 0
+	r := z
+	if odd {
+		var b uint64
+		r.lo, b = bits.Sub64(z.lo, y.lo, 0)
+		r.hi = z.hi - y.hi - b
+	}
+	if op == intDivRemNear && (r.lo|r.hi != 0) {
+		var rest uint128
+		var b uint64
+		rest.lo, b = bits.Sub64(y.lo, r.lo, 0)
+		rest.hi = y.hi - r.hi - b
+		if cmp := inlineCompare(r, rest); cmp > 0 || (cmp == 0 && odd) {
+			r = rest
+			xNeg = !xNeg
+		}
+	}
+	if r.lo|r.hi == 0 {
+		return intDivResult{n: 1, zero: true}
+	}
+	var buf [3]uint64
+	n := wordLimbs(&buf, r.hi, r.lo)
+	copy(arena[:n], buf[:n])
+	return remainderLimbs(arena[:n], xNeg)
+}
+
 func modularResult(arena []uint64, op intDivOp, x, y *coefficientView, s intDivShape, xNeg bool, c *divCount) intDivResult {
+	// Fast 64-bit and 128-bit modular exponentiation paths before multi-limb Knuth-D.
+	if y.count == 1 && y.limb(0) < 1<<63 {
+		return modularResult64(arena, op, x, y.limb(0), uint64(s.k()), xNeg, c)
+	}
+	if y.count <= 3 {
+		if yDec, ok := publishInline(y.limbs(), 0, false); ok && yDec.words.hi < 1<<63 {
+			if yDec.words.hi == 0 && yDec.words.lo < 1<<63 {
+				return modularResult64(arena, op, x, yDec.words.lo, uint64(s.k()), xNeg, c)
+			}
+			return modularResult128(arena, op, x, yDec.words, uint64(s.k()), xNeg, c)
+		}
+	}
 	np := int(digitLimbs(s.dy + 1))
 	ms, acc, pw := arena[:np], arena[np:2*np], arena[2*np:3*np]
 	tt := arena[3*np : 5*np+1]

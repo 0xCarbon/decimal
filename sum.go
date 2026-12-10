@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/simd"
+	"github.com/0xCarbon/decimal/internal/unsafeutil"
 )
 
 // Sum returns the exact sum of values: the fold of Add, at the smallest operand
@@ -171,6 +173,16 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 	if v0.slow != nil {
 		return Decimal{}, false
 	}
+	// Same-scale SIMD fast path: reinterpret []Decimal as 4-word [slow, lo, hi, meta]
+	// quads on 64-bit !purego targets without allocating.
+	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 &&
+		v0.words.hi == 0 && values[1].exponent() == v0.exponent() {
+		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
+			if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, v0.exponent(), neg), true
+			}
+		}
+	}
 	emin := v0.exponent()
 	emax := emin
 	var a0, a1, a2, a3 uint64
@@ -185,7 +197,7 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 				return Decimal{}, false
 			}
 			if a0|a1|a2|a3 != 0 {
-				m := pow10Words[emin-e]
+				m := pow10Words[(emin-e)&31]
 				var h0, h1, h2, c uint64
 				h0, a0 = bits.Mul64(a0, m)
 				h1, a1 = bits.Mul64(a1, m)
@@ -201,7 +213,7 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 				return Decimal{}, false
 			}
 		}
-		scale := pow10Words[e-emin]
+		scale := pow10Words[(e-emin)&31]
 		t1, t0 := bits.Mul64(v.words.lo, scale)
 		var t2 uint64
 		if v.words.hi != 0 {
@@ -254,10 +266,25 @@ func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
 // 2^128·10^19 < 2^192, so fewer than 2^63 of them stay inside (-2^255, 2^255).
 // It returns exactly what sumLimbs returns (TestSumInlineMatchesLimbs).
 func sumInline(values []Decimal, emin int32) Decimal {
+	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 &&
+		values[0].slow == nil && values[0].words.hi == 0 && values[1].exponent() == values[0].exponent() {
+		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
+			if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, values[0].exponent(), neg)
+			}
+		}
+	}
+	if !unsafeutil.PureGo && len(values) >= 16 &&
+		values[0].words.hi == 0 && values[0].words.lo <= 0xFFFF_FFFF && !values[0].negative() &&
+		int64(values[0].exponent())-int64(emin) <= 9 {
+		if res, ok := sumInlineMixedUint32SIMD(values, emin); ok {
+			return res
+		}
+	}
 	var a0, a1, a2, a3 uint64
 	for i := range values {
 		v := values[i]
-		scale := pow10Words[v.exponent()-emin]
+		scale := pow10Words[(v.exponent()-emin)&31]
 		t1, t0 := bits.Mul64(v.words.lo, scale)
 		var t2 uint64
 		if v.words.hi != 0 {
@@ -277,6 +304,33 @@ func sumInline(values []Decimal, emin int32) Decimal {
 	return finishSumWide(a0, a1, a2, a3, emin)
 }
 
+// sumInlineMixedUint32SIMD accelerates mixed-scale Sum via simd.ScaleAccumUint32
+// when all coefficients fit uint32, are non-negative, and lie within 9 exponent
+// places of emin.
+//
+//go:noinline
+func sumInlineMixedUint32SIMD(values []Decimal, emin int32) (Decimal, bool) {
+	var coeffs, scales [64]uint32
+	var accHi, accLo uint64
+	for off := 0; off < len(values); off += len(coeffs) {
+		n := min(len(values)-off, len(coeffs))
+		for j := range n {
+			v := values[off+j]
+			d := int64(v.exponent()) - int64(emin)
+			if v.words.hi != 0 || v.words.lo > 0xFFFF_FFFF || v.negative() || d < 0 || d > 9 {
+				return Decimal{}, false
+			}
+			coeffs[j] = uint32(v.words.lo)
+			scales[j] = uint32(pow10Words[d&31])
+		}
+		hi, lo := simd.ScaleAccumUint32(coeffs[:n], scales[:n])
+		var c uint64
+		accLo, c = bits.Add64(accLo, lo, 0)
+		accHi += hi + c
+	}
+	return inlineDecimal(uint128{lo: accLo, hi: accHi}, emin, false), true
+}
+
 // sumAccumulateShifted adds v*10^offset into normalized base-10^18 slice acc
 // in place, maintaining acc[i] < decimalLimbBase. Returns any carry past len(acc).
 func sumAccumulateShifted(acc []uint64, v *coefficientView, offset uint64) uint64 {
@@ -294,7 +348,7 @@ func sumAccumulateShifted(acc []uint64, v *coefficientView, offset uint64) uint6
 			acc[q+j] = s
 		}
 	} else {
-		scale := pow10Words[r]
+		scale := pow10Words[r&31]
 		var prevHi uint64
 		for j := range v.count {
 			pHi, pLo := bits.Mul64(v.limb(j), scale)

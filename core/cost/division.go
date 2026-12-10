@@ -7,7 +7,42 @@ import (
 	"math/bits"
 
 	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/limbs"
 )
+
+func divBZScratchBytes(t *costTally, un, vn uint64) uint64 {
+	if vn < 24 || un < vn+12 || un > math.MaxInt/8 || vn > math.MaxInt/8 {
+		return 0
+	}
+	need := uint64(limbs.DivModScratch(int(un), int(vn)))
+	if need <= limbsStackScratch {
+		return 0
+	}
+	return allocBound(t, t.mul(8, need))
+}
+
+func sqrtRemScratchBytes(t *costTally, tn uint64) uint64 {
+	if tn <= 2 || tn > math.MaxInt/8 {
+		return 0
+	}
+	need := uint64(limbs.SqrtRemScratch(int(tn)))
+	if need <= limbsStackScratch {
+		return 0
+	}
+	return allocBound(t, t.mul(8, need))
+}
+
+func powMulScratchBytes(t *costTally, maxLimbs, baseLimbs uint64) uint64 {
+	half := maxLimbs / 2
+	if half <= 180 || maxLimbs > math.MaxInt/8 || baseLimbs > math.MaxInt/8 {
+		return 0
+	}
+	need := uint64(max(limbs.SqrScratch(int(half)), limbs.MulScratch(int(maxLimbs), int(baseLimbs))))
+	if need <= limbsStackScratch {
+		return 0
+	}
+	return allocBound(t, t.mul(8, need))
+}
 
 type divPath uint8
 
@@ -177,8 +212,13 @@ func divEstimateWithProbe(dx, dy uint64, ideal, target int64, admitDigits, nmax 
 		if trial, _, ok := s.exactProbe(p, target); ok {
 			probeTotal := s.scratchTotal(trial)
 			probeAdmitted = divAdmitted(probeTotal, s.probeResultDigits(trial, ctx))
-			if probeAdmitted && probeTotal > divStackLimbs {
-				probeHeap = allocBound(&t2, t2.mul(8, probeTotal))
+			if probeAdmitted {
+				if probeTotal > divStackLimbs {
+					probeHeap = allocBound(&t2, t2.mul(8, probeTotal))
+				}
+				if trial.path == divDivide {
+					probeHeap = t2.add(probeHeap, divBZScratchBytes(&t2, digitLimbs(trial.dn), digitLimbs(dy)))
+				}
 			}
 		}
 	}
@@ -192,6 +232,9 @@ func divEstimateWithProbe(dx, dy uint64, ideal, target int64, admitDigits, nmax 
 	var heap uint64
 	if total > divStackLimbs {
 		heap = allocBound(&t2, t2.mul(8, total))
+	}
+	if p.path == divDivide {
+		heap = t2.add(heap, divBZScratchBytes(&t2, digitLimbs(p.dn), digitLimbs(dy)))
 	}
 	count := digitLimbs(nmax)
 	heap = t2.add(probeHeap, heap, publishBytes(&t2, nmax, count))
@@ -583,6 +626,7 @@ func sqrtEstimate(work, s, r, n, admit uint64) (Cost, error) {
 	if total > sqrtStackLimbs {
 		heap = allocBound(&t, t.mul(8, total))
 	}
+	heap = t.add(heap, sqrtRemScratchBytes(&t, digitLimbs(s)))
 	if !limbCountOK(n) {
 		return estimateError(ErrInsufficientStorage)
 	}
@@ -927,7 +971,7 @@ func estimatePowExact(x Shape, n int32) (Cost, error) {
 			return estimateError(ErrInsufficientStorage)
 		}
 		heap := powScratchBytes(&t, total)
-		heap = t.add(heap, publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
+		heap = t.add(heap, powMulScratchBytes(&t, plan.limbs+1, digitLimbs(d)), publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
 		return finishCost(&t, Cost{WorkUnits: t.add(plan.charge, tariffTiles(d)), Digits: plan.hi, HeapBytes: heap})
 	}
 	var worst Cost
@@ -944,7 +988,7 @@ func estimatePowExact(x Shape, n int32) (Cost, error) {
 		if !ok1 || !ok2 || !plan.ok || t.overflow || !divAdmitted(total, plan.hi) || !divAdmitted(copyLimbs, 0) {
 			return estimateError(ErrInsufficientStorage)
 		}
-		heap := t.add(powScratchBytes(&t, copyLimbs), powScratchBytes(&t, total), publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
+		heap := t.add(powScratchBytes(&t, copyLimbs), powScratchBytes(&t, total), powMulScratchBytes(&t, plan.limbs+1, 1), publishBytes(&t, plan.hi, digitLimbs(plan.hi)))
 		worst = worst.Max(Cost{WorkUnits: t.add(tariffTiles(d), test, plan.charge), Digits: plan.hi, HeapBytes: heap})
 	}
 	return finishCost(&t, worst)
@@ -1006,19 +1050,23 @@ func EstimatePow(x Shape, n int32, ctx arith.ContextSpec) (Cost, error) {
 		division := t.add(num, den, quot)
 		k := t.add(t.mul(plan.hi, 3322), 999) / 1000
 		probeSource := divSource{dx: 1, dy: plan.hi}
-		var probe uint64
+		var probe, probeBZ uint64
 		if k <= math.MaxInt64 {
 			probePlan := probeSource.plan(-int64(k))
 			if probePlan.ok {
 				probe = probeSource.scratchTotal(probePlan)
+				if probePlan.path == divDivide {
+					probeBZ = divBZScratchBytes(&t, digitLimbs(probePlan.dn), digitLimbs(plan.hi))
+				}
 			}
 		}
-		heap = t.add(heap, powScratchBytes(&t, power), divScratchCost(&t, division), divScratchCost(&t, probe))
+		divBZ := divBZScratchBytes(&t, digitLimbs(t.add(plan.hi, p, 1)), digitLimbs(plan.hi))
+		heap = t.add(heap, powScratchBytes(&t, power), powMulScratchBytes(&t, plan.limbs+1, digitLimbs(d)), divScratchCost(&t, division), divBZ, divScratchCost(&t, probe), probeBZ)
 	} else {
 		if !divAdmitted(limbs, p+1) {
 			return estimateError(ErrInsufficientStorage)
 		}
-		heap = t.add(heap, powScratchBytes(&t, limbs))
+		heap = t.add(heap, powScratchBytes(&t, limbs), powMulScratchBytes(&t, plan.limbs+1, digitLimbs(d)))
 	}
 	heap = t.add(heap, publishBytes(&t, p, digitLimbs(p)))
 	work, ok := contextFinalCharge(work, p)

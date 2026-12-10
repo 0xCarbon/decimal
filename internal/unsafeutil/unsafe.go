@@ -32,3 +32,18 @@ func Sizeof[T any]() uintptr {
 	var zero T
 	return unsafe.Sizeof(zero)
 }
+
+// Uint64View reinterprets a contiguous slice s of fixed-size elements whose
+// element size is a positive multiple of 8 bytes as a []uint64 without
+// allocating. Callers must not mutate pointer fields through the returned view.
+func Uint64View[T any](s []T) []uint64 {
+	if len(s) == 0 {
+		return nil
+	}
+	var zero T
+	sz := unsafe.Sizeof(zero)
+	if sz == 0 || sz%8 != 0 {
+		return nil
+	}
+	return unsafe.Slice((*uint64)(unsafe.Pointer(&s[0])), len(s)*int(sz/8))
+}

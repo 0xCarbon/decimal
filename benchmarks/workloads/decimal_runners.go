@@ -612,6 +612,44 @@ func BenchDecimalF5MapKey(b *testing.B) {
 			}
 		}
 	})
+
+	b.Run("decimal/key1024", func(b *testing.B) {
+		m := make(map[decimal.Key]int, len(pairs))
+		got := make([]string, len(pairs))
+		want := make([]string, len(pairs))
+		for i, value := range values {
+			m[value.Key()] = i
+		}
+		for i, value := range cohorts {
+			result, ok := m[value.Key()]
+			if !ok {
+				b.Fatalf("F5 Key cohort %d not found during accuracy setup", i)
+			}
+			got[i], want[i] = strconv.Itoa(result), strconv.Itoa(i)
+			delete(m, value.Key())
+		}
+		if len(m) != 0 {
+			b.Fatalf("F5 Key map retained %d entries after accuracy setup", len(m))
+		}
+		RequireMatchedAccuracy(b, "F5MapKey/key1024", got, want)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			for i, value := range values {
+				m[value.Key()] = i
+			}
+			for i, value := range cohorts {
+				k := value.Key()
+				if result, ok := m[k]; !ok || result != i {
+					b.Fatalf("F5 Key %d mismatch: got %d, present %v", i, result, ok)
+				}
+				delete(m, k)
+			}
+			if len(m) != 0 {
+				b.Fatalf("F5 Key map retained %d entries", len(m))
+			}
+		}
+	})
 }
 
 // ------------------------------------------------------------------ F6 TightArith

@@ -2,7 +2,12 @@
 
 package decimal
 
-import "math/big"
+import (
+	"math"
+	"math/big"
+
+	"github.com/0xCarbon/decimal/core/limbs"
+)
 
 // Session is a goroutine-local decimal evaluation session derived from a
 // Context. It accumulates sticky GDA Conditions across a chain of operations,
@@ -84,10 +89,35 @@ func (s *Session) Sub(x, y Decimal) Decimal {
 	return s.record(s.ctx.Sub(x, y))
 }
 
+func (s *Session) ensureWideScratch(n int) []uint64 {
+	if cap(s.wideScratch) < n {
+		s.wideScratch = make([]uint64, n)
+	}
+	return s.wideScratch[:n]
+}
+
 // Mul returns x * y under the session's Context, or Decimal{} if s.Err() != nil.
 func (s *Session) Mul(x, y Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
+	}
+	if s.ctx.precision == 0 && x.slow != nil && y.slow != nil {
+		e := int64(x.exponent()) + int64(y.exponent())
+		if e >= math.MinInt32 && e <= math.MaxInt32 {
+			na, nb := len(x.slowLimbs()), len(y.slowLimbs())
+			var need int
+			if na == nb && &x.slowLimbs()[0] == &y.slowLimbs()[0] {
+				need = limbs.SqrScratch(na)
+			} else {
+				need = limbs.MulScratch(na, nb)
+			}
+			var scratch []uint64
+			if need > 512 {
+				scratch = s.ensureWideScratch(need)
+			}
+			res, err := x.multiplyLimbsWithScratch(y, s.ctx.limits(), "Context.Mul", int32(e), scratch)
+			return s.record(res, 0, err)
+		}
 	}
 	return s.record(s.ctx.Mul(x, y))
 }

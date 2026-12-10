@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
@@ -2390,7 +2391,11 @@ func TestEstimatePowBound(t *testing.T) {
 	checkArithmeticEstimate(t, "2^5000 ^-2", est, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(big2, -2); return err })
 	_, digits5, limbs5 := powTestReciprocalPlan(1506, 2)
 	var tally tariff.Tally
-	if want := heapOf(digitLimbs(1506)) + heapOf(2*(limbs5+1)) + publishBytes(&tally, digits5, digitLimbs(digits5)); est.HeapBytes != want {
+	var mulScratch uint64
+	if need := uint64(limbs.SqrScratch(int((limbs5 + 1) / 2))); need > 512 {
+		mulScratch = tariff.AllocBound(&tally, 8*need)
+	}
+	if want := heapOf(digitLimbs(1506)) + heapOf(2*(limbs5+1)) + mulScratch + publishBytes(&tally, digits5, digitLimbs(digits5)); est.HeapBytes != want {
 		t.Fatalf("EstimatePow(2^5000, -2) heap %d, closed form %d", est.HeapBytes, want)
 	}
 	zeroed := MustParse(strings.Repeat("9", 1500) + "0")

@@ -732,6 +732,7 @@ func init() {
 	}
 	for _, lib := range []string{"shopspring", "apd", "ericlagergren", "govalues"} {
 		excluded("F5MapKey", lib, "hasher1024", "no hashing recipe (the variant times Decimal's Hasher)")
+		excluded("F5MapKey", lib, "key1024", "no comparable key type (the variant times Decimal.Key)")
 	}
 }
 

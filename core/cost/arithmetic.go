@@ -7,7 +7,21 @@ import (
 	"math/bits"
 
 	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/limbs"
 )
+
+const limbsStackScratch = 512 // 4 KB stack cap in core/limbs
+
+func mulScratchBytes(t *costTally, na, nb uint64) uint64 {
+	if na > math.MaxInt/8 || nb > math.MaxInt/8 {
+		return 0
+	}
+	need := uint64(limbs.MulScratch(int(na), int(nb)))
+	if need <= limbsStackScratch {
+		return 0
+	}
+	return allocBound(t, t.mul(8, need))
+}
 
 type reduceSpan struct {
 	lo, hi   uint64
@@ -265,7 +279,8 @@ func estimateMulWork(x, y Shape) (Cost, error) {
 	if !physicalLimbCountOK(count) {
 		return estimateError(ErrInsufficientStorage)
 	}
-	return finishCost(&t, Cost{WorkUnits: work, Digits: digits, HeapBytes: publishBytes(&t, digits, count)})
+	heap := t.add(publishBytes(&t, digits, count), mulScratchBytes(&t, digitLimbs(dx), digitLimbs(dy)))
+	return finishCost(&t, Cost{WorkUnits: work, Digits: digits, HeapBytes: heap})
 }
 
 // EstimateMul bounds multiplication under ctx (precision 0 is exact Mul).
@@ -305,6 +320,7 @@ func fmaEstimateProduct(t *costTally, x, y Shape) (digits, pre, heap uint64, ok 
 	if count > fmaStackLimbs {
 		heap = allocBound(t, t.mul(8, count))
 	}
+	heap = t.add(heap, mulScratchBytes(t, digitLimbs(x.Digits), digitLimbs(y.Digits)))
 	return digits, pre, heap, true
 }
 
@@ -495,7 +511,7 @@ func EstimateRoundToMultiple(x, m Shape) (Cost, error) {
 		return estimateError(ErrInsufficientStorage)
 	}
 	count := digitLimbs(digits)
-	heap := t.add(quotient.HeapBytes, publishBytes(&t, digits, count))
+	heap := t.add(quotient.HeapBytes, publishBytes(&t, digits, count), mulScratchBytes(&t, digitLimbs(quotient.Digits), digitLimbs(m.Digits)))
 	return finishCost(&t, Cost{WorkUnits: work, Digits: digits, HeapBytes: heap})
 }
 

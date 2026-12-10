@@ -443,9 +443,26 @@ func fromBigIntOnTarget(value *big.Int, budget Budget, op string, target bigIntT
 // out, sized by the proved envelope, and returns the count used; false
 // reports an internal invariant breach.
 func bigIntFill(out []uint64, words []big.Word, n uint64) (int, bool) {
-	used := 0
 	if bits.UintSize == 64 {
 		wordCount := int(1 + (n-1)/64)
+		if wordCount > 32 {
+			var wStack [512]uint64
+			var w64 []uint64
+			if wordCount <= len(wStack) {
+				w64 = wStack[:wordCount]
+			} else {
+				w64 = make([]uint64, wordCount)
+			}
+			for i := range wordCount {
+				w64[i] = uint64(words[i])
+			}
+			res := limbs.FromWords64(out, w64)
+			if len(res) == 0 || res[len(res)-1] == 0 {
+				return 0, false
+			}
+			return len(res), true
+		}
+		used := 0
 		for wi := wordCount - 1; wi >= 0; wi-- {
 			carry := uint64(words[wi])
 			for j := range used {
@@ -463,25 +480,52 @@ func bigIntFill(out []uint64, words []big.Word, n uint64) (int, bool) {
 				used++
 			}
 		}
-	} else {
-		chunks := 1 + (n-1)/32
-		for chunkIndex := chunks; chunkIndex > 0; chunkIndex-- {
-			carry := uint64(words[int(chunkIndex-1)])
-			for j := range used {
-				p := out[j]
-				q, rem := limbs.DivBase128(p>>32, p<<32|carry)
-				out[j] = rem
-				carry = q
+		if used == 0 || out[used-1] == 0 { // internal invariant
+			return 0, false
+		}
+		return used, true
+	}
+	chunks := int(1 + (n-1)/32)
+	n64 := (chunks + 1) / 2
+	if n64 > 32 {
+		var wStack [512]uint64
+		var w64 []uint64
+		if n64 <= len(wStack) {
+			w64 = wStack[:n64]
+		} else {
+			w64 = make([]uint64, n64)
+		}
+		for i := range n64 {
+			lo := uint64(words[2*i])
+			var hi uint64
+			if 2*i+1 < chunks {
+				hi = uint64(words[2*i+1])
 			}
-			for carry != 0 {
-				if used == len(out) {
-					return 0, false
-				}
-				q := carry / decimalLimbBase
-				out[used] = carry - q*decimalLimbBase
-				carry = q
-				used++
+			w64[i] = lo | hi<<32
+		}
+		res := limbs.FromWords64(out, w64)
+		if len(res) == 0 || res[len(res)-1] == 0 {
+			return 0, false
+		}
+		return len(res), true
+	}
+	used := 0
+	for chunkIndex := chunks; chunkIndex > 0; chunkIndex-- {
+		carry := uint64(words[chunkIndex-1])
+		for j := range used {
+			p := out[j]
+			q, rem := limbs.DivBase128(p>>32, p<<32|carry)
+			out[j] = rem
+			carry = q
+		}
+		for carry != 0 {
+			if used == len(out) {
+				return 0, false
 			}
+			q := carry / decimalLimbBase
+			out[used] = carry - q*decimalLimbBase
+			carry = q
+			used++
 		}
 	}
 	if used == 0 || out[used-1] == 0 { // internal invariant
@@ -783,9 +827,48 @@ func (d Decimal) bigIntGeneral(z *big.Int, budget Budget, op string) (*big.Int, 
 		return appendGroup(halfBase, uint(lo))
 	}
 	if drop == 0 {
-		for i := v.count - 1; i >= 0; i-- {
-			if !appendLimb18(v.limb(i)) {
-				return refuse(ErrInsufficientStorage)
+		if v.count > 32 {
+			n64 := limbs.LimbsToWords64Len(v.count)
+			var wStack [512]uint64
+			var wBuf []uint64
+			if n64 <= len(wStack) {
+				wBuf = wStack[:n64]
+			} else {
+				wBuf = make([]uint64, n64)
+			}
+			w64 := limbs.ToWords64(wBuf, v.limbs())
+			if bits.UintSize == 64 {
+				if len(w64) > len(words) {
+					return refuse(ErrInsufficientStorage)
+				}
+				for i, w := range w64 {
+					words[i] = big.Word(w)
+				}
+				used = len(w64)
+			} else {
+				for _, w := range w64 {
+					if used >= len(words) {
+						return refuse(ErrInsufficientStorage)
+					}
+					words[used] = big.Word(uint32(w))
+					used++
+					if hi := uint32(w >> 32); hi != 0 || used < len(words) {
+						if used >= len(words) {
+							return refuse(ErrInsufficientStorage)
+						}
+						words[used] = big.Word(hi)
+						used++
+					}
+				}
+				for used > 0 && words[used-1] == 0 {
+					used--
+				}
+			}
+		} else {
+			for i := v.count - 1; i >= 0; i-- {
+				if !appendLimb18(v.limb(i)) {
+					return refuse(ErrInsufficientStorage)
+				}
 			}
 		}
 		if bits.UintSize == 64 {

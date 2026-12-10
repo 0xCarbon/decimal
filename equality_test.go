@@ -155,10 +155,10 @@ func TestHasherCanonicalEncodingAndBands(t *testing.T) {
 		preimage []byte
 	}{
 		{"0.00", []byte{0}},
-		{"1.00", expectedHashPreimage(1, 0, 1)},
-		{"-1.00", expectedHashPreimage(2, 0, 1)},
-		{"100000E+2147483647", expectedHashPreimage(1, math.MaxInt32, 100000)},
-		{"1000000E+2147483646", expectedHashPreimage(1, math.MaxInt32, 100000)},
+		{"1.00", expectedHashPreimage(3, 0, 1)},
+		{"-1.00", expectedHashPreimage(4, 0, 1)},
+		{"100000E+2147483647", expectedHashPreimage(3, math.MaxInt32, 100000)},
+		{"1000000E+2147483646", expectedHashPreimage(3, math.MaxInt32, 100000)},
 	} {
 		var got, want maphash.Hash
 		got.SetSeed(seed)
@@ -457,6 +457,28 @@ func oracleHashPreimage(t *testing.T, coefficient *big.Int, exponent int32, nega
 	if coefficient.Sign() == 0 {
 		return []byte{0}
 	}
+	// Inline magnitudes (< 2^128) use the zero-division raw binary encoding.
+	if coefficient.BitLen() <= 64 {
+		tag := byte(3)
+		if negative {
+			tag = 4
+		}
+		return expectedHashPreimage(tag, exponent, coefficient.Uint64())
+	}
+	if coefficient.BitLen() <= 128 {
+		tag := byte(5)
+		if negative {
+			tag = 6
+		}
+		lo := coefficient.Uint64()
+		hi := new(big.Int).Rsh(coefficient, 64).Uint64()
+		var b [21]byte
+		b[0] = tag
+		binary.BigEndian.PutUint32(b[1:5], uint32(exponent))
+		binary.LittleEndian.PutUint64(b[5:13], lo)
+		binary.LittleEndian.PutUint64(b[13:21], hi)
+		return b[:]
+	}
 	tag := byte(1)
 	if negative {
 		tag = 2
@@ -484,11 +506,12 @@ func oracleHashPreimage(t *testing.T, coefficient *big.Int, exponent int32, nega
 	return b
 }
 
-func expectedHashPreimage(tag byte, exp int32, limb uint64) []byte {
-	b := []byte{tag, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
+func expectedHashPreimage(tag byte, exp int32, word uint64) []byte {
+	var b [13]byte
+	b[0] = tag
 	binary.BigEndian.PutUint32(b[1:5], uint32(exp))
-	binary.BigEndian.PutUint64(b[6:14], limb)
-	return b
+	binary.LittleEndian.PutUint64(b[5:13], word)
+	return b[:]
 }
 
 func forceSlowBandForTest(t *testing.T, d Decimal) Decimal {
@@ -1224,28 +1247,34 @@ func TestWordLimbsMatchesReferenceAndBigOracle(t *testing.T) {
 	}
 }
 
-// hashReference writes Hasher.Hash's encoding unbatched: one maphash write
-// per header field and per limb.
+// hashReference writes Hasher.Hash's encoding unbatched: inline values (< 2^128
+// after reduction) use the zero-division raw binary encoding, and slow values
+// (>= 2^128) write one maphash write per header field and per limb.
 func hashReference(h *maphash.Hash, value Decimal) {
 	if value.isZero() {
 		_ = h.WriteByte(0)
-		return
-	}
-	if value.slow == nil && value.words.hi == 0 {
-		hashWord(h, inlineReduce(value))
 		return
 	}
 	v := coefficientViewOf(value)
 	k := removableZeros(&v, value.exponent())
 	q, r := int(k/decimalLimbDigits), int(k%decimalLimbDigits)
 	count := reducedLimbCount(&v, q, r)
+	exp := int32(int64(value.exponent()) + int64(k))
+	if count <= 3 {
+		var scratch [3]uint64
+		reducedFill(scratch[:count], &v, q, r)
+		if inline, ok := publishInline(scratch[:count], exp, value.negative()); ok {
+			hashInline(h, inline.words, exp, value.negative())
+			return
+		}
+	}
 	if value.negative() {
 		_ = h.WriteByte(2)
 	} else {
 		_ = h.WriteByte(1)
 	}
 	var fixed [4]byte
-	binary.BigEndian.PutUint32(fixed[:], uint32(int64(value.exponent())+int64(k)))
+	binary.BigEndian.PutUint32(fixed[:], uint32(exp))
 	_, _ = h.Write(fixed[:])
 	var variable [10]byte
 	n := binary.PutUvarint(variable[:], uint64(count))

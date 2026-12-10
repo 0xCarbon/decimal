@@ -105,9 +105,9 @@ func (l sqrtLayout) total() (uint64, bool) {
 	return total, ok1 && ok2
 }
 
-// sqrtStackLimbs holds the scratch of every root of up to ~200 digits on the
+// sqrtStackLimbs holds the scratch of every root of up to ~300 digits on the
 // stack, so moderate slow roots allocate only their published backing slice.
-const sqrtStackLimbs = 48
+const sqrtStackLimbs = 128
 
 // sqrtScratch returns the plan's scratch, from the caller's stack array
 // when it fits, after physical admission of the heap plan and a result of
@@ -170,6 +170,25 @@ func sqrtDigits(v *coefficientView, dx uint64, p sqrtPlan, scratch []uint64, c *
 	src := divSource{x: *v}
 	un := src.buildNumerator(divPlan{k: p.k}, n, nil)
 	nl := trimLimbs(n[:un])
+	if c == nil {
+		k := (len(nl) + 1) / 2
+		r, rem := limbs.SqrtRem(xb[:k], u[:k+1], nl, nil)
+		var class divHalf
+		switch cmp := limbs.Compare(rem, r); {
+		case cmp < 0 && len(rem) == 0 && !tailNonzero:
+			class = divExactClass
+		case cmp < 0:
+			class = divBelow
+		case cmp > 0:
+			class = divAbove
+		default:
+			class = sqrtTieClass(tailCmp)
+		}
+		if len(r) < cap(r) {
+			r[:len(r)+1][len(r)] = 0
+		}
+		return r, class
+	}
 	r := sqrtNewton(nl, p.r, u, xb, qb, c)
 	// rem = N − r², in u.
 	clear(u)
@@ -424,9 +443,14 @@ func (d Decimal) sqrtUnlimited(budget limits, op string, c *sqrtCount) (Decimal,
 	dx, ok := arithmeticDigits(&v)
 	k := int64(d.exponent()) - 2*int64(ideal)
 	p := newSqrtPlan(dx, k)
-	charge, ok2 := sqrtCharge(p.s, p.r)
-	if !ok || !admitted(budget.MaxWork, charge, ok2) || !admitted(budget.MaxDigits, p.r, true) {
+	if !ok || !admitted(budget.MaxDigits, p.r, true) {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if budget.MaxWork != 0 {
+		charge, ok2 := sqrtCharge(p.s, p.r)
+		if !admitted(budget.MaxWork, charge, ok2) {
+			return contextFailure(op, ErrInsufficientStorage)
+		}
 	}
 	var stack [sqrtStackLimbs]uint64
 	scratch, admittedPlan := sqrtScratch(&stack, newSqrtLayout(p.s, p.r), p.r)
@@ -486,26 +510,79 @@ func (d Decimal) sqrtExactInline(ideal int32, budget limits) (root Decimal, exac
 const sqrtInlineMaxPrecision = 37
 
 // sqrtContextInline is sqrtContext for a positive inline operand whose
-// scaled value N = C·10^k (k ≥ 0) has at most 76 digits: the exact integer
-// root of the 256-bit N and its class from the remainder N − r², as
-// sqrtDigits decides them, handed to the word finisher. ok is false for a
-// k < 0 plan and wherever the finisher defers.
+// scaled value N = C·10^k (k >= 0, up to 76 digits) or N = floor(C / 10^-k)
+// (k < 0) stays inline: the exact integer root and its rounding class from the
+// remainder (and dropped tail when k < 0), handed to the word finisher.
 func (d Decimal) sqrtContextInline(ctx *Context, maxDigits uint64, op string) (Decimal, Conditions, error, bool) {
 	dx := inlineDigits(d.words)
 	tPrime, etiny := sqrtContextTarget(dx, d.exponent(), ctx)
 	k := int64(d.exponent()) - 2*tPrime
-	if k < 0 || int64(dx)+k > 76 {
+	if k < 0 {
+		j := uint64(-k)
+		if j >= dx || j > 38 {
+			return Decimal{}, 0, nil, false
+		}
+		var q, tail uint128
+		if j <= 19 {
+			var rem64 uint64
+			q, rem64 = divPow10Wide(d.words, int(j))
+			tail = uint128{lo: rem64}
+		} else {
+			q, tail = wide256{d.words.lo, d.words.hi}.divPow10Cut(int(j))
+		}
+		if q == (uint128{}) {
+			return Decimal{}, 0, nil, false
+		}
+		r := sqrtWords(q)
+		sqHi, sqLo := bits.Mul64(r, r)
+		remLo, borrow := bits.Sub64(q.lo, sqLo, 0)
+		remHi := q.hi - sqHi - borrow
+		root := uint128{lo: r}
+		var class divHalf
+		switch {
+		case remHi != 0 || remLo > r:
+			class = divAbove
+		case remLo < r:
+			if remLo == 0 && tail == (uint128{}) {
+				class = divExactClass
+			} else {
+				class = divBelow
+			}
+		default:
+			// rem == r: compare delta = tail / 10^j against 1/4.
+			if j == 1 {
+				if tail.lo <= 2 {
+					class = divBelow
+				} else {
+					class = divAbove
+				}
+			} else {
+				p10 := pow10Wide[j&63]
+				quarter := uint128{lo: p10.lo>>2 | p10.hi<<62, hi: p10.hi >> 2}
+				switch inlineCompare(tail, quarter) {
+				case -1:
+					class = divBelow
+				case 0:
+					class = divHalfClass
+				default:
+					class = divAbove
+				}
+			}
+		}
+		return finishContextInline(root, class, tPrime, etiny, int64(d.exponent()>>1), false, ctx, maxDigits, op)
+	}
+	if int64(dx)+k > 76 {
 		return Decimal{}, 0, nil, false
 	}
 	var n wide256
 	if d.words.hi == 0 {
-		n = pow10Wide256[k]
+		n = pow10Wide256[k&127]
 		n.mulSmall(d.words.lo)
 	} else {
-		n = mulWide(d.words, pow10Wide[min(k, 38)])
+		n = mulWide(d.words, pow10Wide[min(k, 38)&63])
 		for rest := uint64(max(k, 38)) - 38; rest > 0; {
 			step := min(rest, 19)
-			n.mulSmall(pow10Words[step])
+			n.mulSmall(pow10Words[step&31])
 			rest -= step
 		}
 	}
@@ -668,15 +745,24 @@ func (d Decimal) sqrtContext(ctx Context, budget limits, op string, c *sqrtCount
 			return result, conditions, err
 		}
 	}
+	if c == nil && budget == (limits{}) {
+		if res, cond, err, ok := d.sqrtContextFast(&ctx, ideal, op); ok {
+			return res, cond, err
+		}
+	}
 	v := coefficientViewOf(d)
 	dx, ok := arithmeticDigits(&v)
 	precision := uint64(ctx.precision)
-	charge, ok2 := sqrtCharge(dx, precision+1)
 	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
-	if err := budget.checkWork(op, charge, ok2); err != nil {
-		return Decimal{}, 0, err
+	var charge uint64
+	if budget.MaxWork != 0 {
+		var ok2 bool
+		charge, ok2 = sqrtCharge(dx, precision+1)
+		if err := budget.checkWork(op, charge, ok2); err != nil {
+			return Decimal{}, 0, err
+		}
 	}
 	tPrime, etiny := sqrtContextTarget(dx, d.exponent(), &ctx)
 	p := newSqrtPlan(dx, int64(d.exponent())-2*tPrime)
@@ -699,4 +785,104 @@ func (d Decimal) sqrtContext(ctx Context, budget limits, op string, c *sqrtCount
 	}
 	r, class := sqrtDigits(&v, dx, p, scratch, c)
 	return finishContext(r, class, tPrime, etiny, ideal, false, &ctx, charge, budget, op)
+}
+
+// sqrtContextFast serves unbudgeted Context.Sqrt for moderate precisions
+// (p <= ~320) directly via core/limbs.Sqrt / SqrtRem with tight stack buffers
+// sized to the operand so SqrtRem never clears its 4 KB internal fallback stack.
+func (d Decimal) sqrtContextFast(ctx *Context, ideal int64, op string) (Decimal, Conditions, error, bool) {
+	v := coefficientViewOf(d)
+	dx := uint64(v.count-1)*decimalLimbDigits + uint64(limbDigits(v.limb(v.count-1)))
+	tPrime, etiny := sqrtContextTarget(dx, d.exponent(), ctx)
+	k := int64(d.exponent()) - 2*tPrime
+	p := newSqrtPlan(dx, k)
+	if p.s == 0 {
+		return Decimal{}, 0, nil, false
+	}
+	// Pad p.s up by an even number of decimal digits (2*extra) to fill an even
+	// number of base-10^18 limbs so limbs.Sqrt runs without odd-limb scaling or
+	// remainder unscaling; finishContext drops the extra digits in one pass.
+	tn := int(digitLimbs(p.s))
+	evenLimbs := (tn + 1) &^ 1
+	extra := (uint64(evenLimbs)*decimalLimbDigits - p.s) / 2
+	if extra > 0 {
+		tPrime -= int64(extra)
+		k += 2 * int64(extra)
+		p = newSqrtPlan(dx, k)
+		tn = evenLimbs
+	}
+	rk := (tn + 1) / 2
+	remNeed := limbs.SqrtRemScratch(tn)
+	total := (tn + 1) + (rk + 2) + remNeed
+	if extra == 0 {
+		total += rk + 1
+	}
+	if total <= 96 {
+		return d.sqrtContextFastSmall(&v, p, tn, rk, extra, tPrime, etiny, ideal, ctx, op)
+	}
+	if total <= 240 {
+		return d.sqrtContextFastMed(&v, p, tn, rk, extra, tPrime, etiny, ideal, ctx, op)
+	}
+	return Decimal{}, 0, nil, false
+}
+
+//go:noinline
+func (d Decimal) sqrtContextFastSmall(v *coefficientView, p sqrtPlan, tn, rk int, extra uint64, tPrime, etiny, ideal int64, ctx *Context, op string) (Decimal, Conditions, error, bool) {
+	var stack [96]uint64
+	return sqrtContextFastRun(stack[:], v, p, tn, rk, extra, tPrime, etiny, ideal, ctx, op)
+}
+
+//go:noinline
+func (d Decimal) sqrtContextFastMed(v *coefficientView, p sqrtPlan, tn, rk int, extra uint64, tPrime, etiny, ideal int64, ctx *Context, op string) (Decimal, Conditions, error, bool) {
+	var stack [240]uint64
+	return sqrtContextFastRun(stack[:], v, p, tn, rk, extra, tPrime, etiny, ideal, ctx, op)
+}
+
+func sqrtContextFastRun(buf []uint64, v *coefficientView, p sqrtPlan, tn, rk int, extra uint64, tPrime, etiny, ideal int64, ctx *Context, op string) (Decimal, Conditions, error, bool) {
+	tailNonzero, tailCmp := false, -1
+	if p.k < 0 {
+		tailNonzero, tailCmp = sqrtTail(v, uint64(-p.k))
+	}
+	off := 0
+	n := buf[off : off+tn+1]
+	off += tn + 1
+	dstRoot := buf[off : off+rk+2 : off+rk+2]
+	off += rk + 2
+
+	src := divSource{x: *v}
+	un := src.buildNumerator(divPlan{k: p.k}, n, nil)
+	nl := trimLimbs(n[:un])
+	kr := (len(nl) + 1) / 2
+
+	var r []uint64
+	var class divHalf
+	if extra > 0 {
+		var exact bool
+		r, exact = limbs.Sqrt(dstRoot[:kr], nl, buf[off:])
+		if exact && !tailNonzero {
+			class = divExactClass
+		} else {
+			class = divBelow
+		}
+	} else {
+		dstRem := buf[off : off+rk+1]
+		off += rk + 1
+		var rem []uint64
+		r, rem = limbs.SqrtRem(dstRoot[:kr], dstRem[:kr+1], nl, buf[off:])
+		switch cmp := limbs.Compare(rem, r); {
+		case cmp < 0 && len(rem) == 0 && !tailNonzero:
+			class = divExactClass
+		case cmp < 0:
+			class = divBelow
+		case cmp > 0:
+			class = divAbove
+		default:
+			class = sqrtTieClass(tailCmp)
+		}
+	}
+	if len(r) < cap(r) {
+		r[:len(r)+1][len(r)] = 0
+	}
+	res, cond, err := finishContext(r, class, tPrime, etiny, ideal, false, ctx, 0, limits{}, op)
+	return res, cond, err, true
 }

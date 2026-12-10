@@ -9,7 +9,39 @@ import (
 	"strconv"
 
 	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/limbs"
 )
+
+func fromWords64HeapBytes(t *costTally, nWords64 uint64) uint64 {
+	if nWords64 <= 32 || nWords64 > math.MaxInt/8 {
+		return 0
+	}
+	var heap uint64
+	if nWords64 > limbsStackScratch {
+		heap = allocBound(t, t.mul(8, nWords64))
+	}
+	arena := uint64(limbs.FromWords64ArenaLimbs(int(nWords64)))
+	if arena > 0 {
+		heap = t.add(heap, allocBound(t, t.mul(8, arena)))
+	}
+	return heap
+}
+
+func toWords64HeapBytes(t *costTally, nLimbs uint64) uint64 {
+	if nLimbs <= 32 || nLimbs > math.MaxInt/8 {
+		return 0
+	}
+	var heap uint64
+	nWords64 := uint64(limbs.LimbsToWords64Len(int(nLimbs)))
+	if nWords64 > limbsStackScratch {
+		heap = allocBound(t, t.mul(8, nWords64))
+	}
+	arena := uint64(limbs.ToWords64ArenaLimbs(int(nLimbs)))
+	if arena > 0 {
+		heap = t.add(heap, allocBound(t, t.mul(8, arena)))
+	}
+	return heap
+}
 
 // --- Rational conversions ---
 
@@ -646,11 +678,13 @@ func EstimateFromBigInt(bitLen uint64) (Cost, error) {
 		return estimateError(ErrInsufficientStorage)
 	}
 	var t costTally
+	nWords64 := 1 + (bitLen-1)/64
+	heap := t.add(publishBytes(&t, plan.u, plan.limbs), fromWords64HeapBytes(&t, nWords64))
 	return finishCost(&t, Cost{
 		WorkUnits:   plan.w,
 		Digits:      plan.u,
 		InputDigits: plan.u,
-		HeapBytes:   publishBytes(&t, plan.u, plan.limbs),
+		HeapBytes:   heap,
 	})
 }
 
@@ -679,6 +713,9 @@ func estimateBigInt(x Shape) (Cost, error) {
 		return estimateError(ErrInsufficientStorage)
 	}
 	heap := t.add(allocBound(&t, t.mul(uint64(words), wordBytes)), allocBound(&t, bigIntBytes))
+	if x.Exponent >= 0 {
+		heap = t.add(heap, toWords64HeapBytes(&t, digitLimbs(d)))
+	}
 	return finishCost(&t, Cost{WorkUnits: work, Digits: result, InputDigits: d, HeapBytes: heap})
 }
 
@@ -747,11 +784,13 @@ func estimateBinary(n uint64, emptyIsZero bool) (Cost, error) {
 		return estimateError(ErrInsufficientStorage)
 	}
 	count := digitLimbs(u) + 1
+	nWords64 := (n + 7) / 8
+	heap := t.add(publishBytes(&t, u, count), fromWords64HeapBytes(&t, nWords64))
 	return finishCost(&t, Cost{
 		WorkUnits:   w,
 		Digits:      u,
 		InputDigits: u,
-		HeapBytes:   publishBytes(&t, u, count),
+		HeapBytes:   heap,
 	})
 }
 

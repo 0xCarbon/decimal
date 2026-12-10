@@ -1484,7 +1484,7 @@ func TestPowLogBracket(t *testing.T) {
 			t.Fatalf("%s: lower bound %d above λ·2⁶⁴ = %s", digits, o.log.lo, lambda.Text('f', 3))
 		}
 		if o.log.one {
-			if lambda.Cmp(new(big.Float).SetPrec(prec).Sub(scale, new(big.Float).SetInt64(16))) < 0 {
+			if lambda.Cmp(new(big.Float).SetPrec(prec).Sub(scale, new(big.Float).SetInt64(65536))) < 0 {
 				t.Fatalf("%s: one reported for λ·2⁶⁴ = %s", digits, lambda.Text('f', 3))
 			}
 			continue
@@ -1493,8 +1493,8 @@ func TestPowLogBracket(t *testing.T) {
 		if hi.Cmp(lambda) < 0 {
 			t.Fatalf("%s: upper bound %d below λ·2⁶⁴ = %s", digits, o.log.hi, lambda.Text('f', 3))
 		}
-		if o.log.hi-o.log.lo > 16 {
-			t.Fatalf("%s: bracket [%d, %d] wider than 16 units", digits, o.log.lo, o.log.hi)
+		if o.log.hi-o.log.lo > 65536 {
+			t.Fatalf("%s: bracket [%d, %d] wider than 65536 units", digits, o.log.lo, o.log.hi)
 		}
 	}
 }

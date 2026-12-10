@@ -160,13 +160,13 @@ func (u Uint128) Mul10() (Uint128, uint64) {
 func (u Uint128) Digits10() int {
 	if u.Hi == 0 {
 		n := bits.Len64(u.Lo) * 1233 >> 12
-		if u.Lo >= pow10Words[n] {
+		if u.Lo >= pow10Words[n&31] {
 			n++
 		}
 		return max(n, 1)
 	}
 	n := (bits.Len64(u.Hi) + 64) * 1233 >> 12
-	p := pow10Uint128Table[n]
+	p := pow10Uint128Table[n&63]
 	if u.Hi > p.Hi || u.Hi == p.Hi && u.Lo >= p.Lo {
 		n++
 	}

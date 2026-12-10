@@ -7,6 +7,8 @@ import (
 	"math/bits"
 
 	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/internal/simd"
+	"github.com/0xCarbon/decimal/internal/unsafeutil"
 )
 
 // pow5Words holds 5^0 through 5^27 (largest power of 5 fitting in uint64).
@@ -421,10 +423,22 @@ func SumDec64(vals []Dec64) (Dec64, error) {
 	if n == 1 {
 		return vals[0], nil
 	}
-	// Same-scale fast path (hook point for Wave 4 SIMD batch summation).
+	// Same-scale SIMD fast path: reinterpret []Dec64 as interleaved [mag, meta]
+	// uint64 pairs without allocating (purego falls back cleanly to scalar).
+	exp0 := vals[0].Exponent()
+	if !unsafeutil.PureGo && n >= 4 {
+		pairs := unsafeutil.Slice(&vals[0].mag, 2*n)
+		if magLo, magHi, neg, sameScale := simd.SumDec64Pairs(pairs); sameScale {
+			if magHi != 0 {
+				return Dec64{}, ErrOverflow
+			}
+			return FromParts64(magLo, exp0, neg), nil
+		}
+		return sumDec64Mixed(vals)
+	}
+	// Scalar / purego same-scale fast path (also handles n < 4).
 	// Accumulate into unsigned 128-bit pos/neg totals, which cannot overflow
 	// for any Go slice (len <= 2^63-1 => sum < 2^127 < 2^128).
-	exp0 := vals[0].Exponent()
 	var pos, neg arith.Uint128
 	sameScale := true
 	for i := range n {

@@ -3,7 +3,6 @@
 package limbs
 
 import (
-	"encoding/binary"
 	"math/bits"
 	"slices"
 
@@ -20,35 +19,49 @@ const (
 	// Möller–Granlund 2-by-1 reciprocal division.
 	baseShift = 4
 	baseNorm  = Base << baseShift
-	// baseReciprocal is floor((2^128-1)/baseNorm) - 2^64.
+	// baseReciprocal is floor((2^128-1)/baseNorm) - 2^64 = floor(2^124/10^18) - 2^64.
 	baseReciprocal = 0x2725dd1d243aba0e
+	// baseFastMul is floor(2^123 / 10^18) for single-multiply division when hi < 2^59.
+	baseFastMul = 0x9392ee8e921d5d07
 )
 
 // DivBase128 divides the 128-bit integer hi*2^64 + lo by Base (10^18),
 // returning exact quotient q and remainder r < Base. Requires hi < Base
 // (true for every product of two limbs plus carry, or any limb * 10^k for k <= 18).
 func DivBase128(hi, lo uint64) (q, r uint64) {
-	q, r = divBaseStep(hi<<baseShift|lo>>(64-baseShift), lo<<baseShift)
-	return q, r >> baseShift
+	u := hi<<baseShift | lo>>(64-baseShift)
+	q, _ = bits.Mul64(u, baseReciprocal)
+	q += u
+	r = lo - q*Base
+	if r >= Base {
+		q++
+		r -= Base
+		if r >= Base {
+			q++
+			r -= Base
+		}
+	}
+	return q, r
+}
+
+// divBase128Fast divides hi*2^64 + lo by Base (10^18) when hi < 2^59
+// (always satisfied by a*b + carry for a, b < Base and carry <= Base,
+// or up to 10 summed products). Uses 1 MULQ + 1 IMULQ + 1 CMOV.
+func divBase128Fast(hi, lo uint64) (q, r uint64) {
+	u := hi<<5 | lo>>59
+	q, _ = bits.Mul64(u, baseFastMul)
+	r = lo - q*Base
+	if r >= Base {
+		q++
+		r -= Base
+	}
+	return q, r
 }
 
 // divBaseStep divides x1*2^64 + x0 by baseNorm for x1 < baseNorm using the
-// precomputed reciprocal (Möller–Granlund).
+// precomputed reciprocal (Möller–Granlund Algorithm 4).
 func divBaseStep(x1, x0 uint64) (q, r uint64) {
-	t1, t0 := bits.Mul64(baseReciprocal, x1)
-	_, c := bits.Add64(t0, x0, 0)
-	q, _ = bits.Add64(t1, x1, c)
-	dq1, dq0 := bits.Mul64(baseNorm, q)
-	r, borrow := bits.Sub64(x0, dq0, 0)
-	if x1 != dq1+borrow {
-		q++
-		r -= baseNorm
-	}
-	if r >= baseNorm {
-		q++
-		r -= baseNorm
-	}
-	return q, r
+	return arith.DivMod2By1(x1, x0, baseNorm, baseReciprocal)
 }
 
 // DivBase192 divides t2:t1:t0 by Base (10^18), returning quotient q2:q1:q0
@@ -208,16 +221,18 @@ func MulSmall(dst, a []uint64, m uint64) []uint64 {
 	if m == 0 || len(a) == 0 {
 		return dst[:0]
 	}
+	n := len(a)
+	out := dst[:n+1]
 	var carry uint64
 	for i, al := range a {
 		hi, lo := bits.Mul64(al, m)
 		var c uint64
 		lo, c = bits.Add64(lo, carry, 0)
 		hi += c
-		carry, dst[i] = DivBase128(hi, lo)
+		carry, out[i] = divBase128Fast(hi, lo)
 	}
-	dst[len(a)] = carry
-	return Trim(dst[:len(a)+1])
+	out[n] = carry
+	return Trim(out)
 }
 
 // ShiftRightDigits divides little-endian limbs r by 10^n in place, zeroing
@@ -239,10 +254,12 @@ func ShiftRightDigits(r []uint64, n uint64) {
 	}
 	scale := arith.Pow10Word(DigitsPerLimb - part)
 	prevHi, _ := arith.DivPow10Word(r[whole], part)
-	for i := range kept - 1 {
-		hi, lo := bits.Mul64(r[whole+i+1], scale)
-		nextHi, nextLo := DivBase128(hi, lo)
-		r[i] = prevHi + nextLo
+	src := r[whole+1:]
+	dst := r[:kept-1]
+	for i, v := range src {
+		hi, lo := bits.Mul64(v, scale)
+		nextHi, nextLo := divBase128Fast(hi, lo)
+		dst[i] = prevHi + nextLo
 		prevHi = nextHi
 	}
 	r[kept-1] = prevHi
@@ -263,17 +280,18 @@ func ShiftLeftDigits(dst, src []uint64, n uint64) []uint64 {
 		return dst[:whole+len(src)]
 	}
 	mul := arith.Pow10Word(part)
+	out := dst[whole : whole+len(src)+1]
 	var carry uint64
 	for i, v := range src {
 		hi, lo := bits.Mul64(v, mul)
 		var c uint64
 		lo, c = bits.Add64(lo, carry, 0)
 		hi += c
-		carry, dst[whole+i] = DivBase128(hi, lo)
+		carry, out[i] = divBase128Fast(hi, lo)
 	}
 	outLen := whole + len(src)
 	if carry != 0 {
-		dst[outLen] = carry
+		out[len(src)] = carry
 		outLen++
 	}
 	return Trim(dst[:outLen])
@@ -326,86 +344,6 @@ func ToUint128(s []uint64) (arith.Uint128, bool) {
 		}
 	}
 	return w, true
-}
-
-// FromBigEndianBytes converts an unsigned big-endian byte magnitude src into
-// little-endian base-10^18 limbs in dst (which must be zeroed and large enough
-// to hold the result) and returns the trimmed slice.
-func FromBigEndianBytes(dst []uint64, src []byte) []uint64 {
-	used := 0
-	i := 0
-	var leadVal uint64
-	for lead := len(src) % 8; lead > 0; lead-- {
-		leadVal = leadVal<<8 | uint64(src[i])
-		i++
-	}
-	if leadVal != 0 {
-		dst[0] = leadVal
-		used = 1
-	}
-	for ; i < len(src); i += 8 {
-		carry := binary.BigEndian.Uint64(src[i:])
-		for j := range used {
-			p := dst[j]
-			q, rem := divBaseStep(p<<baseShift|carry>>(64-baseShift), carry<<baseShift)
-			dst[j] = rem >> baseShift
-			carry = q
-		}
-		for carry != 0 {
-			if carry < Base {
-				dst[used] = carry
-				used++
-				break
-			}
-			q, r := arith.DivPow10Word(carry, DigitsPerLimb)
-			dst[used] = r
-			carry = q
-			used++
-		}
-	}
-	return Trim(dst[:used])
-}
-
-// AppendLittleEndianBytes appends the minimal little-endian binary magnitude
-// of little-endian base-10^18 limbs s to dst.
-func AppendLittleEndianBytes(dst []byte, s []uint64) []byte {
-	s = Trim(s)
-	if len(s) == 0 {
-		return dst
-	}
-	var stack [32]uint64
-	words := stack[:]
-	if n := limbWords(len(s)); n > len(stack) {
-		words = make([]uint64, n)
-	}
-	used := 0
-	for i := len(s) - 1; i >= 0; i-- {
-		carry := s[i]
-		for j := range used {
-			hi, lo := bits.Mul64(words[j], Base)
-			var c uint64
-			words[j], c = bits.Add64(lo, carry, 0)
-			carry = hi + c
-		}
-		if carry != 0 {
-			words[used] = carry
-			used++
-		}
-	}
-	start := len(dst)
-	for _, w := range words[:used] {
-		dst = binary.LittleEndian.AppendUint64(dst, w)
-	}
-	for len(dst) > start && dst[len(dst)-1] == 0 {
-		dst = dst[:len(dst)-1]
-	}
-	return dst
-}
-
-// limbWords is ceil(60*count/64) = ceil(15*count/16), the 64-bit word count
-// covering count base-10^18 limbs (each < 10^18 < 2^60).
-func limbWords(count int) int {
-	return count/16*15 + (count%16*15+15)/16
 }
 
 // Base10000LimbCount returns the maximum number of base-10^18 limbs required

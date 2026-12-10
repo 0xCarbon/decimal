@@ -936,17 +936,17 @@ func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
 	}
 }
 
-// TestWave2APIGates verifies Wave 2 structural invariants:
+// TestWave2APIGates verifies Wave 2/4 structural invariants:
 //   - Context fits in <= 24 bytes (compact ABI value)
-//   - Decimal exposes <= 45 exported methods (value + pointer receivers)
+//   - Decimal exposes <= 46 exported methods (value + pointer receivers, incl. Key)
 //   - Budget is a pure data alias with 0 methods
 func TestWave2APIGates(t *testing.T) {
 	t.Parallel()
 	if sz := reflect.TypeFor[decimal.Context]().Size(); sz > 24 {
 		t.Errorf("sizeof(Context) = %d, want <= 24", sz)
 	}
-	if n := reflect.TypeFor[*decimal.Decimal]().NumMethod(); n > 45 {
-		t.Errorf("Decimal exported method count = %d, want <= 45", n)
+	if n := reflect.TypeFor[*decimal.Decimal]().NumMethod(); n > 46 {
+		t.Errorf("Decimal exported method count = %d, want <= 46", n)
 	}
 	if n := reflect.TypeFor[*decimal.Budget]().NumMethod(); n != 0 {
 		t.Errorf("Budget exported method count = %d, want 0", n)

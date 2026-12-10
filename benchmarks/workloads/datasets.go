@@ -23,7 +23,7 @@ var PortfolioFamilyVariants = map[string][]string{
 	"F2Aggregate":  {"mixed1000"},
 	"F3MoneyLoop":  {"price-qty-round-fee"},
 	"F4Format":     {"plain", "fixed2dp", "scientific"},
-	"F5MapKey":     {"string1024", "hasher1024"},
+	"F5MapKey":     {"string1024", "hasher1024", "key1024"},
 	"F6TightArith": {"add19", "mul19", "mulsmall", "div2dp", "divby4", "cmp19"},
 	"F7JSON":       {"plain", "quoted"},
 	"F8Database": {

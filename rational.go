@@ -23,7 +23,7 @@ const ratRemedy = "non-terminating rational: supply a finite-precision context (
 // returns a *Error with Condition Inexact and a remedy. A nil r or a
 // source whose raw words are malformed returns ErrConversionSyntax.
 func FromRat(r *big.Rat) (Decimal, error) {
-	if n, d, ok := ratInlineOperands(r); ok {
+	if n, d, ok := ratInlineOperands(r); ok && d.words.hi == 0 {
 		if q, ok := inlineDivExact(n, d); ok {
 			return q, nil
 		}
@@ -33,35 +33,54 @@ func FromRat(r *big.Rat) (Decimal, error) {
 }
 
 // ratInlineOperands returns a well-formed rational whose nonzero numerator
-// and positive denominator each fit one 64-bit word as two exponent-zero
-// decimals: n/d is then the inline division kernels' shape, whose exact and
-// to-exponent results at ideal exponent 0 are FromRat's and
-// FromRatToExponent's. ok is false for nil, zero, malformed and wider
-// sources; the general path owns those, every budget and every refusal.
+// and positive denominator each fit in 128 bits as two exponent-zero decimals:
+// n/d is then the inline division kernels' shape, whose exact, context, and
+// to-exponent results at ideal exponent 0 are FromRat's. ok is false for nil,
+// zero, malformed, and wider (>128-bit) sources.
 func ratInlineOperands(r *big.Rat) (n, d Decimal, ok bool) {
 	if r == nil {
 		return Decimal{}, Decimal{}, false
 	}
 	num, den := r.Num(), r.Denom()
-	nw, nok := ratWord(num)
-	dw, dok := ratWord(den)
+	nw, nok := ratUint128(num)
+	dw, dok := ratUint128(den)
 	if !nok || !dok || den.Sign() <= 0 {
 		return Decimal{}, Decimal{}, false
 	}
-	return inlineDecimal(uint128{lo: nw}, 0, num.Sign() < 0), inlineDecimal(uint128{lo: dw}, 0, false), true
+	return inlineDecimal(nw, 0, num.Sign() < 0), inlineDecimal(dw, 0, false), true
 }
 
-// ratWord is |x| when its well-formed words hold one nonzero 64-bit value.
-func ratWord(x *big.Int) (uint64, bool) {
+// ratUint128 is |x| when its well-formed words hold a nonzero 128-bit value.
+func ratUint128(x *big.Int) (uint128, bool) {
 	words := x.Bits()
-	if len(words) == 0 || len(words) > 64/bits.UintSize || words[len(words)-1] == 0 {
-		return 0, false
+	if len(words) == 0 || words[len(words)-1] == 0 {
+		return uint128{}, false
 	}
-	v := uint64(words[0])
-	if len(words) == 2 {
-		v |= uint64(words[1]) << 32
+	if bits.UintSize == 64 {
+		switch len(words) {
+		case 1:
+			return uint128{lo: uint64(words[0])}, true
+		case 2:
+			return uint128{lo: uint64(words[0]), hi: uint64(words[1])}, true
+		default:
+			return uint128{}, false
+		}
 	}
-	return v, true
+	if len(words) > 4 {
+		return uint128{}, false
+	}
+	var lo, hi uint64
+	lo = uint64(words[0])
+	if len(words) >= 2 {
+		lo |= uint64(words[1]) << 32
+	}
+	if len(words) >= 3 {
+		hi = uint64(words[2])
+	}
+	if len(words) == 4 {
+		hi |= uint64(words[3]) << 32
+	}
+	return uint128{lo: lo, hi: hi}, true
 }
 
 // FromRat rounds r once to c's precision under c's mode, guards, traps, and
@@ -552,7 +571,7 @@ func ratAdjustedLow(bn, bd uint64) (int64, bool) {
 func fromRatContext(r *big.Rat, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if ctx.precision == 0 {
 		if budget.MaxWork == 0 || budget.MaxWork >= 1 {
-			if n, d, ok := ratInlineOperands(r); ok {
+			if n, d, ok := ratInlineOperands(r); ok && d.words.hi == 0 {
 				if q, ok := inlineDivExact(n, d); ok {
 					if budget.MaxDigits != 0 && q.CoefficientDigits() > budget.MaxDigits {
 						return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
@@ -814,21 +833,48 @@ func (s *ratSource) exactDigitsCounted(e ratExactPlan, count *ratCount) (q []uin
 	// One quotient and one remainder are reused across the loop, so its
 	// allocation is O(words), not O(b·words).
 	quotient, rem := new(big.Int), new(big.Int)
-	// The single-five loop, inline: a valuation reaching ratFivePrefix
-	// continues on the block ladder.
+	// When count == nil (production), batch-strip 5^27 (largest power of 5 in uint64)
+	// before falling into fiveLadder, cutting big.Int.QuoRem calls by up to 27x.
 	var b uint64
-	for {
-		if b == ratFivePrefix {
-			reduced, quotient, b = fiveLadder(reduced, quotient, rem, five, math.MaxUint64, b, count)
-			break
+	if count == nil {
+		const pow5_27 = uint64(7_450_580_596_923_828_125)
+		if reduced.BitLen() >= 63 {
+			five27 := new(big.Int).SetUint64(pow5_27)
+			for reduced.BitLen() >= 63 {
+				quotient.QuoRem(reduced, five27, rem)
+				if rem.Sign() != 0 {
+					break
+				}
+				reduced, quotient = quotient, reduced
+				b += 27
+				if b >= 54 {
+					reduced, quotient, b = fiveLadder(reduced, quotient, rem, five, math.MaxUint64, b, nil)
+					break
+				}
+			}
 		}
-		quotient.QuoRem(reduced, five, rem)
-		if rem.Sign() != 0 {
-			break
+		for {
+			quotient.QuoRem(reduced, five, rem)
+			if rem.Sign() != 0 {
+				break
+			}
+			reduced, quotient = quotient, reduced
+			b++
 		}
-		reduced, quotient = quotient, reduced
-		b++
-		if count != nil {
+	} else {
+		// The single-five loop, inline: a valuation reaching ratFivePrefix
+		// continues on the block ladder.
+		for {
+			if b == ratFivePrefix {
+				reduced, quotient, b = fiveLadder(reduced, quotient, rem, five, math.MaxUint64, b, count)
+				break
+			}
+			quotient.QuoRem(reduced, five, rem)
+			if rem.Sign() != 0 {
+				break
+			}
+			reduced, quotient = quotient, reduced
+			b++
 			count.fives++
 		}
 	}
@@ -867,8 +913,12 @@ func (d Decimal) ratWithBudget(dst *big.Rat, budget Budget, op string) (*big.Rat
 		return ratDestination(dst).SetInt64(0), nil
 	}
 	if budget.MaxAllocBytes == 0 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
-		if d.slow == nil && d.words.hi == 0 && d.exponent() < 0 && d.exponent() >= -19 {
-			if budget.MaxInputDigits|budget.MaxDigits != 0 {
+		if d.slow == nil && d.exponent() >= -38 {
+			if budget.MaxInputDigits|budget.MaxDigits == 0 {
+				if out, ok := d.ratInline(dst); ok {
+					return out, nil
+				}
+			} else if d.words.hi == 0 && d.exponent() < 0 && d.exponent() >= -19 {
 				c := d.words.lo
 				digits := uint64(wordDigits(c))
 				if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
@@ -884,9 +934,9 @@ func (d Decimal) ratWithBudget(dst *big.Rat, budget Budget, op string) (*big.Rat
 				if budget.MaxDigits != 0 && (digits-z > budget.MaxDigits || j+1 > budget.MaxDigits) {
 					return nil, budgetError(op, AxisDigits, budget.MaxDigits)
 				}
-			}
-			if out, ok := d.ratInline(dst); ok {
-				return out, nil
+				if out, ok := d.ratInline(dst); ok {
+					return out, nil
+				}
 			}
 		}
 	}
@@ -958,11 +1008,23 @@ func (d Decimal) ratGeneral(dst *big.Rat, budget Budget, op string) (*big.Rat, e
 	five := big.NewInt(5)
 	q, rem := new(big.Int), new(big.Int) // reused: O(words) allocation
 	fives := uint64(0)
-	for fives < j {
-		if fives == ratFivePrefix && j-fives >= ratFivePrefix {
-			c, _, fives = fiveLadder(c, q, rem, five, j, fives, nil)
-			break
+	if j >= 27 && c.BitLen() >= 63 {
+		const pow5_27 = uint64(7_450_580_596_923_828_125)
+		five27 := new(big.Int).SetUint64(pow5_27)
+		for j-fives >= 27 && c.BitLen() >= 63 {
+			q.QuoRem(c, five27, rem)
+			if rem.Sign() != 0 {
+				break
+			}
+			c, q = q, c
+			fives += 27
+			if fives >= 54 && j-fives >= 32 {
+				c, _, fives = fiveLadder(c, q, rem, five, j, fives, nil)
+				break
+			}
 		}
+	}
+	for fives < j {
 		q.QuoRem(c, five, rem)
 		if rem.Sign() != 0 {
 			break
@@ -984,31 +1046,149 @@ func (d Decimal) ratGeneral(dst *big.Rat, budget Budget, op string) (*big.Rat, e
 	return out, nil
 }
 
-// ratInline is the Rat of a one-word coefficient c at an exponent −19 ≤ e
-// < 0: c/(2^j·5^j) is reduced in one word (shared twos by a shift, shared
-// fives one at a time) and both integers, each below 2^64, are stored
-// without a math/big division or power. ok is false for every other
-// shape. It charges nothing: the caller admits a budget.
+// setBigUint128 stores a nonzero uint128 magnitude into z, reusing z's word
+// slice when possible so caller-provided *big.Rat destinations avoid extra allocs.
+func setBigUint128(z *big.Int, w uint128) {
+	if w.hi == 0 {
+		z.SetUint64(w.lo)
+		return
+	}
+	if bits.UintSize == 64 {
+		buf := z.Bits()
+		if cap(buf) >= 2 {
+			buf = buf[:2]
+		} else {
+			buf = make([]big.Word, 2)
+		}
+		buf[0] = big.Word(w.lo)
+		buf[1] = big.Word(w.hi)
+		z.SetBits(buf)
+		return
+	}
+	var raw [4]big.Word
+	raw[0] = big.Word(w.lo)
+	raw[1] = big.Word(w.lo >> 32)
+	raw[2] = big.Word(w.hi)
+	raw[3] = big.Word(w.hi >> 32)
+	n := 4
+	for n > 0 && raw[n-1] == 0 {
+		n--
+	}
+	buf := z.Bits()
+	if cap(buf) >= n {
+		buf = buf[:n]
+	} else {
+		buf = make([]big.Word, n)
+	}
+	copy(buf, raw[:n])
+	z.SetBits(buf)
+}
+
+// pow5Uint128 returns 5^k for 0 <= k <= 38 as a uint128.
+func pow5Uint128(k uint) uint128 {
+	if k <= 27 {
+		return uint128{lo: pow5Words[k]}
+	}
+	hi, lo := bits.Mul64(pow5Words[27], pow5Words[k-27])
+	return uint128{lo: lo, hi: hi}
+}
+
+// ratInline is the Rat of an inline nonzero coefficient c at an exponent
+// e >= -38 whose reduced numerator and denominator both fit in uint128:
+// shared twos are shifted out, shared fives are divided via exact modular
+// inverse inv5Pow1 (zero hardware divisions), and both uint128 values are
+// written directly into *big.Rat.
 func (d Decimal) ratInline(dst *big.Rat) (*big.Rat, bool) {
-	c, e := d.words.lo, d.exponent()
-	if d.slow != nil || d.words.hi != 0 || c == 0 || e >= 0 || e < -19 {
+	if d.slow != nil || d.words.lo|d.words.hi == 0 {
+		return nil, false
+	}
+	e := d.exponent()
+	if e >= 0 {
+		scaled, ok := inlineScale(d.words, uint64(e))
+		if !ok {
+			return nil, false
+		}
+		out := ratDestination(dst).SetInt64(1)
+		setBigUint128(out.Num(), scaled)
+		if d.negative() {
+			out.Num().Neg(out.Num())
+		}
+		return out, true
+	}
+	if e < -38 {
 		return nil, false
 	}
 	j := uint(-e)
-	twos := min(uint(bits.TrailingZeros64(c)), j)
-	c >>= twos
-	fives := uint(0)
-	for fives < j && c%5 == 0 {
-		c /= 5
-		fives++
+	c := d.words
+	if c.hi == 0 && j <= 19 {
+		w := c.lo
+		twos := min(uint(bits.TrailingZeros64(w)), j)
+		w >>= twos
+		fives := uint(0)
+		for fives < j {
+			q5 := w * inv5Pow1
+			if q5 > math.MaxUint64/5 {
+				break
+			}
+			w = q5
+			fives++
+		}
+		out := ratDestination(dst).SetInt64(1)
+		out.Num().SetUint64(w)
+		if d.negative() {
+			out.Num().Neg(out.Num())
+		}
+		out.Denom().SetUint64(float64Fives[j-fives] << (j - twos))
+		return out, true
 	}
-	// SetInt64 initializes the denominator so Denom returns a reference.
+	// General 128-bit inline fractional path (1 <= j <= 38):
+	var tz uint
+	if c.lo != 0 {
+		tz = uint(bits.TrailingZeros64(c.lo))
+	} else {
+		tz = 64 + uint(bits.TrailingZeros64(c.hi))
+	}
+	twos := min(tz, j)
+	if twos >= 64 {
+		c = uint128{lo: c.hi >> (twos - 64)}
+	} else if twos > 0 {
+		c = uint128{lo: c.lo>>twos | c.hi<<(64-twos), hi: c.hi >> twos}
+	}
+	fives := uint(0)
+	for fives < j {
+		if c.hi == 0 {
+			q5 := c.lo * inv5Pow1
+			if q5 > math.MaxUint64/5 {
+				break
+			}
+			c.lo = q5
+			fives++
+		} else {
+			qLo := c.lo * inv5Pow1
+			carry, _ := bits.Mul64(qLo, 5)
+			if c.hi < carry {
+				break
+			}
+			qHi := (c.hi - carry) * inv5Pow1
+			if qHi > math.MaxUint64/5 {
+				break
+			}
+			c = uint128{lo: qLo, hi: qHi}
+			fives++
+		}
+	}
+	// Denominator = 5^(j-fives) << (j-twos) <= 10^38 < 2^128.
+	den := pow5Uint128(j - fives)
+	shift := j - twos
+	if shift > 0 {
+		den = uint128{lo: den.lo << shift, hi: den.hi<<shift | den.lo>>(64-shift)}
+	}
 	out := ratDestination(dst).SetInt64(1)
-	out.Num().SetUint64(c)
+	setBigUint128(out.Num(), c)
 	if d.negative() {
 		out.Num().Neg(out.Num())
 	}
-	out.Denom().SetUint64(float64Fives[j-fives] << (j - twos))
+	setBigUint128(out.Denom(), den)
 	return out, true
 }
 

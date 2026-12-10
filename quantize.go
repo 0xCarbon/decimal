@@ -14,9 +14,60 @@ func (d Decimal) Quantize(targetExponent int32, mode RoundingMode) (Decimal, Con
 	if mode > Exact {
 		return quantizeInvalidMode("Quantize")
 	}
-	if d.exponent() == targetExponent {
+	diff := int64(d.exponent()) - int64(targetExponent)
+	if diff == 0 {
 		return d, 0, nil
 	}
+	if d.slow == nil && d.words.hi == 0 {
+		w := d.words.lo
+		if w == 0 {
+			return zeroDecimal(targetExponent), 0, nil
+		}
+		if diff > 0 {
+			if diff <= 19 {
+				hi, lo := bits.Mul64(w, pow10Words[diff&31])
+				return inlineDecimal(uint128{lo, hi}, targetExponent, d.negative()), 0, nil
+			}
+		} else if diff >= -19 {
+			cut := int(-diff) & 31
+			q, rem := divPow10Word(w, cut)
+			if rem == 0 {
+				return inlineDecimal(uint128{lo: q}, targetExponent, d.negative()), Rounded, nil
+			}
+			if mode == Exact {
+				return contextExactRefusal("Quantize")
+			}
+			half := pow10Words[cut] >> 1
+			neg := d.negative()
+			var up bool
+			switch mode {
+			case TiesToEven:
+				_, borrow := bits.Sub64(half, rem+(q&1), 0)
+				up = borrow != 0
+			case TiesAwayFromZero:
+				up = rem >= half
+			default:
+				guard, sticky := uint32(1), false
+				if rem >= half {
+					guard, sticky = 5, rem > half
+				}
+				up = contextRoundUp(mode, neg, guard, sticky, uint32(q&1))
+			}
+			events := Rounded | Inexact | roundingDirection(up, neg)
+			if up {
+				q++
+			}
+			if q == 0 {
+				return zeroDecimal(targetExponent), events, nil
+			}
+			return inlineDecimal(uint128{lo: q}, targetExponent, neg), events, nil
+		}
+	}
+	return d.quantizeWideOrSlow(targetExponent, mode)
+}
+
+//go:noinline
+func (d Decimal) quantizeWideOrSlow(targetExponent int32, mode RoundingMode) (Decimal, Conditions, error) {
 	if d.slow == nil {
 		if d.words.lo|d.words.hi == 0 {
 			return zeroDecimal(targetExponent), 0, nil

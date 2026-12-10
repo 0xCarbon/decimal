@@ -22,30 +22,141 @@ const (
 type Hasher struct{}
 
 // Hash appends a canonical binary encoding of value to h.
+// Reduced inline values (< 2^128) are hashed directly as raw binary bytes
+// with zero hardware divisions; slow values that reduce below 2^128 normalize
+// to the identical inline encoding so Equal(a, b) => Hash(a) == Hash(b)
+// across all storage bands.
 func (Hasher) Hash(h *maphash.Hash, value Decimal) {
-	if value.isZero() {
-		_ = h.WriteByte(0)
-		return
-	}
-	if value.slow == nil && value.words.hi == 0 {
-		w := value.words.lo
-		if w&1 != 0 || (w>>1)*inv5Pow1 > maxDiv10 {
-			hashWord(h, value)
+	if value.slow == nil {
+		if value.words.hi == 0 {
+			w := value.words.lo
+			if w == 0 {
+				_ = h.WriteByte(0)
+				return
+			}
+			exp := value.exponent()
+			if w&1 == 0 && exp != math.MaxInt32 {
+				if q := (w >> 1) * inv5Pow1; q <= maxDiv10 {
+					w, exp = q, exp+1
+					if w&1 == 0 && exp != math.MaxInt32 {
+						if q2 := (w >> 1) * inv5Pow1; q2 <= maxDiv10 {
+							w, exp = q2, exp+1
+							if w&1 == 0 && exp != math.MaxInt32 {
+								budget := int(min(int64(math.MaxInt32)-int64(exp), 19))
+								var stripped int
+								w, stripped = arith.StripTrailingZeros10Word(w, budget)
+								exp += int32(stripped)
+							}
+						}
+					}
+				}
+			}
+			var buf [13]byte
+			buf[0] = 3
+			if value.negative() {
+				buf[0] = 4
+			}
+			binary.BigEndian.PutUint32(buf[1:5], uint32(exp))
+			binary.LittleEndian.PutUint64(buf[5:13], w)
+			_, _ = h.Write(buf[:])
 			return
 		}
-		hashWord(h, inlineReduce(value))
-		return
-	}
-	if value.slow == nil {
-		// The reduced form of an inline value is inline.
-		if reduced := value.Reduce(); reduced.words.hi == 0 {
-			hashWord(h, reduced)
-		} else {
-			hashWide(h, reduced)
-		}
+		w, exp, neg := inlineCanonical(value)
+		hashInline(h, w, exp, neg)
 		return
 	}
 	hashSlow(h, value)
+}
+
+// inlineCanonical strips all removable trailing decimal zeros from a nonzero
+// inline Decimal without raising the exponent above math.MaxInt32, using
+// zero hardware divisions.
+func inlineCanonical(d Decimal) (w uint128, exp int32, neg bool) {
+	w, exp, neg = d.words, d.exponent(), d.negative()
+	if w.lo&1 != 0 || exp == math.MaxInt32 {
+		return w, exp, neg
+	}
+	if w.hi == 0 {
+		budget := int(min(int64(math.MaxInt32)-int64(exp), 19))
+		lo, stripped := arith.StripTrailingZeros10Word(w.lo, budget)
+		return uint128{lo: lo}, exp + int32(stripped), neg
+	}
+	// Fast zero-division divisibility-by-10 check on uint128:
+	// w is even; check whether w/2 is divisible by 5 via exact inv5Pow1 mod 2^64.
+	uLo := w.lo>>1 | w.hi<<63
+	uHi := w.hi >> 1
+	qLo := uLo * inv5Pow1
+	carry, _ := bits.Mul64(qLo, 5)
+	if uHi < carry {
+		return w, exp, neg
+	}
+	qHi := (uHi - carry) * inv5Pow1
+	if qHi > math.MaxUint64/5 {
+		return w, exp, neg
+	}
+	return inlineCanonicalWideTail(uint128{lo: qLo, hi: qHi}, exp+1, neg)
+}
+
+//go:noinline
+func inlineCanonicalWideTail(w uint128, exp int32, neg bool) (uint128, int32, bool) {
+	for exp < math.MaxInt32 {
+		if w.hi == 0 {
+			budget := int(min(int64(math.MaxInt32)-int64(exp), 19))
+			lo, stripped := arith.StripTrailingZeros10Word(w.lo, budget)
+			return uint128{lo: lo}, exp + int32(stripped), neg
+		}
+		if w.lo&1 != 0 {
+			return w, exp, neg
+		}
+		budget := int(min(int64(math.MaxInt32)-int64(exp), 19))
+		q, low := divPow10Wide(w, 19)
+		if low == 0 {
+			if budget == 19 {
+				w = q
+				exp += 19
+				continue
+			}
+			scale := pow10Words[(19-budget)&31]
+			c0, lo := bits.Mul64(q.lo, scale)
+			return uint128{lo: lo, hi: q.hi*scale + c0}, exp + int32(budget), neg
+		}
+		lowStripped, m := arith.StripTrailingZeros10Word(low, budget)
+		if m == 0 {
+			return w, exp, neg
+		}
+		scale := pow10Words[(19-m)&31]
+		hi, lo := bits.Mul64(q.lo, scale)
+		lo, c := bits.Add64(lo, lowStripped, 0)
+		return uint128{lo: lo, hi: hi + q.hi*scale + c}, exp + int32(m), neg
+	}
+	return w, exp, neg
+}
+
+// hashInline writes Hash's zero-division canonical binary encoding of an
+// already-reduced nonzero inline magnitude:
+//   - 1-word (w.hi == 0): tag 3 (pos) / 4 (neg), BE int32 exp, LE uint64 w.lo (13B)
+//   - 2-word (w.hi != 0): tag 5 (pos) / 6 (neg), BE int32 exp, LE w.lo, LE w.hi (21B)
+func hashInline(h *maphash.Hash, w uint128, exp int32, neg bool) {
+	if w.hi == 0 {
+		var buf [13]byte
+		buf[0] = 3
+		if neg {
+			buf[0] = 4
+		}
+		binary.BigEndian.PutUint32(buf[1:5], uint32(exp))
+		binary.LittleEndian.PutUint64(buf[5:13], w.lo)
+		_, _ = h.Write(buf[:])
+		return
+	}
+	var buf [21]byte
+	buf[0] = 5
+	if neg {
+		buf[0] = 6
+	}
+	binary.BigEndian.PutUint32(buf[1:5], uint32(exp))
+	binary.LittleEndian.PutUint64(buf[5:13], w.lo)
+	binary.LittleEndian.PutUint64(buf[13:21], w.hi)
+	_, _ = h.Write(buf[:])
 }
 
 //go:noinline
@@ -54,12 +165,21 @@ func hashSlow(h *maphash.Hash, value Decimal) {
 	k := removableZeros(&v, value.exponent())
 	q, r := int(k/decimalLimbDigits), int(k%decimalLimbDigits)
 	count := reducedLimbCount(&v, q, r)
+	exp := int32(int64(value.exponent()) + int64(k))
+	if count <= 3 {
+		var scratch [3]uint64
+		reducedFill(scratch[:count], &v, q, r)
+		if inline, ok := publishInline(scratch[:count], exp, value.negative()); ok {
+			hashInline(h, inline.words, exp, value.negative())
+			return
+		}
+	}
 	var buf [hashChunk]byte
 	buf[0] = 1
 	if value.negative() {
 		buf[0] = 2
 	}
-	binary.BigEndian.PutUint32(buf[1:], uint32(int64(value.exponent())+int64(k)))
+	binary.BigEndian.PutUint32(buf[1:], uint32(exp))
 	n := 5 + binary.PutUvarint(buf[5:], uint64(count))
 	cursor := newReducedCursor(&v, q, r)
 	for range count {
@@ -76,50 +196,6 @@ func hashSlow(h *maphash.Hash, value Decimal) {
 
 // hashChunk is Hash's stack buffer size for slow-band values.
 const hashChunk = 128
-
-// hashWord writes Hash's canonical encoding of an already reduced nonzero
-// one-word value in one call: sign byte, reduced exponent, uvarint limb
-// count (1 or 2 below 2^64) and big-endian base-10^18 limbs.
-func hashWord(h *maphash.Hash, reduced Decimal) {
-	var buf [1 + 4 + 1 + 2*8]byte
-	buf[0] = 1
-	if reduced.negative() {
-		buf[0] = 2
-	}
-	binary.BigEndian.PutUint32(buf[1:], uint32(reduced.exponent()))
-	w := reduced.words.lo
-	if w < decimalLimbBase {
-		buf[5] = 1
-		binary.BigEndian.PutUint64(buf[6:], w)
-		_, _ = h.Write(buf[:14])
-		return
-	}
-	q, r0 := divPow10Word(w, decimalLimbDigits)
-	buf[5] = 2
-	binary.BigEndian.PutUint64(buf[6:], q)
-	binary.BigEndian.PutUint64(buf[14:], r0)
-	_, _ = h.Write(buf[:22])
-}
-
-// hashWide is hashWord for an already reduced two-word value, of two or three
-// base-10^18 limbs.
-func hashWide(h *maphash.Hash, reduced Decimal) {
-	var l [3]uint64
-	count := wordLimbs(&l, reduced.words.hi, reduced.words.lo)
-	var buf [1 + 4 + 1 + 3*8]byte
-	buf[0] = 1
-	if reduced.negative() {
-		buf[0] = 2
-	}
-	binary.BigEndian.PutUint32(buf[1:], uint32(reduced.exponent()))
-	buf[5] = byte(count)
-	n := 6
-	for i := count - 1; i >= 0; i-- {
-		binary.BigEndian.PutUint64(buf[n:], l[i])
-		n += 8
-	}
-	_, _ = h.Write(buf[:n])
-}
 
 // Equal reports numeric equality, independent of cohort scale.
 func (Hasher) Equal(x, y Decimal) bool { return x.Equal(y) }
@@ -222,12 +298,14 @@ func (d Decimal) Equal(other Decimal) bool { return d.Compare(other) == 0 }
 
 // Compare returns -1, 0, or +1 according to numeric order.
 func (d Decimal) Compare(other Decimal) int {
-	if d.meta == other.meta && d.slow == nil && other.slow == nil {
-		cmp := inlineCompare(d.words, other.words)
-		if d.negative() {
-			return -cmp
+	if (uint64(d.meta^other.meta)|(uint64(d.meta)>>32))|(d.words.hi|other.words.hi) == 0 {
+		if d.words.lo < other.words.lo {
+			return -1
 		}
-		return cmp
+		if d.words.lo > other.words.lo {
+			return 1
+		}
+		return 0
 	}
 	return d.compareGeneral(other)
 }

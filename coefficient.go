@@ -344,9 +344,70 @@ func binaryHorner(r binaryReader, start int, invert, negative bool, exponent int
 }
 
 // hornerFill writes binaryHorner's base-10^18 limbs into out, sized by the
-// envelope, using 64-bit chunks and Möller–Granlund reciprocal division, and
-// returns the count used.
+// envelope, using subquadratic core/limbs.FromWords64 for > 32 words and
+// 64-bit Horner below, and returns the count used.
 func hornerFill(out []uint64, r binaryReader, start int, invert bool) int {
+	nBytes := len(r.b) - start
+	if nBytes > 256 {
+		if !r.little && !invert {
+			return len(limbs.FromBigEndianBytes(out, r.b[start:]))
+		}
+		nWords := (nBytes + 7) / 8
+		var wStack [512]uint64
+		var w64 []uint64
+		if nWords <= len(wStack) {
+			w64 = wStack[:nWords]
+		} else {
+			w64 = make([]uint64, nWords)
+		}
+		wi := nWords - 1
+		i := start
+		if lead := nBytes % 8; lead > 0 {
+			var leadVal uint64
+			for range lead {
+				v := r.at(i)
+				if invert {
+					v = ^v
+				}
+				leadVal = leadVal<<8 | uint64(v)
+				i++
+			}
+			w64[wi] = leadVal
+			wi--
+		}
+		for ; i < len(r.b); i += 8 {
+			var w uint64
+			if r.little {
+				w = binary.LittleEndian.Uint64(r.b[len(r.b)-8-i:])
+			} else {
+				w = binary.BigEndian.Uint64(r.b[i:])
+			}
+			if invert {
+				w = ^w
+			}
+			w64[wi] = w
+			wi--
+		}
+		used := len(limbs.FromWords64(out, w64))
+		if invert {
+			carry := uint64(1)
+			for j := 0; carry != 0; j++ {
+				if j == used {
+					out[used] = 0
+					used++
+				}
+				s := out[j] + carry
+				if s >= decimalLimbBase {
+					out[j] = s - decimalLimbBase
+					carry = 1
+				} else {
+					out[j] = s
+					carry = 0
+				}
+			}
+		}
+		return used
+	}
 	used := 0
 	i := start
 	var leadVal uint64
@@ -613,37 +674,10 @@ func twosComplementFits(mag []byte, width int, negative bool) bool {
 }
 
 // limbsToBytes appends the minimal little-endian binary magnitude of
-// base-10^18 limbs: Horner accumulation in 64-bit words, one limb per pass.
-// Every limb is below 2^60, so ⌈60·count/64⌉ = ⌈15·count/16⌉ words hold it;
-// they fit on the stack for up to 34 limbs (612 digits).
+// base-10^18 limbs using core/limbs.AppendLittleEndianBytes (Horner for small
+// inputs, subquadratic divide-and-conquer above 32 limbs).
 func limbsToBytes(dst []byte, v *coefficientView) []byte {
-	var stack [32]uint64
-	words := stack[:]
-	if n := limbWords(v.count); n > len(stack) {
-		words = make([]uint64, n)
-	}
-	used := 0
-	ls := v.limbs()
-	for i := len(ls) - 1; i >= 0; i-- {
-		carry := ls[i]
-		for j := range used {
-			hi, lo := bits.Mul64(words[j], decimalLimbBase)
-			var c uint64
-			words[j], c = bits.Add64(lo, carry, 0)
-			carry = hi + c
-		}
-		if carry != 0 {
-			words[used] = carry
-			used++
-		}
-	}
-	for _, w := range words[:used] {
-		dst = binary.LittleEndian.AppendUint64(dst, w)
-	}
-	for len(dst) > 0 && dst[len(dst)-1] == 0 {
-		dst = dst[:len(dst)-1]
-	}
-	return dst
+	return limbs.AppendLittleEndianBytes(dst, v.limbs())
 }
 
 // limbWords is ⌈60·count/64⌉ = ⌈15·count/16⌉, the 64-bit words that hold
