@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // evaluationStatus avoids allocated public errors inside nested evaluation.
@@ -56,9 +58,9 @@ func (m *evaluationMeter) phase(a, h uint64) evaluationStatus {
 // must request the full capacity and release only when its owned object is no
 // longer needed. This is addressability admission, not available-RAM prediction.
 func (m *evaluationMeter) admitObject(rawBytes uint64) (evaluationAllocation, evaluationStatus) {
-	var tally costTally
-	heap := allocBound(&tally, rawBytes)
-	if tally.overflow {
+	var tally tariff.Tally
+	heap := tariff.AllocBound(&tally, rawBytes)
+	if tally.Overflow {
 		if m.budget.MaxWork != 0 {
 			return evaluationAllocation{}, m.unitRefusal()
 		}

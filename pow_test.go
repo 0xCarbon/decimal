@@ -10,6 +10,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // powGuardsOracle is the oracle's view of optional exponent guards.
@@ -1223,7 +1225,7 @@ func TestPowCountedWorkWithinTariff(t *testing.T) {
 				t.Fatal(err)
 			}
 			run := func(b Budget) error {
-				_, _, err := x.powContext(n, ctx, b.arith(), "PowWithContext", &powCount{escalate: forced})
+				_, _, err := x.powContext(n, ctx, budgetArith(b), "PowWithContext", &powCount{escalate: forced})
 				return err
 			}
 			w := smallestAdmitting(1<<60, func(v uint64) bool { return run(Budget{MaxWork: v}) == nil })
@@ -1334,12 +1336,12 @@ func TestPowHugeExponentBudgets(t *testing.T) {
 	t.Parallel()
 	x := MustParse("1.0001")
 	ctx := Decimal128Context()
-	est, err := EstimatePow(x.Shape(), 1000000, ctx)
+	est, err := cost.EstimatePow(x.Shape(), 1000000, ctx.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	cnt := &powCount{}
-	got, _, err := x.powContext(1000000, ctx, est.Budget().arith(), "PowWithContext", cnt)
+	got, _, err := x.powContext(1000000, ctx, budgetArith(est.Budget()), "PowWithContext", cnt)
 	if err != nil || len(cnt.levels) != 1 || cnt.exact {
 		t.Fatalf("1.0001^1e6: %v %v, levels %v", got, err, cnt.levels)
 	}
@@ -1954,7 +1956,7 @@ func TestPowNegativeMaxPrecision(t *testing.T) {
 				if err != nil || !ok || actual.Cmp(want) != 0 || got.Exponent() != n || c != wantC || used > 32<<10 {
 					t.Fatalf("n%d mode%d guards%v: %v %v %v, heap%d; want %s e%d %v", n, mode, guards, got, c, err, used, want, n, wantC)
 				}
-				est, e := EstimatePow(New(2, 0).Shape(), n, ctx)
+				est, e := cost.EstimatePow(New(2, 0).Shape(), n, ctx.Spec())
 				if e != nil {
 					t.Fatalf("terminating value succeeds but estimator refuses: n%d %v", n, e)
 				}

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // shortCount reduces high-iteration Monte Carlo loops under -short while
@@ -989,11 +991,11 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 		_, okI := inlineAddSub(x, y, sub)
 		_, _, _, okW := wideAddSub(x, y, sub)
 		if (okI || okW) && !x.isZero() && !y.isZero() {
-			est := EstimateAdd
+			est := cost.EstimateAdd
 			if sub {
-				est = EstimateSub
+				est = cost.EstimateSub
 			}
-			c, err := est(x.Shape(), y.Shape(), ctx)
+			c, err := est(x.Shape(), y.Shape(), ctx.Spec())
 			if err == nil && (c.WorkUnits > inlineContextAddSubWork || c.Digits > inlineAddSubDigits) && ctx.precision <= 38 && !ctx.guarded {
 				t.Fatalf("ctx add bound: %v %v p=%d: %+v", x, y, ctx.precision, c)
 			}
@@ -1005,7 +1007,7 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 						t.Fatalf("ctx add exact-fit bound: %v %v p=%d: %+v", x, y, ctx.precision, c)
 					}
 				}
-				c, err = est(x.Shape(), y.Shape(), Context{})
+				c, err = est(x.Shape(), y.Shape(), Context{}.Spec())
 				if err == nil && (c.WorkUnits > inlineAddSubWork || c.Digits > inlineAddSubDigits) {
 					t.Fatalf("exact add bound: %v %v: %+v", x, y, c)
 				}
@@ -1013,7 +1015,7 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 		}
 		// mul
 		if _, ok := inlineMul(x, y); ok {
-			c, err := EstimateMul(x.Shape(), y.Shape(), Context{})
+			c, err := cost.EstimateMul(x.Shape(), y.Shape(), Context{}.Spec())
 			if err == nil && !inlineMulAdmitted(x, y, limits{MaxDigits: c.Digits, MaxWork: c.WorkUnits}, 0) && !x.isZero() && !y.isZero() {
 				t.Fatalf("exact mul: estimate budget not admitted %v %v %+v", x, y, c)
 			}
@@ -1025,7 +1027,7 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 			}
 		}
 		if !x.isZero() && !y.isZero() && ctx.precision <= 38 && !ctx.guarded {
-			c, err := EstimateMul(x.Shape(), y.Shape(), ctx)
+			c, err := cost.EstimateMul(x.Shape(), y.Shape(), ctx.Spec())
 			// The multiplication bound is at least the estimate.
 			da, db := inlineDigits(x.words), inlineDigits(y.words)
 			digits := min(da+db, uint64(ctx.precision))
@@ -1038,7 +1040,7 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 		target := x.exponent() + int32(r.IntN(81)-40)
 		if !x.isZero() {
 			if _, _, _, ok := inlineQuantize(x, target, TiesToEven); ok {
-				c, err := EstimateQuantize(x.Shape(), target, Context{rounding: AwayFromZero})
+				c, err := cost.EstimateQuantize(x.Shape(), target, Context{rounding: AwayFromZero}.Spec())
 				if err == nil && (c.WorkUnits > inlineQuantizeWork || c.Digits > inlineResultDigits) {
 					t.Fatalf("quantize bound: %v -> %d: %+v", x, target, c)
 				}
@@ -1047,7 +1049,7 @@ func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
 		// division
 		if inlineDivShape(x, y) {
 			if _, _, _, ok := inlineDivToExponent(x, y, target, TiesToEven); ok {
-				c, err := EstimateDivToExponent(x.Shape(), y.Shape(), target)
+				c, err := cost.EstimateDivToExponent(x.Shape(), y.Shape(), target)
 				if err == nil && (c.WorkUnits > inlineDivWork || c.Digits > inlineResultDigits) {
 					// the estimate's digits bound is dn-dy+2 and may exceed the inline result
 					q, _, _ := x.DivToExponentWithBudget(y, target, AwayFromZero, Budget{MaxDigits: inlineResultDigits, MaxWork: inlineDivWork})
@@ -2012,15 +2014,15 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 				},
 				served: func(b Budget) bool {
 					if mode == TiesToEven {
-						if _, ok := d.fixedTiesToEvenAdmitted(places, b.display()); ok {
+						if _, ok := d.fixedTiesToEvenAdmitted(places, budgetDisplay(b)); ok {
 							count["fixed/word"]++
 							return true
 						}
 					}
-					_, ok := d.fixedInline(&wide, places, mode, b.display())
+					_, ok := d.fixedInline(&wide, places, mode, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateFixed(d.Shape(), places, mode) },
+				cost: func() (Cost, error) { return cost.EstimateFixed(d.Shape(), places, mode) },
 			}
 			if mode == TiesToEven {
 				got, gerr := d.Fixed(places)
@@ -2042,15 +2044,15 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 				served: func(b Budget) bool {
 					var buf [scientificInlineMax]byte
 					if mode == TiesToEven {
-						if j, ok := d.scientificTiesToEven(&buf, places); ok && b.display().admitsWord(d.words.lo, len(buf)-j) {
+						if j, ok := d.scientificTiesToEven(&buf, places); ok && budgetDisplay(b).admitsWord(d.words.lo, len(buf)-j) {
 							count["scientific/word"]++
 							return true
 						}
 					}
-					_, ok := d.scientificInline(&wide, places, mode, b.display())
+					_, ok := d.scientificInline(&wide, places, mode, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateScientific(d.Shape(), places, mode) },
+				cost: func() (Cost, error) { return cost.EstimateScientific(d.Shape(), places, mode) },
 			}
 			if mode == TiesToEven {
 				got, gerr := d.Scientific(places)
@@ -2067,10 +2069,10 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 					return d.display(displayEngineering, 0, DisplayOptions{Budget: b}, "EngineeringWithBudget")
 				},
 				served: func(b Budget) bool {
-					_, ok := d.engineeringInline(&wide, b.display())
+					_, ok := d.engineeringInline(&wide, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateEngineering(d.Shape()) },
+				cost: func() (Cost, error) { return cost.EstimateEngineering(d.Shape()) },
 			}
 			got, gerr := d.Engineering()
 			want, werr := d.display(displayEngineering, 0, DisplayOptions{}, "Engineering")
@@ -2291,23 +2293,23 @@ func TestFromFloat64ToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			if fast.isZero() {
 				zero++
 			}
-			estimate, err := EstimateFromFloat64ToExponent(f, target)
+			estimate, err := cost.EstimateFromFloat64ToExponent(f, target)
 			if err != nil {
 				t.Fatalf("estimate of %v -> %d: %v", f, target, err)
 			}
-			if !float64ToExponentAdmitted(f, target, fast, estimate.Budget().arith()) {
+			if !float64ToExponentAdmitted(f, target, fast, budgetArith(estimate.Budget())) {
 				t.Fatalf("%v -> %d: the gate declines the estimate %+v", f, target, estimate)
 			}
 			estimated++
 		}
 		for i, b := range budgets {
 			got, gc, gerr := FromFloat64ToExponentWithBudget(f, target, mode, b)
-			want, wc, werr := fromFloat64ToExponent(f, target, mode, b.arith(), op)
+			want, wc, werr := fromFloat64ToExponent(f, target, mode, budgetArith(b), op)
 			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
 			if !inline {
 				continue
 			}
-			admitted := float64ToExponentAdmitted(f, target, fast, b.arith())
+			admitted := float64ToExponentAdmitted(f, target, fast, budgetArith(b))
 			if admitted != (werr == nil) {
 				t.Fatalf("%v -> %d mode %v budget %+v: gate admits %v, general path %v", f, target, mode, b, admitted, werr)
 			}
@@ -2466,7 +2468,7 @@ func TestFMAInlineBudgetBoundsDominateEstimates(t *testing.T) {
 			// test pins the zero shapes directly.
 			continue
 		}
-		c, err := EstimateFMA(x.Shape(), y.Shape(), z.Shape(), ctx)
+		c, err := cost.EstimateFMA(x.Shape(), y.Shape(), z.Shape(), ctx.Spec())
 		if err != nil {
 			t.Fatalf("EstimateFMA(%v, %v, %v) p=%d: %v", x, y, z, ctx.precision, err)
 		}
@@ -2711,7 +2713,7 @@ func TestFromBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 			{MaxWork: uint64(1 + r.IntN(150))}, {MaxDigits: uint64(1 + r.IntN(45))}, {MaxInputDigits: uint64(1 + r.IntN(45))}}
 		free, admitted := len(budgets), 0
 		if inline && v.Sign() != 0 {
-			c, err := EstimateFromBigInt(uint64(v.BitLen()))
+			c, err := cost.EstimateFromBigInt(uint64(v.BitLen()))
 			if err != nil {
 				t.Fatalf("EstimateFromBigInt(%d): %v", v.BitLen(), err)
 			}
@@ -2914,7 +2916,7 @@ func TestSqrtBudgetedInlineMatchesGeneral(t *testing.T) {
 			_, _, err := x.sqrtContext(ctx, b, op, &sqrtCount{})
 			return err
 		})
-		estimate, err := EstimateSqrt(x.Shape(), ctx)
+		estimate, err := cost.EstimateSqrt(x.Shape(), ctx.Spec())
 		if err != nil {
 			t.Fatalf("EstimateSqrt(%v) p=%d: %v", x, ctx.precision, err)
 		}
@@ -3645,7 +3647,7 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 		})
 		at := limits{}
 		if q.Sign() != 0 {
-			estimate, err := EstimateFromRat(uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()), ctx)
+			estimate, err := cost.EstimateFromRat(uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()), ctx.Spec())
 			if err != nil {
 				t.Fatalf("EstimateFromRat(%v) p=%d: %v", q, ctx.precision, err)
 			}
@@ -4578,7 +4580,7 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 			q.Neg(q)
 		}
 		got, gerr = scanValue(q, b, "Scan")
-		want, _, werr = fromRatExact(q, arith.arith(), "Scan")
+		want, _, werr = fromRatExact(q, budgetArith(arith), "Scan")
 		if bn, bd := uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()); b.MaxInputBytes != 0 && (bn+7)/8+(bd+7)/8 > b.MaxInputBytes {
 			if gerr == nil {
 				t.Fatalf("Scan(%v) passed the input-byte cap", q)

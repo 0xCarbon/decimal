@@ -25,24 +25,7 @@ func Sum(values ...Decimal) (Decimal, error) {
 // plus carries from k operands) must fit the digit cap before anything is
 // allocated; and the full charge is k + Σdᵢ + 2·t(L), t(L) = 1+(L−1)/9.
 func SumWithBudget(values []Decimal, budget Budget) (Decimal, error) {
-	return sumValues(values, budget.arith(), "SumWithBudget")
-}
-
-// SumShape describes a Sum's operands for EstimateSum without the values:
-// their count, their total coefficient digits, the smallest exponent, the
-// largest adjusted exponent of a nonzero operand, and whether any operand
-// is nonzero. ShapeOfSum builds it.
-type SumShape struct {
-	// Count is the number of operands.
-	Count int
-	// Digits is the total of their coefficient digits.
-	Digits uint64
-	// MinExponent is the smallest operand exponent.
-	MinExponent int32
-	// MaxAdjusted is the largest adjusted exponent of a nonzero operand.
-	MaxAdjusted int64
-	// Nonzero reports whether any operand is nonzero.
-	Nonzero bool
+	return sumValues(values, budgetArith(budget), "SumWithBudget")
 }
 
 // ShapeOfSum reads the SumShape of values in one pass over their headers.

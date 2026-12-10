@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // The independent trigonometric oracle. It shares no code with production: π
@@ -629,7 +631,7 @@ func TestTrigonometricLargeArgumentsAndSaturation(t *testing.T) {
 	}
 	huge := New(1, 2000000000)
 	w := uint64(1 << 22)
-	bound, _ := BoundEvaluation(Budget{MaxWork: w})
+	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var err error
 	used := coldAllocatedWithin(func() {
 		_, _, err = huge.SinWithContext(mustContext(t, 16, TiesToEven).WithBudget(Budget{MaxWork: w}))

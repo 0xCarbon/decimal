@@ -437,7 +437,7 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 			t.Errorf("%s must not exist: FMA has only a context form", name)
 		}
 	}
-	for _, name := range []string{"FMAWithContext", "EstimateFMA"} {
+	for _, name := range []string{"FMAWithContext"} {
 		if !found[name] {
 			t.Errorf("%s is missing: the exclusion check is vacuous", name)
 		}
@@ -652,24 +652,32 @@ func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
 }
 
 // TestLibraryImportsOnlyStandardPackages checks that the library has no
-// format-specific or third-party dependency: every import of the library
-// package's non-test files is a standard-library path (no dot in its first
-// element, so no YAML, CBOR, MessagePack or sibling module), none is an
-// in-module subpackage, and the library go.mod carries no require or
-// replace directive.
+// format-specific or third-party dependency: every import of the root library
+// package's non-test files is either a standard-library path (no dot in its
+// first element, so no YAML, CBOR, MessagePack or external module) or an
+// in-module core/* or internal/* package, and the library go.mod carries no
+// require or replace directive.
 func TestLibraryImportsOnlyStandardPackages(t *testing.T) {
 	t.Parallel()
 	s := parseExportedSurface(t)
 	if len(s.imports) < 30 {
 		t.Fatalf("parsed only %d imports", len(s.imports))
 	}
-	for _, path := range s.imports {
-		first, _, _ := strings.Cut(path, "/")
-		if strings.Contains(first, ".") || strings.HasPrefix(path, "github.com/0xCarbon/decimal") {
-			t.Errorf("library imports non-standard package %q", path)
+	const modPrefix = "github.com/0xCarbon/decimal/"
+	for _, imp := range s.imports {
+		if strings.HasPrefix(imp, modPrefix) {
+			sub := strings.TrimPrefix(imp, modPrefix)
+			if !strings.HasPrefix(sub, "core/") && !strings.HasPrefix(sub, "internal/") {
+				t.Errorf("root package imports disallowed in-module package %q", imp)
+			}
+			continue
 		}
-		if regexp.MustCompile(`(?i)yaml|cbor|msgpack|messagepack`).MatchString(path) {
-			t.Errorf("library imports a format-specific package %q", path)
+		first, _, _ := strings.Cut(imp, "/")
+		if strings.Contains(first, ".") {
+			t.Errorf("library imports non-standard package %q", imp)
+		}
+		if regexp.MustCompile(`(?i)yaml|cbor|msgpack|messagepack`).MatchString(imp) {
+			t.Errorf("library imports a format-specific package %q", imp)
 		}
 	}
 	mod, err := os.ReadFile("go.mod")
@@ -686,61 +694,113 @@ func TestLibraryImportsOnlyStandardPackages(t *testing.T) {
 	}
 }
 
-// TestModuleHasOnePublicPackage checks that the module has a single public
-// package: walking the module (nested modules excluded), the root is package
-// decimal with the whole exported surface, no internal/ package exists, and
-// every other Go package is either a command (package main, the tools) or
-// exports nothing (the benchmarks package holds only tests and doc).
-func TestModuleHasOnePublicPackage(t *testing.T) {
+// TestThreeTierPackageDAGPolicy validates the module's 3-tier repository layout
+// and acyclic dependency DAG:
+//   - Exact allowed public packages: root "." ("decimal"),
+//     core/{fixed,arith,limbs,ball,text,cost}, and benchmarks/workloads.
+//   - All internal/* packages remain strictly private and never import root or
+//     core/*.
+//   - core/* packages never import root (or tools/benchmarks).
+//   - The in-module import graph across root, core/*, and internal/* is acyclic.
+//   - Every other non-main package (e.g. benchmarks) exports nothing.
+func TestThreeTierPackageDAGPolicy(t *testing.T) {
 	t.Parallel()
+	const modPath = "github.com/0xCarbon/decimal"
+	allowedPublic := map[string]bool{
+		".":                    true,
+		"core/fixed":           true,
+		"core/arith":           true,
+		"core/limbs":           true,
+		"core/ball":            true,
+		"core/text":            true,
+		"core/cost":            true,
+		"benchmarks/workloads": true,
+	}
 	skip := map[string]bool{"testdata": true, "dist": true, "node_modules": true}
 	fset := token.NewFileSet()
 	packages := map[string]string{}
-	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+	graph := map[string][]string{}
+	err := filepath.WalkDir(".", func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if path != "." && (skip[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
+			if p != "." && (skip[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
 				return filepath.SkipDir
 			}
-			if _, err := os.Stat(filepath.Join(path, "go.mod")); path != "." && err == nil {
+			if _, err := os.Stat(filepath.Join(p, "go.mod")); p != "." && err == nil {
 				return filepath.SkipDir // a nested module is not part of this module
 			}
-			if d.Name() == "internal" {
-				t.Errorf("module has an internal package at %s", path)
-			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
 			return nil
 		}
-		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(fset, p, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return err
 		}
-		dir := filepath.Dir(path)
+		dir := filepath.ToSlash(filepath.Dir(p))
 		packages[dir] = f.Name.Name
-		if dir == "." || f.Name.Name == "main" || dir == filepath.Join("benchmarks", "workloads") {
+
+		isInternal := dir == "internal" || strings.HasPrefix(dir, "internal/")
+		isCore := dir == "core" || strings.HasPrefix(dir, "core/")
+		isRoot := dir == "."
+
+		// Validate 3-tier DAG edges on non-test imports.
+		if isRoot || isCore || isInternal {
+			fromPkg := modPath
+			if !isRoot {
+				fromPkg = modPath + "/" + dir
+			}
+			for _, spec := range f.Imports {
+				imp, _ := strconv.Unquote(spec.Path.Value)
+				if imp != modPath && !strings.HasPrefix(imp, modPath+"/") {
+					continue
+				}
+				sub := ""
+				if imp != modPath {
+					sub = strings.TrimPrefix(imp, modPath+"/")
+				}
+				toRoot := sub == ""
+				toCore := sub == "core" || strings.HasPrefix(sub, "core/")
+				toInternal := sub == "internal" || strings.HasPrefix(sub, "internal/")
+				switch {
+				case isInternal && !toInternal:
+					t.Errorf("%s: internal package must not import %s", p, imp)
+				case isCore && (toRoot || (!toCore && !toInternal)):
+					t.Errorf("%s: core package must not import %s", p, imp)
+				case isRoot && !toRoot && !toCore && !toInternal:
+					t.Errorf("%s: root package must not import %s", p, imp)
+				}
+				if !slices.Contains(graph[fromPkg], imp) {
+					graph[fromPkg] = append(graph[fromPkg], imp)
+				}
+			}
+		}
+
+		// Public export allowlist: allowedPublic, package main (tools), and
+		// private internal/* packages may declare exported identifiers.
+		if allowedPublic[dir] || f.Name.Name == "main" || isInternal {
 			return nil
 		}
 		for _, decl := range f.Decls {
 			switch decl := decl.(type) {
 			case *ast.FuncDecl:
 				if decl.Name.IsExported() {
-					t.Errorf("%s exports %s outside the root package", path, decl.Name.Name)
+					t.Errorf("%s exports %s outside allowed public packages", p, decl.Name.Name)
 				}
 			case *ast.GenDecl:
 				for _, spec := range decl.Specs {
 					switch spec := spec.(type) {
 					case *ast.TypeSpec:
 						if spec.Name.IsExported() {
-							t.Errorf("%s exports type %s outside the root package", path, spec.Name.Name)
+							t.Errorf("%s exports type %s outside allowed public packages", p, spec.Name.Name)
 						}
 					case *ast.ValueSpec:
 						for _, n := range spec.Names {
 							if n.IsExported() {
-								t.Errorf("%s exports %s outside the root package", path, n.Name)
+								t.Errorf("%s exports %s outside allowed public packages", p, n.Name)
 							}
 						}
 					}
@@ -752,11 +812,54 @@ func TestModuleHasOnePublicPackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if packages["."] != "decimal" || len(packages) < 5 {
-		t.Fatalf("module packages %v: want the root package decimal plus the tool and benchmark packages", packages)
+	// Every allowed public package must exist.
+	for dir := range allowedPublic {
+		if packages[dir] == "" {
+			t.Errorf("expected allowed public package %q not found", dir)
+		}
 	}
-	if packages["benchmarks"] == "" || packages[filepath.Join("tools", "benchcmp")] != "main" {
+	if packages["."] != "decimal" {
+		t.Fatalf("root package = %q, want decimal", packages["."])
+	}
+	if packages["benchmarks"] == "" || packages["tools/benchcmp"] != "main" {
 		t.Fatalf("walk missed known packages: %v", packages)
+	}
+	// Verify internal/* contains private packages.
+	hasInternal := false
+	for dir := range packages {
+		if strings.HasPrefix(dir, "internal/") {
+			hasInternal = true
+			break
+		}
+	}
+	if !hasInternal {
+		t.Fatal("expected at least one private internal/* package")
+	}
+	// Verify the in-module DAG is strictly acyclic (3-color DFS).
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := map[string]int{}
+	var dfs func(node string, stack []string)
+	dfs = func(node string, stack []string) {
+		state[node] = visiting
+		stack = append(stack, node)
+		for _, next := range graph[node] {
+			switch state[next] {
+			case visiting:
+				t.Errorf("import cycle detected: %s -> %s", strings.Join(stack, " -> "), next)
+			case unvisited:
+				dfs(next, stack)
+			}
+		}
+		state[node] = visited
+	}
+	for node := range graph {
+		if state[node] == unvisited {
+			dfs(node, nil)
+		}
 	}
 }
 
@@ -818,7 +921,7 @@ func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{"cost.go", "integer.go", "rational.go", "sql.go"}; !slices.Equal(importers, want) {
+	if want := []string{"integer.go", "rational.go", "sql.go"}; !slices.Equal(importers, want) {
 		t.Errorf("math/big importers = %v; want only the boundary files %v", importers, want)
 	}
 }

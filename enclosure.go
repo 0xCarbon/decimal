@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // The enclosure engine. A value is enclosed between two exact endpoints on
@@ -763,9 +765,9 @@ func (ev *evaluator) publish(r []uint32, exponent int64, neg bool) Decimal {
 		ev.fail(s)
 		return Decimal{}
 	}
-	var tally costTally
+	var tally tariff.Tally
 	heap := publishBytes(&tally, n, uint64(len(r)))
-	if tally.overflow {
+	if tally.Overflow {
 		ev.fail(evaluationStatus{code: ErrInsufficientStorage})
 		return Decimal{}
 	}

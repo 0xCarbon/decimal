@@ -1280,11 +1280,11 @@ func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePi
 		var got, general Decimal
 		var gotErr, generalErr error
 		if carrier == "string" {
-			got, gotErr = parseWithBudget(s, budget.text(), "ParseWithContext")
-			general, generalErr = parseGeneral(s, budget.text(), "ParseWithContext")
+			got, gotErr = parseWithBudget(s, budgetText(budget), "ParseWithContext")
+			general, generalErr = parseGeneral(s, budgetText(budget), "ParseWithContext")
 		} else {
-			got, gotErr = parseWithBudget([]byte(s), budget.text(), "ParseWithContext")
-			general, generalErr = parseGeneral([]byte(s), budget.text(), "ParseWithContext")
+			got, gotErr = parseWithBudget([]byte(s), budgetText(budget), "ParseWithContext")
+			general, generalErr = parseGeneral([]byte(s), budgetText(budget), "ParseWithContext")
 		}
 		if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
 			(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
@@ -1557,7 +1557,7 @@ func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
 				if !errors.As(gotErr, &g) || !errors.As(wantErr, &w) || g.Code != w.Code || g.Condition != w.Condition || g.Input != w.Input || g.Op != "ParseWithContext" {
 					t.Fatalf("%s %q %+v: error %#v, reference %#v", carrier, s, budget, gotErr, wantErr)
 				}
-				classes[g.Code.text()]++
+				classes[g.Code.Message()]++
 			}
 		}
 	}
@@ -1572,7 +1572,7 @@ func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
 // rounding-source scan, then the exact parse.
 func parseReferenceZeroPrecision[T Literal](s T, budget Budget) (Decimal, error) {
 	const op = "ParseWithContext"
-	src, err := scanRoundingSource(s, budget.text(), op)
+	src, err := scanRoundingSource(s, budgetText(budget), op)
 	if err != nil {
 		return Decimal{}, err
 	}

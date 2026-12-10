@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/0xCarbon/decimal/internal/codec"
 )
 
 // DisplayOptions selects rounding and a per-call budget. The zero value uses
@@ -135,7 +137,7 @@ func (d Decimal) fixedFallback(fractionalDigits uint64) (string, error) {
 // rounding mode and per-call budget.
 func (d Decimal) FixedWithOptions(fractionalDigits uint64, options DisplayOptions) (string, error) {
 	if options.Mode == TiesToEven {
-		if text, ok := d.fixedTiesToEvenAdmitted(fractionalDigits, options.Budget.display()); ok {
+		if text, ok := d.fixedTiesToEvenAdmitted(fractionalDigits, budgetDisplay(options.Budget)); ok {
 			return text, nil
 		}
 	}
@@ -145,7 +147,7 @@ func (d Decimal) FixedWithOptions(fractionalDigits uint64, options DisplayOption
 //go:noinline
 func (d Decimal) fixedWithOptionsFallback(fractionalDigits uint64, options DisplayOptions) (string, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, options.Budget.display()); ok {
+	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return string(buf[i:]), nil
 	}
 	return d.display(displayFixed, fractionalDigits, options, "FixedWithOptions")
@@ -265,8 +267,8 @@ type displayLimits struct {
 	MaxWork        uint64
 }
 
-// display is b's display axes.
-func (b Budget) display() displayLimits {
+// budgetDisplay returns b's display axes.
+func budgetDisplay(b Budget) displayLimits {
 	return displayLimits{MaxOutputBytes: b.MaxOutputBytes, MaxWork: b.MaxWork}
 }
 
@@ -360,7 +362,7 @@ func (d Decimal) scientificFallback(significantDigits uint64) (string, error) {
 func (d Decimal) ScientificWithOptions(significantDigits uint64, options DisplayOptions) (string, error) {
 	if options.Mode == TiesToEven {
 		var buf [scientificInlineMax]byte
-		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && options.Budget.display().admitsWord(d.words.lo, len(buf)-i) {
+		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && budgetDisplay(options.Budget).admitsWord(d.words.lo, len(buf)-i) {
 			return string(buf[i:]), nil
 		}
 	}
@@ -370,7 +372,7 @@ func (d Decimal) ScientificWithOptions(significantDigits uint64, options Display
 //go:noinline
 func (d Decimal) scientificWithOptionsFallback(significantDigits uint64, options DisplayOptions) (string, error) {
 	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, options.Budget.display()); ok {
+	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return string(wide[i:]), nil
 	}
 	return d.display(displayScientific, significantDigits, options, "ScientificWithOptions")
@@ -535,7 +537,7 @@ func (d Decimal) Engineering() (string, error) {
 // EngineeringWithBudget renders engineering notation under a per-call budget.
 func (d Decimal) EngineeringWithBudget(budget Budget) (string, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, budget.display()); ok {
+	if i, ok := d.engineeringInline(&buf, budgetDisplay(budget)); ok {
 		return string(buf[i:]), nil
 	}
 	return d.display(displayEngineering, 0, DisplayOptions{Budget: budget}, "EngineeringWithBudget")
@@ -599,7 +601,7 @@ func (d Decimal) AppendFixed(dst []byte, fractionalDigits uint64, options Displa
 		return d.appendDisplay(dst, displayFixed, fractionalDigits, options, "AppendFixed")
 	}
 	if options.Mode == TiesToEven {
-		if out, ok := d.appendFixedTiesToEven(dst, fractionalDigits, options.Budget.display()); ok {
+		if out, ok := d.appendFixedTiesToEven(dst, fractionalDigits, budgetDisplay(options.Budget)); ok {
 			return out, nil
 		}
 	}
@@ -609,7 +611,7 @@ func (d Decimal) AppendFixed(dst []byte, fractionalDigits uint64, options Displa
 //go:noinline
 func (d Decimal) appendFixedFallback(dst []byte, fractionalDigits uint64, options DisplayOptions) ([]byte, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, options.Budget.display()); ok {
+	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return append(dst, buf[i:]...), nil
 	}
 	return d.appendDisplay(dst, displayFixed, fractionalDigits, options, "AppendFixed")
@@ -624,7 +626,7 @@ func (d Decimal) AppendScientific(dst []byte, significantDigits uint64, options 
 	}
 	if options.Mode == TiesToEven {
 		var buf [scientificInlineMax]byte
-		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && options.Budget.display().admitsWord(d.words.lo, len(buf)-i) {
+		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && budgetDisplay(options.Budget).admitsWord(d.words.lo, len(buf)-i) {
 			return append(dst, buf[i:]...), nil
 		}
 	}
@@ -634,7 +636,7 @@ func (d Decimal) AppendScientific(dst []byte, significantDigits uint64, options 
 //go:noinline
 func (d Decimal) appendScientificFallback(dst []byte, significantDigits uint64, options DisplayOptions) ([]byte, error) {
 	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, options.Budget.display()); ok {
+	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
 		return append(dst, wide[i:]...), nil
 	}
 	return d.appendDisplay(dst, displayScientific, significantDigits, options, "AppendScientific")
@@ -644,7 +646,7 @@ func (d Decimal) appendScientificFallback(dst []byte, significantDigits uint64, 
 // is Engineering. On refusal it returns dst unchanged and the error.
 func (d Decimal) AppendEngineering(dst []byte, budget Budget) ([]byte, error) {
 	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, budget.display()); ok && appendInlineRoom(len(dst)) {
+	if i, ok := d.engineeringInline(&buf, budgetDisplay(budget)); ok && appendInlineRoom(len(dst)) {
 		return append(dst, buf[i:]...), nil
 	}
 	return d.appendDisplay(dst, displayEngineering, 0, DisplayOptions{Budget: budget}, "AppendEngineering")
@@ -1012,18 +1014,14 @@ func (p *displayPlan) render() string {
 	// Output of at most 64 bytes stays in the sink's stack chunk and is
 	// converted once to an exactly sized string; longer output is flushed
 	// in chunks into a builder grown once to the planned size.
-	var s displaySink
 	var large strings.Builder
-	if p.size > uint64(len(s.chunk)) {
+	var s codec.DisplaySink
+	if p.size > uint64(s.ChunkLen()) {
 		large.Grow(int(p.size))
-		s.large = &large
+		s = codec.NewBuilderSink(&large)
 	}
 	p.emit(&s)
-	if s.large == nil {
-		return string(s.chunk[:s.n])
-	}
-	large.Write(s.chunk[:s.n])
-	return large.String()
+	return s.FinishString()
 }
 
 // appendTo appends the planned text to dst, grown once to fit it. The sink
@@ -1031,33 +1029,33 @@ func (p *displayPlan) render() string {
 func (p *displayPlan) appendTo(dst []byte) []byte {
 	n := len(dst)
 	dst = slices.Grow(dst, int(p.size))[:n+int(p.size)]
-	s := displaySink{out: dst[n:]}
+	s := codec.NewSliceSink(dst[n:])
 	p.emit(&s)
-	copy(s.out[s.off:], s.chunk[:s.n])
+	s.FinishSlice()
 	return dst
 }
 
 // emit writes the planned text through s.
-func (p *displayPlan) emit(s *displaySink) {
+func (p *displayPlan) emit(s *codec.DisplaySink) {
 	if p.negative {
-		s.put('-')
+		s.Put('-')
 	}
 	switch p.kind {
 	case displayFixed:
 		if p.count <= p.fractional {
-			s.put('0')
+			s.Put('0')
 			if p.fractional != 0 {
-				s.put('.')
+				s.Put('.')
 				for i := p.count; i < p.fractional; i++ {
-					s.put('0')
+					s.Put('0')
 				}
 			}
 		}
 		for i := uint64(0); i < p.count; i++ {
 			if p.count > p.fractional && p.fractional != 0 && i == p.count-p.fractional {
-				s.put('.')
+				s.Put('.')
 			}
-			s.put(p.coefficientDigit(i))
+			s.Put(p.coefficientDigit(i))
 		}
 	case displayScientific, displayEngineering:
 		leading := p.leading
@@ -1066,53 +1064,21 @@ func (p *displayPlan) emit(s *displaySink) {
 		}
 		for i := uint64(0); i < p.count; i++ {
 			if i == leading {
-				s.put('.')
+				s.Put('.')
 			}
-			s.put(p.coefficientDigit(i))
+			s.Put(p.coefficientDigit(i))
 		}
-		s.put('E')
+		s.Put('E')
 		if p.expNegative {
-			s.put('-')
+			s.Put('-')
 		} else {
-			s.put('+')
+			s.Put('+')
 		}
 		var scratch [20]byte
 		for _, c := range strconv.AppendUint(scratch[:0], p.expMagnitude, 10) {
-			s.put(c)
+			s.Put(c)
 		}
 	}
-}
-
-// displaySink collects rendered bytes in a stack chunk, flushing each full
-// chunk into dst when appending, else into large, which is set only when the
-// planned size exceeds the chunk.
-type displaySink struct {
-	chunk [64]byte
-	n     int
-	large *strings.Builder
-	out   []byte // the reserved append region, when appending
-	off   int    // bytes of out already filled
-}
-
-func (s *displaySink) put(c byte) {
-	if s.n == len(s.chunk) {
-		s.flush()
-	}
-	s.chunk[s.n] = c
-	s.n++
-}
-
-// flush stays out of line so that put, inlined at every byte, carries only
-// the chunk check.
-//
-//go:noinline
-func (s *displaySink) flush() {
-	if s.out != nil {
-		s.off += copy(s.out[s.off:], s.chunk[:])
-	} else {
-		s.large.Write(s.chunk[:])
-	}
-	s.n = 0
 }
 
 // Format implements the closed %v/%s, %f, and %e fmt verb set. An explicit
@@ -1179,29 +1145,13 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 	if width, ok := state.Width(); ok && width > len(text) {
 		padding := width - len(text)
 		leftAlign := state.Flag('-')
-		if !leftAlign && !writePadding(state, padding) {
+		if !leftAlign && !codec.WritePadding(state, padding) {
 			return
 		}
 		if _, err = io.WriteString(state, text); err == nil && leftAlign {
-			_ = writePadding(state, padding)
+			_ = codec.WritePadding(state, padding)
 		}
 		return
 	}
 	_, _ = io.WriteString(state, text)
-}
-
-// formatSpaces bounds each padding write to 4096 bytes; it is built once so
-// padding neither allocates nor refills a buffer per call.
-var formatSpaces = strings.Repeat(" ", 4096)
-
-// writePadding writes n spaces in bounded chunks, stopping at a write error.
-func writePadding(w io.Writer, n int) bool {
-	for n > 0 {
-		chunk := min(n, len(formatSpaces))
-		if _, err := io.WriteString(w, formatSpaces[:chunk]); err != nil {
-			return false
-		}
-		n -= chunk
-	}
-	return true
 }

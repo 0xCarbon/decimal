@@ -4,7 +4,8 @@ package decimal
 
 import (
 	"math"
-	"strconv"
+
+	"github.com/0xCarbon/decimal/core/arith"
 )
 
 // RoundingMode selects a decimal rounding rule for instructed operations.
@@ -26,48 +27,35 @@ import (
 //	TowardPositiveInfinity     2.3    2.4    2.4    2.5    2.4   -2.3   -2.3   -2.4   -2.3
 //	TowardNegativeInfinity     2.3    2.3    2.3    2.4    2.3   -2.4   -2.4   -2.5   -2.4
 //	Exact                      2.3 refused refused refused refused refused refused refused refused
-type RoundingMode uint8
+type RoundingMode = arith.RoundingMode
 
 const (
 	// TiesToEven rounds to the nearest value and a tie to the even digit
 	// (banker's rounding is TiesToEven): 2.35 → 2.4, 2.45 → 2.4,
 	// −2.35 → −2.4. It is the zero value and the default of every context.
-	TiesToEven RoundingMode = iota
+	TiesToEven RoundingMode = arith.TiesToEven
 	// TiesAwayFromZero rounds to the nearest value and a tie away from zero
 	// (commercial rounding is TiesAwayFromZero): 2.45 → 2.5, −2.35 → −2.4,
 	// −2.45 → −2.5. Select it explicitly for monetary rounding.
-	TiesAwayFromZero
+	TiesAwayFromZero = arith.TiesAwayFromZero
 	// TiesTowardZero rounds to the nearest value and a tie toward zero:
 	// 2.35 → 2.3, 2.36 → 2.4, −2.35 → −2.3.
-	TiesTowardZero
+	TiesTowardZero = arith.TiesTowardZero
 	// TowardZero truncates: 2.36 → 2.3, −2.35 → −2.3, −2.36 → −2.3.
-	TowardZero
+	TowardZero = arith.TowardZero
 	// AwayFromZero rounds any discarded nonzero digit away from zero:
 	// 2.34 → 2.4, −2.34 → −2.4, −2.35 → −2.4.
-	AwayFromZero
+	AwayFromZero = arith.AwayFromZero
 	// TowardPositiveInfinity rounds up (ceiling): 2.34 → 2.4, −2.35 → −2.3,
 	// −2.36 → −2.3.
-	TowardPositiveInfinity
+	TowardPositiveInfinity = arith.TowardPositiveInfinity
 	// TowardNegativeInfinity rounds down (floor): 2.36 → 2.3, −2.34 → −2.4,
 	// −2.35 → −2.4.
-	TowardNegativeInfinity
+	TowardNegativeInfinity = arith.TowardNegativeInfinity
 	// Exact refuses a value-changing round with a *Error trapping
 	// Inexact: 2.30 → 2.3, while 2.35 and −2.35 are refused.
-	Exact
+	Exact = arith.Exact
 )
-
-var roundingModeNames = [...]string{
-	"TiesToEven", "TiesAwayFromZero", "TiesTowardZero", "TowardZero",
-	"AwayFromZero", "TowardPositiveInfinity", "TowardNegativeInfinity", "Exact",
-}
-
-// String returns the mode's identifier, or RoundingMode(n) for an unknown mode.
-func (m RoundingMode) String() string {
-	if int(m) < len(roundingModeNames) {
-		return roundingModeNames[m]
-	}
-	return "RoundingMode(" + strconv.Itoa(int(m)) + ")"
-}
 
 // ExponentGuards gives optional adjusted-exponent bounds to NewContext.
 // Emin and Emax are inclusive bounds on adjusted exponents; a nonnil pointer
@@ -159,6 +147,19 @@ func (c Context) Budget() Budget {
 	return Budget{MaxInputBytes: c.inputBytes, MaxDigits: c.arith.MaxDigits, MaxWork: c.arith.MaxWork}
 }
 
+// Spec returns the pure numerical specification of c (working precision,
+// rounding mode, and optional adjusted-exponent guards) for lower-level
+// packages such as core/cost.
+func (c Context) Spec() arith.ContextSpec {
+	return arith.ContextSpec{
+		Precision: c.precision,
+		Rounding:  c.rounding,
+		Emin:      c.guards.Emin,
+		Emax:      c.guards.Emax,
+		Guarded:   c.guarded,
+	}
+}
+
 // guardsOf is the context's guard pair as NewContext takes it.
 func (c Context) guardsOf() *ExponentGuards {
 	if !c.guarded {
@@ -217,7 +218,7 @@ func (c Context) WithoutGuards() Context {
 // display, which take a Budget directly. Every budget is valid; the
 // receiver is not mutated.
 func (c Context) WithBudget(b Budget) Context {
-	c.arith = b.arith()
+	c.arith = budgetArith(b)
 	c.inputBytes = b.MaxInputBytes
 	return c
 }

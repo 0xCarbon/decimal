@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/tables"
 )
 
 // float64Oracle is the independent binary64 egress oracle: the exact value
@@ -1081,7 +1083,9 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 	check := func(name string, first, count int, base, step int64) {
 		for j := range count {
 			p := new(big.Int).Exp(big.NewInt(base), big.NewInt(step*int64(j)), nil)
-			for _, limb := range float64DyadicLimbs[float64DyadicOffsets[first+j]:float64DyadicOffsets[first+j+1]] {
+			start, end := tables.Float64DyadicRange(first + j)
+			for idx := start; idx < end; idx++ {
+				limb := tables.Float64DyadicLimb(idx)
 				var r big.Int
 				p.QuoRem(p, billion, &r)
 				if r.Uint64() != uint64(limb) {
@@ -1093,8 +1097,8 @@ func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
 			}
 		}
 	}
-	check("five", 0, float64TwoPowers, 5, 13)
-	check("two", float64TwoPowers, len(float64DyadicOffsets)-1-float64TwoPowers, 2, 29)
+	check("five", 0, tables.Float64TwoPowers, 5, 13)
+	check("two", tables.Float64TwoPowers, tables.Float64DyadicOffsetsLen-1-tables.Float64TwoPowers, 2, 29)
 	rng := rand.New(rand.NewPCG(61, 4))
 	for e := int64(-1075); e <= 1024; e++ {
 		for _, m := range []uint64{1, 3, 1<<53 - 1, 1<<55 - 1, rng.Uint64() >> 9} {

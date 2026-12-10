@@ -3,12 +3,17 @@
 package decimal_test
 
 import (
+	"database/sql"
+	"database/sql/driver"
+	"encoding"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/doc"
 	"go/parser"
 	"go/token"
+	"hash/maphash"
 	"io/fs"
 	"maps"
 	"os"
@@ -19,6 +24,23 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	decimal "github.com/0xCarbon/decimal"
+)
+
+// Compile-time stdlib interface conformance assertions (kept in tests so root
+// doc.go does not import database/sql, encoding/json, etc.).
+var (
+	_ encoding.TextMarshaler          = decimal.Decimal{}
+	_ encoding.TextAppender           = decimal.Decimal{}
+	_ encoding.TextUnmarshaler        = (*decimal.Decimal)(nil)
+	_ json.Marshaler                  = decimal.Decimal{}
+	_ json.Unmarshaler                = (*decimal.Decimal)(nil)
+	_ driver.Valuer                   = decimal.Decimal{}
+	_ driver.Valuer                   = decimal.NullDecimal{}
+	_ sql.Scanner                     = (*decimal.Decimal)(nil)
+	_ sql.Scanner                     = (*decimal.NullDecimal)(nil)
+	_ maphash.Hasher[decimal.Decimal] = decimal.Hasher{}
 )
 
 // roundingVocabularyViolations reports the rounding vocabulary breaks in
@@ -252,7 +274,7 @@ func TestAdaptiveEvaluationIsDocumented(t *testing.T) {
 			pkgDoc = strings.Join(strings.Fields(doc), " ")
 		}
 	}
-	for _, want := range []string{"[Decimal.Exp], [Decimal.Ln], [Decimal.Log10] and [Decimal.PowDecimal] (a Decimal exponent) are correctly rounded", "correctly in every mode", "[BoundEvaluation]"} {
+	for _, want := range []string{"[Decimal.Exp], [Decimal.Ln], [Decimal.Log10] and [Decimal.PowDecimal] (a Decimal exponent) are correctly rounded", "correctly in every mode", "BoundEvaluation"} {
 		if !strings.Contains(pkgDoc, want) {
 			t.Errorf("package doc lacks %q", want)
 		}

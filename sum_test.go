@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // sumOperands draws k signed operands: mostly short inline coefficients,
@@ -276,7 +278,7 @@ func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
 	values := []Decimal{New(1, 2_000_000_000), New(1, -2_000_000_000)}
 	p, _ := sumScan(values)
 	_, _, planErr := sumScratch(p.envelope, "Sum")
-	_, estimateErr := EstimateSum(ShapeOfSum(values...))
+	_, estimateErr := cost.EstimateSum(ShapeOfSum(values...))
 	if (planErr == nil) != (estimateErr == nil) {
 		t.Fatalf("plan %v, estimate %v", planErr, estimateErr)
 	}

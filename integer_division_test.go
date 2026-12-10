@@ -191,7 +191,7 @@ func quoRemPair(rng *rand.Rand) (Decimal, Decimal) {
 // countedQuoRem runs the private kernel with the test seam.
 func countedQuoRem(x, y Decimal, op intDivOp, ctx Context, budget Budget, force intDivForce) (Decimal, Conditions, error, quoRemCount) {
 	c := quoRemCount{force: force}
-	d, cond, err := x.intDivide(y, op, ctx, budget.arith(), "counted", &c)
+	d, cond, err := x.intDivide(y, op, ctx, budgetArith(budget), "counted", &c)
 	return d, cond, err, c
 }
 

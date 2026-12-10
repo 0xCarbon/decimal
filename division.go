@@ -40,7 +40,7 @@ func (d Decimal) DivToExponent(other Decimal, targetExponent int32, mode Roundin
 
 // DivToExponentWithBudget is DivToExponent with checked quotas.
 func (d Decimal) DivToExponentWithBudget(other Decimal, targetExponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return d.divToExponent(other, targetExponent, mode, budget.arith(), "DivToExponentWithBudget")
+	return d.divToExponent(other, targetExponent, mode, budgetArith(budget), "DivToExponentWithBudget")
 }
 
 // divHalf classifies the discarded part of a truncated quotient against

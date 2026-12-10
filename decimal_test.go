@@ -721,10 +721,6 @@ func TestDecimalCrossesCallsInRegisters(t *testing.T) {
 	}
 }
 
-// ValidRepresentationForTest exposes the representation invariant to the
-// external public-API fuzz suite. It exists only in the test build.
-func ValidRepresentationForTest(d Decimal) bool { return d.validRepresentation() }
-
 // TestDecimalPackedMetadataPreservesFullExponentSign pins metadata packing
 // against hand-derived full-int32 exponent and sign vectors, for both storage
 // bands and zero. Every constructor and pure update must preserve the cohort,

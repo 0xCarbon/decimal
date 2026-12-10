@@ -115,7 +115,8 @@
 // exact values or refuse as Div does. A negative Ln or Log10 operand, and
 // a negative base with a noninteger exponent, are invalid; zero is
 // ErrDivisionByZero. Their [Budget] bounds a whole attempt,
-// success or refusal, and [BoundEvaluation] turns it into a heap bound.
+// success or refusal, and [github.com/0xCarbon/decimal/core/cost.BoundEvaluation]
+// turns it into a heap bound.
 //
 // The trigonometric and hyperbolic functions ([Decimal.Sin], [Decimal.Cos],
 // [Decimal.Tan], [Decimal.Asin], [Decimal.Acos], [Decimal.Atan],
@@ -149,16 +150,16 @@
 // only refuses work before allocating; it never changes a result. Zero
 // fields mean no caller limit.
 //
-// To charge its own meter before calling, a caller asks an estimator:
-// [EstimateMul], [EstimateDiv], [EstimateFromRat],
-// [EstimateParse] and their peers take operand [Shape] values (from
+// To charge its own meter before calling, a caller asks an estimator in
+// package core/cost: EstimateMul, EstimateDiv, EstimateFromRat,
+// EstimateParse and their peers take operand [Shape] values (from
 // [Decimal.Shape]) or sizes and return a [Cost]: the work units, digits,
 // bytes and heap allocation the call can consume, without allocating. A
 // budget built from a Cost (for example [Cost.Budget]) always
 // admits the call, and within a family time is affine in charged units, so
 // a work cap bounds latency. The adaptive functions have no completion
 // estimate: their Budget caps evaluation units shared by every
-// phase of one attempt, and [BoundEvaluation] bounds its cumulative heap.
+// phase of one attempt, and core/cost.BoundEvaluation bounds its cumulative heap.
 //
 // # Display and interoperation
 //
@@ -192,7 +193,7 @@
 //
 // Every operation failure is an [*Error]: [errors.Is] matches its
 // [ErrorCode], or for a trapped condition set the code of each trapped
-// condition; the Estimate functions and [BoundEvaluation] return a bare
+// condition; the core/cost Estimate functions and BoundEvaluation return a bare
 // ErrorCode. An Error's Op names the exported function (Text for every
 // text encoder), Condition the GDA condition, Input the text of a
 // parse failure, Remedy the instruction that avoids a refusal, and Resource
@@ -212,24 +213,3 @@
 // the design is what it is). Their Go
 // examples are the runnable examples of this package.
 package decimal
-
-import (
-	"database/sql"
-	"database/sql/driver"
-	"encoding"
-	"encoding/json"
-	"hash/maphash"
-)
-
-var (
-	_ encoding.TextMarshaler   = Decimal{}
-	_ encoding.TextAppender    = Decimal{}
-	_ encoding.TextUnmarshaler = (*Decimal)(nil)
-	_ json.Marshaler           = Decimal{}
-	_ json.Unmarshaler         = (*Decimal)(nil)
-	_ driver.Valuer            = Decimal{}
-	_ driver.Valuer            = NullDecimal{}
-	_ sql.Scanner              = (*Decimal)(nil)
-	_ sql.Scanner              = (*NullDecimal)(nil)
-	_ maphash.Hasher[Decimal]  = Hasher{}
-)

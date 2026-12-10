@@ -82,7 +82,7 @@ func FromRatToExponent(r *big.Rat, targetExponent int32, mode RoundingMode) (Dec
 
 // FromRatToExponentWithBudget is FromRatToExponent with checked quotas.
 func FromRatToExponentWithBudget(r *big.Rat, targetExponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	limit := budget.arith()
+	limit := budgetArith(budget)
 	if mode <= Exact {
 		if n, d, ok := ratInlineOperands(r); ok {
 			if result, events, refused, ok := inlineDivToExponent(n, d, targetExponent, mode); ok && !refused &&
@@ -1060,7 +1060,7 @@ func (d Decimal) ratInlineAdmitted(budget Budget) bool {
 	if d.slow != nil || d.words.hi != 0 || c == 0 || e >= 0 || e < -19 {
 		return false
 	}
-	if budget.admitsConversion(inlineRatEgressDigits, inlineRatEgressWork) {
+	if budgetAdmitsConversion(&budget, inlineRatEgressDigits, inlineRatEgressWork) {
 		return true
 	}
 	j := uint64(-e)

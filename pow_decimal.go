@@ -6,6 +6,9 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 const powDecimalRemedy = "non-terminating power: supply a finite-precision context (PowDecimalWithContext)"
@@ -212,16 +215,10 @@ func powSaturatedProduct(y Decimal, e int32) int64 {
 // admitted as one phase of Pow's completion Cost (its work plus cumulative
 // heap bound), then the adaptive family's result digit cap.
 func (ev *evaluator) powInt32(x Decimal, n int32, ctx Context, op string) (Decimal, Conditions, error) {
-	var cost Cost
-	var err error
-	if ctx.precision == 0 {
-		cost, err = estimatePow(x.Shape(), n)
-	} else {
-		cost, err = EstimatePow(x.Shape(), n, ctx)
-	}
+	est, err := cost.EstimatePow(x.Shape(), n, ctx.Spec())
 	switch {
 	case err == nil:
-		ev.fail(ev.meter.phase(cost.WorkUnits, cost.HeapBytes))
+		ev.fail(ev.meter.phase(est.WorkUnits, est.HeapBytes))
 	case err == ErrInsufficientStorage && ev.meter.budget.MaxWork != 0:
 		ev.fail(ev.meter.unitRefusal())
 	default:
@@ -622,11 +619,11 @@ func (ev *evaluator) shiftLeftDigits(s []uint32, k uint64) []uint32 {
 // buffer also holds pad more digits and a carry limb.
 func (ev *evaluator) intProduct(root []uint32, m, e2, e5, pad uint64) (evalArena, []uint32) {
 	// Digits: m·digits(root) + e2·log10 2 + e5·log10 5 + 2, checked.
-	var tally costTally
+	var tally tariff.Tally
 	rootDigits := limbsDigits(root)
-	d := tally.add(tally.mul(m, rootDigits), e2/3+1, tally.mul(e5, 7)/10+1, 2)
-	padded := tally.add(d, pad)
-	if tally.overflow || padded > 1<<50 {
+	d := tally.Add(tally.Mul(m, rootDigits), e2/3+1, tally.Mul(e5, 7)/10+1, 2)
+	padded := tally.Add2(d, pad)
+	if tally.Overflow || padded > 1<<50 {
 		ev.fail(evaluationStatus{code: ErrInsufficientStorage})
 		return evalArena{}, nil
 	}

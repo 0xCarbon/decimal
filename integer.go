@@ -5,8 +5,9 @@ package decimal
 import (
 	"math/big"
 	"math/bits"
-	"reflect"
 	"runtime"
+
+	"github.com/0xCarbon/decimal/internal/unsafeutil"
 )
 
 // FromInt64 constructs an exact decimal integer at exponent zero.
@@ -241,7 +242,7 @@ type bigIntIngressPlan struct {
 
 var runtimeBigIntTarget = bigIntTargetFor(runtime.GOOS, runtime.GOARCH, uint64(bits.UintSize))
 
-var slowCoefficientSize = uint64(reflect.TypeFor[slowCoefficient]().Size())
+var slowCoefficientSize = uint64(unsafeutil.Sizeof[slowCoefficient]())
 
 func bigIntIngressRuntimeTarget() bigIntTarget {
 	return runtimeBigIntTarget
@@ -677,7 +678,7 @@ func bigIntEgressAdmitted(digits, resultDigits uint64, budget *Budget) bool {
 //
 //go:noinline
 func (d Decimal) bigIntInlineAdmitted(budget Budget) bool {
-	if budget.admitsConversion(inlineResultDigits, inlineBigIntWork) {
+	if budgetAdmitsConversion(&budget, inlineResultDigits, inlineBigIntWork) {
 		return true
 	}
 	digits := inlineDigits(d.words)

@@ -21,6 +21,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // echoDriver is a stdlib-only database/sql driver whose single query
@@ -656,10 +658,10 @@ func TestScanBigFloatRefused(t *testing.T) {
 				if count := testing.AllocsPerRun(20, func() { _ = run() }); count > 2 {
 					t.Errorf("%T refusal allocations = %g, want <=2", src, count)
 				}
-				if _, err := EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
+				if _, err := cost.EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
 					t.Fatal(err)
 				}
-				if count := testing.AllocsPerRun(20, func() { _, _ = EstimateScan(src, Budget{}) }); count != 0 {
+				if count := testing.AllocsPerRun(20, func() { _, _ = cost.EstimateScan(src, Budget{}) }); count != 0 {
 					t.Errorf("float estimator allocated %g", count)
 				}
 			}
@@ -891,7 +893,7 @@ func TestScanMathBigExponentPrecharge(t *testing.T) {
 		if !errors.Is(err, tc.code) || !errors.As(err, &oe) || oe.Op != "ScanWithBudget" || oe.Condition != condition {
 			t.Fatalf("top %d: %v, want %v/%v", tc.top, err, tc.code, condition)
 		}
-		_, estErr := EstimateScan(r, Budget{})
+		_, estErr := cost.EstimateScan(r, Budget{})
 		if tc.code == ErrExponentRange {
 			if !errors.Is(estErr, ErrExponentRange) {
 				t.Errorf("exponent estimator: %v", estErr)
@@ -1110,7 +1112,7 @@ func TestScanEveryIntegerKind(t *testing.T) {
 		if err := n.Scan(src); err != nil || !n.Valid || n.Decimal.String() != want {
 			t.Fatalf("NullDecimal.Scan(%T %v) = %+v, %v", src, src, n, err)
 		}
-		c, err := EstimateScan(src, Budget{})
+		c, err := cost.EstimateScan(src, Budget{})
 		if err != nil || c.Digits != uint64(len(strings.TrimPrefix(want, "-"))) {
 			t.Fatalf("EstimateScan(%T %v) = %+v, %v", src, src, c, err)
 		}
@@ -1137,7 +1139,7 @@ func TestScanEveryIntegerKind(t *testing.T) {
 		if err := wide.Scan(float64(f)); err != nil || !sameCohort(d, wide) {
 			t.Fatalf("Scan(float32 %v) = %v, float64 path %v", f, d, wide)
 		}
-		if c, err := EstimateScan(f, Budget{}); err != nil || d.ScanWithBudget(f, c.Budget()) != nil {
+		if c, err := cost.EstimateScan(f, Budget{}); err != nil || d.ScanWithBudget(f, c.Budget()) != nil {
 			t.Fatalf("EstimateScan(float32 %v) = %+v, %v", f, c, err)
 		}
 	}

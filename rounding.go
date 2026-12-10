@@ -203,7 +203,7 @@ func (d Decimal) RoundToMultiple(m Decimal, mode RoundingMode) (Decimal, Conditi
 // quotient's N_r digits, plus the Mul charge of r·m. The digit cap bounds
 // the result, which has at most N_r + digits(m) digits.
 func (d Decimal) RoundToMultipleWithBudget(m Decimal, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return d.roundToMultiple(m, mode, budget.arith(), "RoundToMultipleWithBudget")
+	return d.roundToMultiple(m, mode, budgetArith(budget), "RoundToMultipleWithBudget")
 }
 
 func (d Decimal) roundToMultiple(m Decimal, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {

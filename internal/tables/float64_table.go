@@ -2,15 +2,32 @@
 
 // SPDX-License-Identifier: Apache-2.0
 
-package decimal
+package tables
 
 const (
-	float64TableMin = -363
-	float64TableMax = 308
+	Float64TableMin         = -363
+	Float64TableMax         = 308
+	Float64TwoPowers        = 83
+	Float64DyadicOffsetsLen = 120
 )
 
-// float64Powers[q−float64TableMin] is {hi, lo} of the leading 128 bits
-// of 5^q (see float64PowerExponent).
+// Float64Power returns {hi, lo} of the leading 128 bits of 5^q for
+// i = q - Float64TableMin.
+func Float64Power(i int) [2]uint64 { return float64Powers[i] }
+
+// Float64DyadicLimb returns limb i of the concatenated base-10^9 dyadic table.
+func Float64DyadicLimb(i int) uint32 { return float64DyadicLimbs[i] }
+
+// Float64DyadicOffset returns offset i into the concatenated base-10^9 dyadic table.
+func Float64DyadicOffset(i int) uint16 { return float64DyadicOffsets[i] }
+
+// Float64DyadicRange returns the [start, end) limb bounds for dyadic power index power.
+func Float64DyadicRange(power int) (start, end int) {
+	return int(float64DyadicOffsets[power]), int(float64DyadicOffsets[power+1])
+}
+
+// float64Powers[q-Float64TableMin] is {hi, lo} of the leading 128 bits
+// of 5^q.
 var float64Powers = [672][2]uint64{
 	{0x8D0DC4C4DD62D064, 0x714F618606453394}, // 5^-363
 	{0xB05135F614BB847D, 0x8DA339E787D6807A}, // 5^-362
@@ -689,9 +706,7 @@ var float64Powers = [672][2]uint64{
 // float64DyadicLimbs holds 5^(13j) for j = 0…82, then 2^(29j) for
 // j = 0…35, as base-10^9 limbs, low limb first. Power i spans
 // [float64DyadicOffsets[i], float64DyadicOffsets[i+1]); the powers of two
-// start at i = float64TwoPowers.
-const float64TwoPowers = 83
-
+// start at i = Float64TwoPowers.
 var float64DyadicLimbs = [4115]uint32{
 	1, 220703125, 1, 384765625, 490116119, 1, 830078125, 545856475,
 	818989403, 1, 181640625, 847263336, 250313080, 220446049, 2, 564453125,

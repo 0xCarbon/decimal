@@ -1101,7 +1101,7 @@ func TestFMAReductionMatchesUnreduced(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, wantConditions, wantErr := product.contextAddSub(z, ctx.withLimits(unlimited.arith()), "FMAWithContext", false, false, nil)
+		want, wantConditions, wantErr := product.contextAddSub(z, ctx.withLimits(budgetArith(unlimited)), "FMAWithContext", false, false, nil)
 		for _, budget := range []Budget{{}, unlimited} {
 			got, conditions, err := x.FMAWithContext(y, z, ctx.WithBudget(budget))
 			if !sameRepresentation(got, want) || conditions != wantConditions || (err == nil) != (wantErr == nil) {

@@ -344,7 +344,7 @@ func ParseToExponent[T Literal](s T, exponent int32, mode RoundingMode) (Decimal
 // MaxInputBytes counts len(s) before scanning, and MaxDigits caps
 // the result's coefficient digits before it is allocated.
 func ParseToExponentWithBudget[T Literal](s T, exponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return parseToExponent(s, exponent, mode, budget.text(), "ParseToExponentWithBudget")
+	return parseToExponent(s, exponent, mode, budgetText(budget), "ParseToExponentWithBudget")
 }
 
 // ParseWithContext rounds the literal's exact value once to the context

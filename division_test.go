@@ -1753,7 +1753,7 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 			}
 			budget := budgets[rng.IntN(len(budgets))]
 			gotB, gotBC, gotBE := x.DivToExponentWithBudget(y, target, m, budget)
-			wantB, wantBC, wantBE := x.divToExponentLimbs(y, target, m, budget.arith(), "DivToExponentWithBudget")
+			wantB, wantBC, wantBE := x.divToExponentLimbs(y, target, m, budgetArith(budget), "DivToExponentWithBudget")
 			if !divSameResult(gotB, gotBC, gotBE, wantB, wantBC, wantBE) {
 				t.Fatalf("%s DivToExponentWithBudget(%d, %v, %+v): fast %v %v %v, general %v %v %v", label, target, m, budget, gotB, gotBC, gotBE, wantB, wantBC, wantBE)
 			}

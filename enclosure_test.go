@@ -10,6 +10,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // enclosureRat is an endpoint as an exact rational.
@@ -277,7 +279,7 @@ func TestEvaluationBudgetBoundsWholeCall(t *testing.T) {
 			if w == 0 {
 				continue
 			}
-			bound, err := BoundEvaluation(Budget{MaxWork: w})
+			bound, err := cost.BoundEvaluation(Budget{MaxWork: w})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -390,7 +392,7 @@ func TestEvaluationFinalizationOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := uint64(1 << 20)
-	bound, _ := BoundEvaluation(Budget{MaxWork: w})
+	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var got Decimal
 	var c Conditions
 	used := coldAllocatedWithin(func() { got, c, err = New(2, 0).LnWithContext(trap.WithBudget(Budget{MaxWork: w})) }, bound.HeapBytes)
@@ -438,7 +440,7 @@ func TestEvaluationLongScanExhaustsUnits(t *testing.T) {
 	}
 	ctx := mustContext(t, 5, TiesToEven)
 	w := uint64(20000)
-	bound, _ := BoundEvaluation(Budget{MaxWork: w})
+	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
 	var limit *Error
 	used := coldAllocatedWithin(func() { _, _, err = x.LnWithContext(ctx.WithBudget(Budget{MaxWork: w})) }, bound.HeapBytes)
 	if !errors.As(err, &limit) || limit.Resource == 0 || used > bound.HeapBytes {

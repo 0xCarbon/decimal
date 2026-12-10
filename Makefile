@@ -66,7 +66,7 @@ help:
 	@echo "make bench-layouts     layout-randomized A/B via tools/benchcmp -layouts (OLD/NEW or OLD_DIR/LAYOUT_NULL)"
 	@echo "make bench-simd-tiers  interleaved GOEXPERIMENT=simd vs GOEXPERIMENT= (scalar) via tools/benchcmp"
 	@echo "make bench-incumbents  interleaved portfolio against other Go decimal libraries"
-	@echo "make generate          regenerate float64_table.go"
+	@echo "make generate          regenerate internal/tables/float64_table.go"
 
 check: vet fmt-check checkdeps checkstate test test-purego
 
@@ -105,7 +105,7 @@ checkdeps:
 	$(GO) run ./tools/checkdeps
 
 checkstate:
-	$(GO) run ./tools/checkstate .
+	$(GO) run ./tools/checkstate ./...
 
 # Provisioning downloads the corpus once and verifies every file's size and
 # SHA-256; a missing or altered corpus fails, it is never skipped.
@@ -224,7 +224,7 @@ bench-incumbents:
 	$(GO) run ./tools/benchcmp -dominance -ref decimal dist/incumbents.txt
 
 generate:
-	$(GO) run ./tools/float64table > float64_table.go.tmp && mv float64_table.go.tmp float64_table.go
+	$(GO) run ./tools/float64table -pkg tables -out internal/tables/float64_table.go
 
 clean:
 	rm -rf dist

@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // roundingOperand draws a signed decimal with up to maxDigits coefficient
@@ -346,11 +348,11 @@ func TestRoundToMultipleChargesAndEarlyRefusals(t *testing.T) {
 	if work := smallestWork(MustParse("0E-9"), m); work != 4 {
 		t.Fatalf("zero value: work %d, want 4", work)
 	}
-	if c, _ := EstimateRoundToMultiple(Shape{Exponent: -9}, m.Shape()); c.WorkUnits != 4 {
+	if c, _ := cost.EstimateRoundToMultiple(Shape{Exponent: -9}, m.Shape()); c.WorkUnits != 4 {
 		t.Fatalf("zero-value estimate %+v", c)
 	}
 	tiny := MustParse("1E-1000")
-	want, _ := EstimateDivToExponent(tiny.Shape(), Shape{Digits: m.CoefficientDigits()}, m.Exponent())
+	want, _ := cost.EstimateDivToExponent(tiny.Shape(), Shape{Digits: m.CoefficientDigits()}, m.Exponent())
 	if work := smallestWork(tiny, m); work != want.WorkUnits {
 		t.Fatalf("tiny value: work %d, want the DivToExponent estimate %d", work, want.WorkUnits)
 	}

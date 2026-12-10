@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 func TestContextPublicSignatureShapes(t *testing.T) {
@@ -389,15 +391,15 @@ func TestContextArithmeticZeroPrecisionPositiveBudgetParity(t *testing.T) {
 			var bareOp, contextOp string
 			switch tc.operation {
 			case "add":
-				bare, bareErr = tc.a.addSub(tc.b, tc.budget.arith(), "AddWithContext", false)
+				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "AddWithContext", false)
 				got, conditions, err = tc.a.AddWithContext(tc.b, Context{}.WithBudget(tc.budget))
 				bareOp, contextOp = "AddWithContext", "AddWithContext"
 			case "sub":
-				bare, bareErr = tc.a.addSub(tc.b, tc.budget.arith(), "SubWithContext", true)
+				bare, bareErr = tc.a.addSub(tc.b, budgetArith(tc.budget), "SubWithContext", true)
 				got, conditions, err = tc.a.SubWithContext(tc.b, Context{}.WithBudget(tc.budget))
 				bareOp, contextOp = "SubWithContext", "SubWithContext"
 			case "mul":
-				bare, bareErr = tc.a.multiply(tc.b, tc.budget.arith(), "MulWithContext")
+				bare, bareErr = tc.a.multiply(tc.b, budgetArith(tc.budget), "MulWithContext")
 				got, conditions, err = tc.a.MulWithContext(tc.b, Context{}.WithBudget(tc.budget))
 				bareOp, contextOp = "MulWithContext", "MulWithContext"
 			}
@@ -1513,9 +1515,9 @@ func contextReduceOperands(x, y Decimal, ctx Context) (Decimal, Decimal) {
 // error identities compare equal.
 func contextReferenceCall(a, b Decimal, operation string, ctx Context, budget Budget) (Decimal, Conditions, error) {
 	if operation == "sub" {
-		return a.contextAddSub(b, ctx.withLimits(budget.arith()), "SubWithContext", true, false, nil)
+		return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "SubWithContext", true, false, nil)
 	}
-	return a.contextAddSub(b, ctx.withLimits(budget.arith()), "AddWithContext", false, false, nil)
+	return a.contextAddSub(b, ctx.withLimits(budgetArith(budget)), "AddWithContext", false, false, nil)
 }
 
 func contextDirectionCall(a, b Decimal, operation string, ctx Context, budget Budget) (Decimal, Conditions, error, *big.Rat) {
@@ -2748,7 +2750,7 @@ func TestReduceSpansMatchShapes(t *testing.T) {
 // admission and the finisher.
 func contextAddSubStaged(d, other Decimal, ctx Context, budget Budget, subtract bool) (Decimal, Conditions, error) {
 	if ctx.precision == 0 {
-		result, err := d.addSub(other, budget.arith(), "AddWithContext", subtract)
+		result, err := d.addSub(other, budgetArith(budget), "AddWithContext", subtract)
 		return result, 0, err
 	}
 	var a, b addTerm
@@ -2767,10 +2769,10 @@ func contextAddSubStaged(d, other Decimal, ctx Context, budget Budget, subtract 
 	a.reduce(sa, ra)
 	b.reduce(sb, rb)
 	var p contextAddSubPlan
-	if err := p.admit(&a, &b, budget.arith(), 0, "AddWithContext"); err != nil {
+	if err := p.admit(&a, &b, budgetArith(budget), 0, "AddWithContext"); err != nil {
 		return Decimal{}, 0, err
 	}
-	return p.finish(&a, &b, ctx, budget.arith(), "AddWithContext")
+	return p.finish(&a, &b, ctx, budgetArith(budget), "AddWithContext")
 }
 
 // TestContextAddSubPlanMatchesKernel pins FMA's term-form context plan
@@ -2811,7 +2813,7 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 		}
 		subtract := r.IntN(2) == 0
 		kernel := func(b Budget) (Decimal, Conditions, error) {
-			return x.contextAddSub(y, ctx.withLimits(b.arith()), op, subtract, true, nil)
+			return x.contextAddSub(y, ctx.withLimits(budgetArith(b)), op, subtract, true, nil)
 		}
 		staged := func(b Budget) (Decimal, Conditions, error) {
 			return contextAddSubStaged(x, y, ctx, b, subtract)
@@ -3026,8 +3028,16 @@ func TestRoundingModeWorkedTable(t *testing.T) {
 		if len(header) == 0 || len(fields) != len(header)+1 {
 			t.Fatalf("worked-table row %q does not match header %q", line, header)
 		}
+		allModes := []RoundingMode{
+			TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero,
+			AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact,
+		}
+		modeNames := make([]string, len(allModes))
+		for i, m := range allModes {
+			modeNames[i] = m.String()
+		}
 		rows[fields[0]] = true
-		mode := slices.IndexFunc(roundingModeNames[:], func(name string) bool { return name == fields[0] })
+		mode := slices.Index(modeNames, fields[0])
 		if mode < 0 {
 			t.Fatalf("worked table names unknown mode %q", fields[0])
 		}
@@ -3035,7 +3045,7 @@ func TestRoundingModeWorkedTable(t *testing.T) {
 			check("RoundingMode table", operand, fields[i+1], RoundingMode(mode))
 		}
 	}
-	if len(rows) != len(roundingModeNames) {
+	if len(rows) != int(Exact)+1 {
 		t.Fatalf("worked table has rows %v, want every mode", rows)
 	}
 	if !slices.Contains(header, "-2.35") || !slices.Contains(header, "-2.45") {
@@ -3043,14 +3053,14 @@ func TestRoundingModeWorkedTable(t *testing.T) {
 	}
 
 	arrow := regexp.MustCompile(`(−?\d\.\d\d) → (−?\d\.\d)`)
-	for _, name := range roundingModeNames {
+	for mode := RoundingMode(0); mode <= Exact; mode++ {
+		name := mode.String()
 		d := constDocs[name]
 		examples := arrow.FindAllStringSubmatch(d, -1)
 		negativeTie := regexp.MustCompile(`−2\.[34]5\b`).MatchString(d)
 		if !negativeTie {
 			t.Errorf("%s documentation has no negative tie example: %q", name, d)
 		}
-		mode := RoundingMode(slices.Index(roundingModeNames[:], name))
 		for _, m := range examples {
 			check(name+" doc", strings.ReplaceAll(m[1], "−", "-"), strings.ReplaceAll(m[2], "−", "-"), mode)
 		}
@@ -3243,11 +3253,11 @@ func TestMulWithContextRoundsBeforeExponentRange(t *testing.T) {
 			}
 		}
 		// The estimate admits whatever the operation does.
-		if cost, cerr := EstimateMul(x.Shape(), y.Shape(), ctx); cerr != nil {
+		if est, cerr := cost.EstimateMul(x.Shape(), y.Shape(), ctx.Spec()); cerr != nil {
 			t.Fatalf("EstimateMul(%v, %v): %v", x, y, cerr)
 		} else if err == nil {
-			if _, _, berr := x.MulWithContext(y, ctx.WithBudget(Budget{MaxDigits: cost.Digits, MaxWork: cost.WorkUnits})); berr != nil {
-				t.Fatalf("%v × %v refused its own estimate %+v: %v", x, y, cost, berr)
+			if _, _, berr := x.MulWithContext(y, ctx.WithBudget(Budget{MaxDigits: est.Digits, MaxWork: est.WorkUnits})); berr != nil {
+				t.Fatalf("%v × %v refused its own estimate %+v: %v", x, y, est, berr)
 			}
 		}
 	}

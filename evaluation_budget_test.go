@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // evaluationObjectOracle is an independently written allocator envelope: the
@@ -149,7 +151,7 @@ func TestEvaluationCumulativeAllocation(t *testing.T) {
 	const n = 4097
 	q := uint64(1+n) + evaluationObjectOracle(n)
 	budget := Budget{MaxWork: 2 * q}
-	bound, err := BoundEvaluation(budget)
+	bound, err := cost.BoundEvaluation(budget)
 	if err != nil {
 		t.Fatal(err)
 	}

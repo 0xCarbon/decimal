@@ -1688,7 +1688,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 	if !a.load(d, false) || !b.load(other, subtract) {
 		return arithmeticFailure("Add", ErrInsufficientStorage)
 	}
-	p, err := addSubAdmit(&a, &b, budget.arith(), 0, "Add")
+	p, err := addSubAdmit(&a, &b, budgetArith(budget), 0, "Add")
 	if err != nil {
 		return Decimal{}, err
 	}
@@ -1699,7 +1699,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 		other = other.withNegative(b.negative)
 		return other, nil
 	}
-	return addSubFinish(&p, &a, &b, budget.arith(), "Add")
+	return addSubFinish(&p, &a, &b, budgetArith(budget), "Add")
 }
 
 // TestAddSubStagesMatchAddKernel pins FMA's term-form Add/Sub plan to the
@@ -1729,7 +1729,7 @@ func TestAddSubStagesMatchAddKernel(t *testing.T) {
 			return err == nil
 		})
 		for _, budget := range []Budget{{}, {MaxWork: work}, {MaxWork: work - 1}, {MaxDigits: digits}, {MaxDigits: digits - 1}, {MaxDigits: digits + 1, MaxWork: work + 1}} {
-			want, wantErr := x.addSubLimbs(y, budget.arith(), "Add", subtract)
+			want, wantErr := x.addSubLimbs(y, budgetArith(budget), "Add", subtract)
 			got, err := addSubStaged(x, y, budget, subtract)
 			if !sameRepresentation(got, want) || (err == nil) != (wantErr == nil) || err != nil && err.Error() != wantErr.Error() {
 				t.Fatalf("%v %v sub=%v %+v: staged %v %v, kernel %v %v", x, y, subtract, budget, got, err, want, wantErr)

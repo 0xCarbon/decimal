@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/0xCarbon/decimal/internal/codec"
 )
 
 var _ json.Marshaler = Decimal{}
@@ -193,9 +195,9 @@ func TestJSONDecodeEnvelopeBoundaries(t *testing.T) {
 		{(1 << 32) - 1, (1 << 32) - 3, (1 << 32) - 1, true},
 		{^uint64(0), ^uint64(0) - 2, ^uint64(0), false},
 	} {
-		_, ok := jsonDecodeEnvelope(tc.raw, tc.decoded, tc.maxObject)
+		_, ok := codec.JSONDecodeEnvelope(tc.raw, tc.decoded, tc.maxObject)
 		if ok != tc.ok {
-			t.Fatalf("jsonDecodeEnvelope(%d,%d,%d)=%v", tc.raw, tc.decoded, tc.maxObject, ok)
+			t.Fatalf("codec.JSONDecodeEnvelope(%d,%d,%d)=%v", tc.raw, tc.decoded, tc.maxObject, ok)
 		}
 	}
 }
@@ -214,12 +216,12 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 			if err := json.Unmarshal(token, &want); err != nil {
 				t.Fatal(err)
 			}
-			n, ok := walkJSONQuoted(token, nil)
+			n, ok := codec.WalkJSONQuoted(token, nil)
 			if !ok {
 				t.Fatalf("count refused %q", token)
 			}
 			buf := make([]byte, n)
-			m, ok := walkJSONQuoted(token, buf)
+			m, ok := codec.WalkJSONQuoted(token, buf)
 			if !ok || m != n || string(buf) != want {
 				t.Fatalf("decode %q = %q, want %q", token, buf, want)
 			}
@@ -232,12 +234,12 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 		if err := json.Unmarshal(token, &want); err != nil {
 			t.Fatal(err)
 		}
-		n, ok := walkJSONQuoted(token, nil)
+		n, ok := codec.WalkJSONQuoted(token, nil)
 		if !ok {
 			t.Fatalf("hex count refused %q", token)
 		}
 		buf := make([]byte, n)
-		m, ok := walkJSONQuoted(token, buf)
+		m, ok := codec.WalkJSONQuoted(token, buf)
 		if !ok || m != n || string(buf) != want {
 			t.Fatalf("hex decode %q = %q, want %q", token, buf, want)
 		}
@@ -488,7 +490,7 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 		t.Fatalf("predecode refusal bytes grow with R: %v", refusalBytes)
 	}
 	escaped, plain := token(d, true), token(d, false)
-	if n, ok := walkJSONQuoted(escaped, nil); !ok || n != d {
+	if n, ok := codec.WalkJSONQuoted(escaped, nil); !ok || n != d {
 		t.Fatalf("escaped token decodes to %d bytes, %v; want %d", n, ok, d)
 	}
 	escapedCount, escapedBytes := allocs(escaped, Budget{})
@@ -519,12 +521,12 @@ type jsonFastPins struct {
 // and big.Rat for its value.
 func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFastPins) {
 	pins.cases++
-	token := trimJSONSpace([]byte(raw))
+	token := codec.TrimJSONSpace([]byte(raw))
 	_, inline := decodeJSONInline(token, 0)
 	_, fast := decodeJSONInline(token, budget.MaxDigits)
 	fast = fast && (budget.MaxInputBytes == 0 || uint64(len(raw)) <= budget.MaxInputBytes)
-	got, gotErr := parseJSONWithBudget([]byte(raw), budget.text(), "ParseJSONWithBudget")
-	general, generalErr := parseJSONGeneral([]byte(raw), budget.text(), "ParseJSONWithBudget")
+	got, gotErr := parseJSONWithBudget([]byte(raw), budgetText(budget), "ParseJSONWithBudget")
+	general, generalErr := parseJSONGeneral([]byte(raw), budgetText(budget), "ParseJSONWithBudget")
 	if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
 		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
 		t.Fatalf("%q under %+v: (%+v %#x, %v) differs from the general path (%+v %#x, %v)", raw, budget,
@@ -648,7 +650,7 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 				checkJSONDecodeFast(t, raw, Budget{MaxInputBytes: uint64(n)}, &pins)
 			}
 		}
-		token := trimJSONSpace([]byte(raw))
+		token := codec.TrimJSONSpace([]byte(raw))
 		if len(token) > 1 && token[0] == '"' {
 			token = token[1 : len(token)-1]
 		}

@@ -213,7 +213,7 @@ func fromBinary(b []byte, little, signed, negativeFlag bool, exponent int32, bud
 //
 //go:noinline
 func binaryInlineAdmitted(n int, budget Budget) bool {
-	if budget.admitsConversion(inlineBinaryDigits, inlineBinaryWork) {
+	if budgetAdmitsConversion(&budget, inlineBinaryDigits, inlineBinaryWork) {
 		return true
 	}
 	u, w, ok := binaryEnvelope(uint64(n) * 8)
