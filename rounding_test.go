@@ -61,6 +61,7 @@ func roundingExpect(t *testing.T, label string, got Decimal, conditions Conditio
 // integer nearest the exact rational v/m (a math/big oracle), at m's exponent,
 // exact iff v/m is integral, with the result direction.
 func TestRoundToMultipleAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 1))
 	for range 20000 {
 		v := roundingOperand(r, 30, -25, 15)
@@ -89,6 +90,7 @@ func TestRoundToMultipleAgainstRationalOracle(t *testing.T) {
 // double-rounding witnesses: cash rounding decided on the exact rational, the
 // already-multiple case with no conditions, and the non-positive multiple.
 func TestRoundToMultipleVectors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		v, m       string
 		mode       RoundingMode
@@ -126,6 +128,7 @@ func TestRoundToMultipleVectors(t *testing.T) {
 // cap is the envelope digits(r) + digits(m); a far-away tiny value costs
 // work independent of the exponent gap.
 func TestRoundToMultipleBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ v, m string }{
 		{"123456.789", "0.05"},
 		{"98765432109876543210.5", "0.25"},
@@ -168,6 +171,7 @@ func TestRoundToMultipleBudget(t *testing.T) {
 // unchanged when the value fits, otherwise one rounding with Inexact or
 // a zero-only Rounded, and the direction.
 func TestRoundToPrecisionAgainstOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 2))
 	for range 20000 {
 		v := roundingOperand(r, 40, -30, 30)
@@ -212,6 +216,7 @@ func TestRoundToPrecisionAgainstOracle(t *testing.T) {
 // first, Exact permits a zero-only discard, zero keeps its exponent, and
 // guards apply through the context finisher.
 func TestRoundToPrecisionIdentityAndEdges(t *testing.T) {
+	t.Parallel()
 	check := func(label string, got Decimal, conditions Conditions, err error, want string, wantConditions Conditions) {
 		t.Helper()
 		if err != nil || got.String() != want || conditions != wantConditions {
@@ -294,6 +299,7 @@ func TestRoundToMultipleRefusesBeforeAllocating(t *testing.T) {
 // up to 60 digits, whose products exceed the inline and small-holder
 // bands, against the exact math/big rational in every mode.
 func TestRoundToMultipleSlowResults(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 4))
 	var wide int
 	for range 3000 {
@@ -409,6 +415,7 @@ func TestRoundingAllocationClass(t *testing.T) {
 // contextAddSub path across all rounding modes, precisions 1..38, guarded and
 // unguarded contexts, exact/tie/inexact/all-nines inputs, and budget edges.
 func TestRoundSlowToInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(20261206, 3))
 	var hits, deferred, carryUp int
 	for i := range 6000 {

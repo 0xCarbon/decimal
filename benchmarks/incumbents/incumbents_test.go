@@ -29,10 +29,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 	"github.com/cockroachdb/apd/v3"
 	eric "github.com/ericlagergren/decimal"
 	gv "github.com/govalues/decimal"
 	ss "github.com/shopspring/decimal"
+)
+
+var (
+	sinkString string
+	sinkInt    int
 )
 
 type incumbentRow struct {
@@ -93,42 +99,10 @@ func runIncumbents(b *testing.B, family string) {
 	}
 }
 
-// ratText is the oracle view of any library's decimal text.
-func ratText(s string) (*big.Rat, error) {
-	r, ok := new(big.Rat).SetString(strings.Trim(s, `"`))
-	if !ok {
-		return nil, fmt.Errorf("not a number: %q", s)
-	}
-	return r, nil
-}
-
-func sameValue(got string, want *big.Rat) error {
-	r, err := ratText(got)
-	if err != nil {
-		return err
-	}
-	if r.Cmp(want) != 0 {
-		return fmt.Errorf("got %s, oracle %s", got, want.RatString())
-	}
-	return nil
-}
-
-func mustRat(s string) *big.Rat {
-	r, err := ratText(s)
-	if err != nil {
-		panic(err)
-	}
-	return r
-}
-
-func eachIndex(n int, f func(i int) error) error {
-	for i := range n {
-		if err := f(i); err != nil {
-			return fmt.Errorf("entry %d: %w", i, err)
-		}
-	}
-	return nil
-}
+func ratText(s string) (*big.Rat, error)         { return workloads.RatText(s) }
+func sameValue(got string, want *big.Rat) error  { return workloads.SameValue(got, want) }
+func mustRat(s string) *big.Rat                  { return workloads.MustRat(s) }
+func eachIndex(n int, f func(i int) error) error { return workloads.EachIndex(n, f) }
 
 // Contexts: apd and ericlagergren need a precision; 50 digits keeps every
 // exact row exact (the widest exact result is a 38-digit product).
@@ -178,8 +152,8 @@ func parseEach[T any](inputs []string, parse func(string) (T, error)) ([]T, erro
 // ---------------------------------------------------------------- F1 Parse
 
 func init() {
-	for _, variant := range portfolioFamilyVariants["F1Parse"] {
-		corpus := portfolioF1Inputs[variant]
+	for _, variant := range workloads.PortfolioFamilyVariants["F1Parse"] {
+		corpus := workloads.PortfolioF1Inputs[variant]
 		want := make([]*big.Rat, len(corpus))
 		for i, s := range corpus {
 			want[i] = mustRat(s)
@@ -268,12 +242,12 @@ func init() {
 	}
 }
 
-func BenchmarkF1Parse(b *testing.B) { decimalF1Parse(b); runIncumbents(b, "F1Parse") }
+func BenchmarkF1Parse(b *testing.B) { workloads.BenchDecimalF1Parse(b); runIncumbents(b, "F1Parse") }
 
 // ------------------------------------------------------------ F2 Aggregate
 
 func init() {
-	inputs := portfolioF2Inputs
+	inputs := workloads.PortfolioF2Inputs
 	prefix := make([]*big.Rat, len(inputs))
 	sum := new(big.Rat)
 	for i, s := range inputs {
@@ -366,26 +340,16 @@ func init() {
 	})
 }
 
-func BenchmarkF2Aggregate(b *testing.B) { decimalF2Aggregate(b); runIncumbents(b, "F2Aggregate") }
+func BenchmarkF2Aggregate(b *testing.B) {
+	workloads.BenchDecimalF2Aggregate(b)
+	runIncumbents(b, "F2Aggregate")
+}
 
 // ------------------------------------------------------------ F3 MoneyLoop
 
-// f3Oracle returns the per-line rounded amounts and the subtotal, fee and
-// net of the money loop, from math/big alone (f3RoundCents, half away).
-func f3Oracle(prices, qtys []string) (lines []*big.Rat, subtotal, fee, net *big.Rat) {
-	subtotal = new(big.Rat)
-	for i := range prices {
-		rounded, _ := f3RoundCents(new(big.Rat).Mul(mustRat(prices[i]), mustRat(qtys[i])), true)
-		lines = append(lines, rounded)
-		subtotal.Add(subtotal, rounded)
-	}
-	fee, _ = f3RoundCents(new(big.Rat).Mul(subtotal, mustRat("0.0029")), true)
-	return lines, subtotal, fee, new(big.Rat).Sub(subtotal, fee)
-}
-
 func init() {
-	prices, qtys := f3MoneyLoopInputs()
-	lines, subtotal, fee, net := f3Oracle(prices, qtys)
+	prices, qtys := workloads.F3MoneyLoopInputs()
+	lines, subtotal, fee, net := workloads.F3Oracle(prices, qtys)
 	const variant = "price-qty-round-fee"
 	checkTotals := func(gotLines []string, s, f, n string) error {
 		for i, l := range gotLines {
@@ -520,13 +484,16 @@ func init() {
 	excluded("F3MoneyLoop", "govalues", variant, "no half-away-from-zero rounding (Round is half to even; the loop's cent rounding is half away)")
 }
 
-func BenchmarkF3MoneyLoop(b *testing.B) { decimalF3MoneyLoop(b); runIncumbents(b, "F3MoneyLoop") }
+func BenchmarkF3MoneyLoop(b *testing.B) {
+	workloads.BenchDecimalF3MoneyLoop(b)
+	runIncumbents(b, "F3MoneyLoop")
+}
 
 // -------------------------------------------------------------- F4 Format
 
 func init() {
-	for _, variant := range portfolioFamilyVariants["F4Format"] {
-		corpus := portfolioF4Inputs[variant]
+	for _, variant := range workloads.PortfolioFamilyVariants["F4Format"] {
+		corpus := workloads.PortfolioF4Inputs[variant]
 		want := make([]string, len(corpus))
 		for i, s := range corpus {
 			switch variant {
@@ -536,9 +503,9 @@ func init() {
 					want[i] = v.String()
 				}
 			case "fixed2dp":
-				want[i] = f4ExpectedFixed2dp(s)
+				want[i] = workloads.F4ExpectedFixed2dp(s)
 			case "scientific":
-				want[i] = f4ExpectedScientific3(s)
+				want[i] = workloads.F4ExpectedScientific3(s)
 			}
 		}
 		n := len(corpus)
@@ -670,7 +637,7 @@ func init() {
 	}
 }
 
-func BenchmarkF4Format(b *testing.B) { decimalF4Format(b); runIncumbents(b, "F4Format") }
+func BenchmarkF4Format(b *testing.B) { workloads.BenchDecimalF4Format(b); runIncumbents(b, "F4Format") }
 
 // -------------------------------------------------------------- F5 MapKey
 
@@ -694,11 +661,11 @@ func f5Churn(n int, m map[string]int, base, cohort func(i int) string) error {
 }
 
 func init() {
-	pairs := portfolioF5Inputs
+	pairs := workloads.PortfolioF5Inputs
 	n := len(pairs)
 	bases, cohorts := make([]string, n), make([]string, n)
 	for i, p := range pairs {
-		bases[i], cohorts[i] = p.base, p.cohort
+		bases[i], cohorts[i] = p.Base, p.Cohort
 	}
 	const variant = "string1024"
 	// check: equal values give equal keys, the key's value is the input's,
@@ -768,13 +735,13 @@ func init() {
 	}
 }
 
-func BenchmarkF5MapKey(b *testing.B) { decimalF5MapKey(b); runIncumbents(b, "F5MapKey") }
+func BenchmarkF5MapKey(b *testing.B) { workloads.BenchDecimalF5MapKey(b); runIncumbents(b, "F5MapKey") }
 
 // --------------------------------------------------------- F6 TightArith
 
 func init() {
-	for _, variant := range portfolioFamilyVariants["F6TightArith"] {
-		pair := portfolioF6Inputs[variant]
+	for _, variant := range workloads.PortfolioFamilyVariants["F6TightArith"] {
+		pair := workloads.PortfolioF6Inputs[variant]
 		x, y := mustRat(pair[0]), mustRat(pair[1])
 		var want *big.Rat
 		label := ""
@@ -784,7 +751,7 @@ func init() {
 		case "mul19", "mulsmall":
 			want = new(big.Rat).Mul(x, y)
 		case "div2dp":
-			want = mustRat(roundRatTiesToEven(new(big.Rat).Quo(x, y), 2))
+			want = mustRat(workloads.RoundRatTiesToEven(new(big.Rat).Quo(x, y), 2))
 		case "divby4":
 			want = new(big.Rat).Quo(x, y)
 		case "cmp19":
@@ -980,13 +947,16 @@ func init() {
 	}
 }
 
-func BenchmarkF6TightArith(b *testing.B) { decimalF6TightArith(b); runIncumbents(b, "F6TightArith") }
+func BenchmarkF6TightArith(b *testing.B) {
+	workloads.BenchDecimalF6TightArith(b)
+	runIncumbents(b, "F6TightArith")
+}
 
 // ----------------------------------------------------------------- F7 JSON
 
 func init() {
-	values := f7JSONValues()
-	for _, variant := range portfolioFamilyVariants["F7JSON"] {
+	values := workloads.F7JSONValues()
+	for _, variant := range workloads.PortfolioFamilyVariants["F7JSON"] {
 		corpus := make([][]byte, len(values[variant]))
 		want := make([]*big.Rat, len(corpus))
 		for i, token := range values[variant] {
@@ -1056,7 +1026,7 @@ func init() {
 	}
 }
 
-func BenchmarkF7JSON(b *testing.B) { decimalF7JSON(b); runIncumbents(b, "F7JSON") }
+func BenchmarkF7JSON(b *testing.B) { workloads.BenchDecimalF7JSON(b); runIncumbents(b, "F7JSON") }
 
 // ------------------------------------------------------------- F8 Database
 
@@ -1064,9 +1034,9 @@ var f8DB *sql.DB
 
 func incumbentSQLConn() *sql.DB {
 	if f8DB == nil {
-		registerF8()
+		workloads.RegisterF8()
 		var err error
-		if f8DB, err = sql.Open("decimal-f8", ""); err != nil {
+		if f8DB, err = sql.Open(workloads.F8DriverName, ""); err != nil {
 			panic(err)
 		}
 		f8DB.SetMaxIdleConns(1)
@@ -1117,12 +1087,12 @@ func f8Row[T any](lib, variant, label string, n int, valid []bool, want []*big.R
 }
 
 func init() {
-	entries := f4FormatInputs()["fixed2dp"]
-	valid := f8NullPattern(len(entries))
+	entries := workloads.F4FormatInputs()["fixed2dp"]
+	valid := workloads.F8NullPattern(len(entries))
 	n := len(entries)
 	want := make([]*big.Rat, n)
 	for i, e := range entries {
-		want[i] = mustRat(newF8Oracle(e).text)
+		want[i] = mustRat(workloads.NewF8Oracle(e).Text)
 	}
 	{
 		values, _ := parseEach(entries, ssParse)
@@ -1177,7 +1147,10 @@ func init() {
 	}
 }
 
-func BenchmarkF8Database(b *testing.B) { decimalF8Database(b); runIncumbents(b, "F8Database") }
+func BenchmarkF8Database(b *testing.B) {
+	workloads.BenchDecimalF8Database(b)
+	runIncumbents(b, "F8Database")
+}
 
 // TestIncumbentMatchedAccuracy runs every incumbent row's check and prints
 // the matched-accuracy table (go test -v shows it): matched rows are timed, EXCLUDED

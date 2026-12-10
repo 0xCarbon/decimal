@@ -192,6 +192,7 @@ var allModes = []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, Towa
 // least 20% of the context cases are decided by a truncated level and at
 // least 10% by the exact path, so neither is vacuous.
 func TestPowAgainstBigOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 41))
 	cases := 8000
 	if testing.Short() {
@@ -282,6 +283,7 @@ func powRoot(v *big.Int, n int64) *big.Int {
 // (nines) about j/n digits long, is checked at precisions around the run,
 // and at least one member must need more than one truncated level.
 func TestPowWitnesses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -349,6 +351,7 @@ func TestPowWitnesses(t *testing.T) {
 // *Error{Condition: Inexact} whose remedy names PowWithContext
 // (n = −1 included), and the context form rounds 1/x^|n| once.
 func TestPowNegativeExponents(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -427,6 +430,7 @@ func TestPowNegativeExponents(t *testing.T) {
 // (ErrExponentRange outside int32, in the bare and the context forms);
 // 0ⁿ for n < 0 is ErrDivisionByZero, and −0 behaves as 0.
 func TestPowZeroCases(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"0", "0E+5", "-0E-7", "5", "-3.25", strings.Repeat("9", 100)} {
 		x := MustParse(in)
 		got, err := x.Pow(0)
@@ -536,6 +540,7 @@ func powInterval(t *testing.T, c *big.Int, m uint64, digits int, reciprocal bool
 // and 0.5^MaxInt32 under Decimal128 guards (overflow and underflow decided
 // before any level), and the Exact refusal of 3^MaxInt32 without work.
 func TestPowInt32Extremes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -629,6 +634,7 @@ func (c Context) withoutGuards(t *testing.T) Context {
 // 1 above a negative Emax, a reciprocal overflowing and underflowing) and
 // random guarded operands in all eight modes against the oracle.
 func TestPowGuards(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -695,6 +701,7 @@ func TestPowGuards(t *testing.T) {
 // power of 5, whose value 2^(b·n) may be short although 5^(b·n) is long,
 // is decided exactly (5⁻²⁰ = 1.048576E−14 at p=10).
 func TestPowExactModeRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x string
 		n int32
@@ -761,6 +768,7 @@ func TestPowExactModeRefusal(t *testing.T) {
 // and error. The guard against a vacuous pass requires that at least a
 // third of the cases were decided by a truncated level.
 func TestPowZivMatchesExact(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 43))
 	cases := 5000
 	if testing.Short() {
@@ -807,6 +815,7 @@ func TestPowZivMatchesExact(t *testing.T) {
 // 60 digits (big.Float); the log10 brackets enclose those constants; and
 // the bracket stays within one digit for every k at the 19-digit extremes.
 func TestPowDigitBracket(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 44))
 	for i := range 3000 {
 		c := randomDigits(r, 1+r.IntN(60))
@@ -870,6 +879,7 @@ func TestPowDigitBracket(t *testing.T) {
 // 6m·10^(1−w) over random c, m and w, which with w = p+1+⌈log10(2m)⌉+2 is
 // below 0.3·10^−(p+1). The worst observed ratio to that bound is reported.
 func TestPowTruncatedWidth(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 45))
 	worst := 0.0
 	cases := 3000
@@ -915,6 +925,7 @@ func TestPowTruncatedWidth(t *testing.T) {
 // 100- to 300-digit operands at precisions 1–120 match the oracle in all
 // modes.
 func TestPowLongCoefficients(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 46))
 	for range 60 {
 		c := randomDigits(r, 60+r.IntN(140))
@@ -1024,6 +1035,7 @@ func powActualDigits(c *big.Int) func(uint64) uint64 {
 // published cohort's D + n·z; the context forms charge B + 2N + 1; zeros
 // and n = 0 cost W = 1 bare and 4 in context.
 func TestPowBudget(t *testing.T) {
+	t.Parallel()
 	smallest := func(hi uint64, run func(Budget) error, digits bool) uint64 {
 		return smallestAdmitting(hi, func(n uint64) bool {
 			if digits {
@@ -1170,6 +1182,7 @@ func TestPowBudget(t *testing.T) {
 // division bounds for n < 0), plus, when the exact path ran, its tariff
 // within the bracket's width.
 func TestPowCountedWorkWithinTariff(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 48))
 	cases := 600
 	if testing.Short() {
@@ -1318,6 +1331,7 @@ func TestPowRefusesBeforeAllocating(t *testing.T) {
 // that level plus 2N+1 — far below the worst-case estimate — while the
 // bare forms with 2^MaxInt32-sized results are refused by digit caps.
 func TestPowHugeExponentBudgets(t *testing.T) {
+	t.Parallel()
 	x := MustParse("1.0001")
 	ctx := Decimal128Context()
 	est, err := EstimatePow(x.Shape(), 1000000, ctx)
@@ -1420,6 +1434,7 @@ func powTestLn(y, ln2 *big.Float) *big.Float {
 // 192 bits by an independent atanh series — lo·2⁻⁶⁴ ≤ λ(c) ≤ hi·2⁻⁶⁴,
 // with hi ≥ 1 reported as one — and is at most 16 units wide.
 func TestPowLogBracket(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 50))
 	const prec = powTestLnPrec
 	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
@@ -1479,6 +1494,7 @@ func TestPowLogBracket(t *testing.T) {
 // B·2⁻⁶² ≤ log2 y < (B′+1)·2⁻⁶² against the 192-bit atanh logarithm, and
 // B′ − B ≤ 2.
 func TestPowLog2Bits(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 51))
 	const prec = powTestLnPrec
 	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
@@ -1513,6 +1529,7 @@ func TestPowLog2Bits(t *testing.T) {
 // inexact reciprocals (3⁻ᵏ, 7⁻ᵏ, 2⁻ᵏ) at the same widths it accepts
 // the true prefix, which big.Int confirms.
 func TestPowLevelRejectsExactValues(t *testing.T) {
+	t.Parallel()
 	declined, accepted := 0, 0
 	for _, c := range []int64{5, 25, 125, 3, 7, 2} {
 		for m := uint64(2); m <= 30; m++ {
@@ -1560,6 +1577,7 @@ func TestPowLevelRejectsExactValues(t *testing.T) {
 // representable value strictly between, including a carry into a new
 // decade (3.16² = 9.9856 at p=2 is 9.9 and 10) and negative odd powers.
 func TestPowDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 52))
 	type sample struct {
 		c      *big.Int
@@ -1632,6 +1650,7 @@ func TestPowDirectedEnclosure(t *testing.T) {
 // W = 2p+1 is refused and the smallest admitting work is the scan, the
 // exact tariff and 2p+1.
 func TestPowStraddlingBracket(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"3162277660168379331", "3162277660168379332", "31622776601683793310", "3162277660168379332000"} {
 		x := MustParse(in)
 		c, _ := new(big.Int).SetString(in, 10)
@@ -1687,6 +1706,7 @@ func TestPowStraddlingBracket(t *testing.T) {
 // one-limb scan). powPredicateMax bounds the
 // largest a with 2^a (or 5^a) below 10^d, within one, for every d ≤ 2000.
 func TestPowReciprocalBareCharges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		want uint64 // 0: the restated closed form only
@@ -1829,6 +1849,7 @@ func TestPowGuardedContextRefusesBeforeAllocation(t *testing.T) {
 // An uncapped public call is the general-path differential; errors and
 // successful coefficients independently determine the capped outcome.
 func TestPowContextBudgetPreservesRefusalPrecedence(t *testing.T) {
+	t.Parallel()
 	var compared, exactRefusals, rangeRefusals, capRefusals int
 	for _, input := range []string{"11", "-11", "1000", "9.99", "1.25", "1E+2147483647", "1E-2147483648"} {
 		x := MustParse(input)

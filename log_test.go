@@ -14,6 +14,7 @@ import (
 // nontrivial values for Ln and Log10 against the independent oracle,
 // including operands next to one on either side.
 func TestLnLog10MatchOracleInEveryMode(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 3))
 	near := []string{"1.0000001", "0.99999999997", "1.000000000000000000000000000000000000000001", "0.9999999999999999999999999999999", "9.99999999", "10.0000000001", "3.1622776601", "3.1622776602"}
 	for i := range 360 {
@@ -45,6 +46,7 @@ func TestLnLog10MatchOracleInEveryMode(t *testing.T) {
 // TestLogExactDomainsAndRefusals checks the exact zero context,
 // special cohorts and domains for Ln and Log10.
 func TestLogExactDomainsAndRefusals(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"1", "1.000", "100E-2"} {
 		x, _ := Parse(s)
 		got, err := x.Ln()
@@ -110,6 +112,7 @@ func TestLogExactDomainsAndRefusals(t *testing.T) {
 // logarithms: Ln(1E+2147483647) multiplies a compact exponent by ln 10
 // without materializing it.
 func TestLnCompactExtremes(t *testing.T) {
+	t.Parallel()
 	got, c, err := New(1, 2147483647).LnWithContext(mustContext(t, 20, TowardZero))
 	// 2147483647·ln 10 = 4944763833.03068737479956…
 	if err != nil || got.String() != "4944763833.0306873747" || c != Inexact|Rounded|Decreased {

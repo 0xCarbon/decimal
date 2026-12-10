@@ -25,6 +25,7 @@ import (
 )
 
 func TestTextCanonicalVectors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		value Decimal
@@ -65,6 +66,7 @@ func TestTextCanonicalVectors(t *testing.T) {
 }
 
 func TestTextBudget(t *testing.T) {
+	t.Parallel()
 	v := New(-12345, -2)
 	if got, err := v.Text(7); err != nil || got != "-123.45" {
 		t.Fatalf("Text(7) = %q, %v", got, err)
@@ -78,6 +80,7 @@ func TestTextBudget(t *testing.T) {
 }
 
 func TestTextSlowCoefficient(t *testing.T) {
+	t.Parallel()
 	limbs := []uint32{123456789, 0, 999999999, 1, 1000}
 	before := append([]uint32(nil), limbs...)
 	v := slowDecimal(&slowCoefficient{limbs: limbs}, -2, false)
@@ -106,6 +109,7 @@ func TestTextSlowCoefficient(t *testing.T) {
 }
 
 func TestTextDigitCountAddressability(t *testing.T) {
+	t.Parallel()
 	if got, ok := checkedDigitCount(1, 0); !ok || got != 1 {
 		t.Fatalf("zero digit count = %d, %v; want 1", got, ok)
 	}
@@ -132,6 +136,7 @@ var strictJSONNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?(E[+-](0
 // MarshalJSON bytes (no JSON-specific path) and, where math/big can hold it,
 // has the value's math/big.Rat value; every text parses back to an Equal value.
 func TestCanonicalTextIsStrictJSONNumber(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 54))
 	var values []Decimal
 	for _, liberal := range []string{"+1", "00", "-0", "-0.00", "007.0100", ".5", "5.", "+.5e+03", "0E-2147483648", "-9E+2147483647"} {
@@ -205,6 +210,7 @@ func TestCanonicalTextIsStrictJSONNumber(t *testing.T) {
 // d.text(maxBytes, math.MaxInt) and String is exactly
 // diagnoseText(d.Text(0)). Wants are hand-derived canonical strings.
 func TestTextCheckedRefusalStringIsNonnumeric(t *testing.T) {
+	t.Parallel()
 	requireTextDelegation(t)
 	const digits = "123456789012345678901234567890123456789012345" // 45 digits: slow band
 	for _, tc := range []struct {
@@ -402,6 +408,20 @@ func inlineTextOracle(t *testing.T, text string, w uint64, e int32, negative boo
 // {0, size-1, size, size+1} with error identity and dst unchanged on
 // refusal. Two-word coefficients are counted as deferrals.
 func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
+	{
+		d := New(-12345, -2)
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
+			t.Fatalf("Text allocates %.0f times, want 1", allocs)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.MarshalJSON() }); allocs != 1 {
+			t.Fatalf("MarshalJSON allocates %.0f times, want 1", allocs)
+		}
+		buf := make([]byte, 0, 64)
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.AppendText(buf) }); allocs != 0 {
+			t.Fatalf("AppendText into spare capacity allocates %.0f times, want 0", allocs)
+		}
+	}
+	t.Parallel()
 	for _, tc := range []struct {
 		value Decimal
 		want  string
@@ -530,17 +550,6 @@ func TestInlineTextEmitterMatchesGeneralPath(t *testing.T) {
 	t.Logf("plain %d, scientific %d, zero %d, refusals %d, two-word deferrals %d", plain, scientific, zero, refusals, deferrals)
 	if plain < 10000 || scientific < 5000 || zero < 50 || refusals < 15000 || deferrals < 5 {
 		t.Fatalf("vacuous coverage: plain %d, scientific %d, zero %d, refusals %d, deferrals %d", plain, scientific, zero, refusals, deferrals)
-	}
-	d := New(-12345, -2)
-	if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
-		t.Fatalf("Text allocates %.0f times, want 1", allocs)
-	}
-	if allocs := testing.AllocsPerRun(100, func() { _, _ = d.MarshalJSON() }); allocs != 1 {
-		t.Fatalf("MarshalJSON allocates %.0f times, want 1", allocs)
-	}
-	buf := make([]byte, 0, 64)
-	if allocs := testing.AllocsPerRun(100, func() { _, _ = d.AppendText(buf) }); allocs != 0 {
-		t.Fatalf("AppendText into spare capacity allocates %.0f times, want 0", allocs)
 	}
 }
 
@@ -770,6 +779,7 @@ func decimalOfBig(coefficient *big.Int, e int32, negative bool) Decimal {
 // lanes, against digits peeled by %10 for every v below 10^8, and that it
 // writes only its eight bytes.
 func TestEmitEightExhaustive(t *testing.T) {
+	t.Parallel()
 	var buf [10]byte
 	var want [8]byte
 	for v := range uint32(100_000_000) {
@@ -797,6 +807,25 @@ func TestEmitEightExhaustive(t *testing.T) {
 // or admit, the address-limit refusal, error identity and allocation
 // counts. The vacuity guard counts every band and layout.
 func TestTextEmittersMatchReference(t *testing.T) {
+	for _, text := range []string{"-0." + strings.Repeat("7", 60), strings.Repeat("9", 40) + "E+300", "1" + strings.Repeat("0", 2000) + "E-2001"} {
+		d := MustParse(text)
+		if d.slow == nil {
+			t.Fatalf("%s is inline", text)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
+			t.Fatalf("slow Text allocates %.0f times, want 1", allocs)
+		}
+		for name, marshal := range map[string]func() ([]byte, error){"MarshalText": d.MarshalText, "MarshalJSON": d.MarshalJSON} {
+			if allocs := testing.AllocsPerRun(100, func() { _, _ = marshal() }); allocs != 1 {
+				t.Fatalf("slow %s allocates %.0f times, want 1", name, allocs)
+			}
+		}
+		buf := make([]byte, 0, 4096)
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.AppendText(buf) }); allocs != 0 {
+			t.Fatalf("slow AppendText into spare capacity allocates %.0f times, want 0", allocs)
+		}
+	}
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(88, 89))
 	randomDigits := func(n int) *big.Int {
 		b := make([]byte, n)
@@ -921,24 +950,6 @@ func TestTextEmittersMatchReference(t *testing.T) {
 		scientific < 10000 || zeroPrefix < 3000 || refusals < 50000 || flushed < 500 {
 		t.Fatal("vacuous coverage")
 	}
-	for _, text := range []string{"-0." + strings.Repeat("7", 60), strings.Repeat("9", 40) + "E+300", "1" + strings.Repeat("0", 2000) + "E-2001"} {
-		d := MustParse(text)
-		if d.slow == nil {
-			t.Fatalf("%s is inline", text)
-		}
-		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.Text(0) }); allocs != 1 {
-			t.Fatalf("slow Text allocates %.0f times, want 1", allocs)
-		}
-		for name, marshal := range map[string]func() ([]byte, error){"MarshalText": d.MarshalText, "MarshalJSON": d.MarshalJSON} {
-			if allocs := testing.AllocsPerRun(100, func() { _, _ = marshal() }); allocs != 1 {
-				t.Fatalf("slow %s allocates %.0f times, want 1", name, allocs)
-			}
-		}
-		buf := make([]byte, 0, 4096)
-		if allocs := testing.AllocsPerRun(100, func() { _, _ = d.AppendText(buf) }); allocs != 0 {
-			t.Fatalf("slow AppendText into spare capacity allocates %.0f times, want 0", allocs)
-		}
-	}
 }
 
 // TestOneWordPlainTextMatchesPlannedPath pins the right-aligned path
@@ -948,6 +959,7 @@ func TestTextEmittersMatchReference(t *testing.T) {
 // plain/scientific threshold and maxBytes at size-1, size and 0, the text,
 // the refusal and its error identity agree.
 func TestOneWordPlainTextMatchesPlannedPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(88, 4))
 	served := 0
 	values := []uint64{0, 1, 9, 10, 99, 100, 1e8 - 1, 1e8, 1e16, 1e19 - 1, 1e19, math.MaxUint64}
@@ -996,6 +1008,7 @@ func TestOneWordPlainTextMatchesPlannedPath(t *testing.T) {
 // e==-2 and e==-3 with w<1e7 and 1e7<=w<1e8, e==-1 w<1e7, plus textInlinePlain
 // fallback and maxBytes boundaries) against textSlow on the slow-band equivalent.
 func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261207, 2))
 	var exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain int
 	samples := []uint64{

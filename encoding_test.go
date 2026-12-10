@@ -35,6 +35,7 @@ func abs32(n int32) uint64 {
 }
 
 func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name, input, digits, canonical string
 		exponent                       int32
@@ -77,6 +78,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 }
 
 func TestInteropTextUnmarshalErrorIdentityAndAtomicity(t *testing.T) {
+	t.Parallel()
 	prior := MustParse("-" + strings.Repeat("1234567890", 5) + ".00")
 	if prior.slow == nil {
 		t.Fatal("test prerequisite: prior value must use slow holder")
@@ -112,6 +114,7 @@ func TestInteropTextUnmarshalErrorIdentityAndAtomicity(t *testing.T) {
 }
 
 func TestInteropTextUnmarshalNilReceiverPriority(t *testing.T) {
+	t.Parallel()
 	var target *Decimal
 	for _, input := range [][]byte{[]byte("1.10"), []byte("bad"), nil} {
 		err := target.UnmarshalText(input)
@@ -127,6 +130,7 @@ func TestInteropTextUnmarshalNilReceiverPriority(t *testing.T) {
 // previous slow holder, never aliases the caller's bytes, and a rejected
 // input leaves the receiver unchanged.
 func TestInteropTextRawTextAndOwnership(t *testing.T) {
+	t.Parallel()
 	raw := []byte("1.10")
 	prior := MustParse(strings.Repeat("9", 50) + ".00")
 	if prior.slow == nil {

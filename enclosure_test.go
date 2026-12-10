@@ -77,6 +77,7 @@ func enclosurePow10(e int64) *big.Int {
 // side within L limbs, including cancellation, far-apart operands and
 // signs, and is exact whenever the exact result fits.
 func TestEnclosurePrimitivesAreDirected(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 6))
 	ev := newEvaluator(Budget{})
 	buf := func() []uint32 { return make([]uint32, 64) }
@@ -139,6 +140,7 @@ func TestEnclosurePrimitivesAreDirected(t *testing.T) {
 // one-digit midpoint 2.5, so the first stage cannot certify it; later stages
 // must, in the direction the oracle proves.
 func TestEvaluationRefinesAmbiguousStages(t *testing.T) {
+	t.Parallel()
 	// Below Etiny the prefix is taken at the quantum itself, so the half
 	// class decides: e^x within 10^−64 of 2.5·10^−398 rounds to 3E−398 above
 	// the midpoint and to 2E−398 below it (Decimal64, Etiny −398).
@@ -298,6 +300,7 @@ func TestEvaluationBudgetBoundsWholeCall(t *testing.T) {
 // TestEvaluationDigitCapRefusal checks the result digit axis: the cap
 // counts stored digits and refuses with its own resource identity.
 func TestEvaluationDigitCapRefusal(t *testing.T) {
+	t.Parallel()
 	ctx := mustContext(t, 20, TiesToEven)
 	for _, run := range []func(Budget) error{
 		func(b Budget) error { _, _, err := New(2, 0).ExpWithContext(ctx.WithBudget(b)); return err },
@@ -327,6 +330,7 @@ func TestEvaluationDigitCapRefusal(t *testing.T) {
 // TestEvaluationFailureIdentities checks physical versus quota
 // refusal: a physically unaddressable plan is an ordinary storage error.
 func TestEvaluationFailureIdentities(t *testing.T) {
+	t.Parallel()
 	ev := newEvaluator(Budget{})
 	_ = ev.arena(math.MaxUint64 / 4)
 	_, _, err := ev.failure("ExpWithContext")
@@ -512,6 +516,7 @@ func TestEvaluationAllocationInventory(t *testing.T) {
 // arena, so its cost is the charged digit scan; a quota below the scan
 // refuses and one above it succeeds.
 func TestEvaluationScanIsCharged(t *testing.T) {
+	t.Parallel()
 	x, err := Parse("1" + fmt.Sprintf("%0100000d", 0))
 	if err != nil {
 		t.Fatal(err)
@@ -530,6 +535,7 @@ func TestEvaluationScanIsCharged(t *testing.T) {
 // cumulative ledger: every stage, constant and nested evaluation debits the
 // one quota, so the charges of a refined attempt never exceed it.
 func TestEvaluationStagesShareOneLedger(t *testing.T) {
+	t.Parallel()
 	x, _ := Parse("0.916290731874155065183527211768011071450101219908262467791967881981")
 	half, _ := Parse("0.5")
 	for _, w := range []uint64{1 << 16, 1 << 18, 1 << 22} {
@@ -552,6 +558,7 @@ func TestEvaluationStagesShareOneLedger(t *testing.T) {
 // evaluator valid. The series of Sin, Cos, Sinh and Tanh reach such a
 // product near 300,000 digits.
 func TestDivPairIsDirectedBeyondOneWord(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x64697670, 1))
 	var split, single int
 	for range 4000 {

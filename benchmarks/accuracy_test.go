@@ -10,31 +10,17 @@ package benchmarks
 import (
 	"fmt"
 	"testing"
+
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
-// matchedAccuracyError compares a family's computed outputs against the
-// expected outputs for the same committed-seed inputs. Any mismatch voids
-// the family's timing for the run.
 func matchedAccuracyError(family string, got, want []string) error {
-	if len(got) != len(want) {
-		return fmt.Errorf("family %s: matched-accuracy arity mismatch: got %d outputs, want %d (family timing is void for this run)",
-			family, len(got), len(want))
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return fmt.Errorf("family %s: matched-accuracy mismatch at %d: got %q, want %q (family timing is void for this run)",
-				family, i, got[i], want[i])
-		}
-	}
-	return nil
+	return workloads.MatchedAccuracyError(family, got, want)
 }
 
-// requireMatchedAccuracy is the benchmark-side entry: it fails the benchmark
-// before any timing is reported when the precondition does not hold.
 func requireMatchedAccuracy(tb testing.TB, family string, got, want []string) {
-	if err := matchedAccuracyError(family, got, want); err != nil {
-		tb.Fatal(err)
-	}
+	tb.Helper()
+	workloads.RequireMatchedAccuracy(tb, family, got, want)
 }
 
 // TestMatchedAccuracyPrecondition demonstrates both modes of the

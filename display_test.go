@@ -19,6 +19,7 @@ import (
 )
 
 func TestDisplaySignaturesAndVectors(t *testing.T) {
+	t.Parallel()
 	var _ func(Decimal, uint64) (string, error) = Decimal.Fixed
 	var _ func(Decimal, uint64, DisplayOptions) (string, error) = Decimal.FixedWithOptions
 	var _ func(Decimal, uint64) (string, error) = Decimal.Scientific
@@ -80,6 +81,7 @@ func displayCheckError(t *testing.T, got string, err error, op string, cause err
 }
 
 func TestDisplayErrorsAndPrecedence(t *testing.T) {
+	t.Parallel()
 	d := MustParse("1.005")
 	got, err := d.FixedWithOptions(2, DisplayOptions{Mode: Exact})
 	displayCheckError(t, got, err, "FixedWithOptions", ErrInexact)
@@ -107,6 +109,7 @@ func TestDisplayErrorsAndPrecedence(t *testing.T) {
 }
 
 func TestDisplayBudgetBoundaries(t *testing.T) {
+	t.Parallel()
 	d := New(-12345, -2) // N=5, Fixed(2) output L=7, W=12.
 	for _, tc := range []struct {
 		budget    Budget
@@ -160,6 +163,7 @@ func TestDisplayBudgetBoundaries(t *testing.T) {
 }
 
 func TestDisplayRoundModesAgainstBigRat(t *testing.T) {
+	t.Parallel()
 	// The oracle uses rational arithmetic, independent of coefficient limbs.
 	for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact} {
 		for _, negative := range []bool{false, true} {
@@ -182,6 +186,7 @@ func TestDisplayRoundModesAgainstBigRat(t *testing.T) {
 }
 
 func TestDisplayFixedRoundsFromEmptyQuotient(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input      string
 		fractional uint64
@@ -228,6 +233,7 @@ func displayOracleFixedInteger(q *big.Int, fractional int) string {
 }
 
 func TestDisplayScientificModesAgainstBigRat(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact} {
 		for _, negative := range []bool{false, true} {
 			for _, coefficient := range []string{"124", "125", "1251", "126", "9995", "1000"} {
@@ -249,6 +255,7 @@ func TestDisplayScientificModesAgainstBigRat(t *testing.T) {
 }
 
 func TestDisplayRandomSmallAgainstBigRat(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(23))
 	for i := range 160 {
 		coefficient := strconv.FormatInt(rng.Int63n(9_999_999_999_999_999)+1, 10)
@@ -358,6 +365,7 @@ func displayRatRoundedInteger(t *testing.T, coefficient string, exponent int, mo
 }
 
 func TestDisplayFmtTable(t *testing.T) {
+	t.Parallel()
 	d := MustParse("1234.5")
 	for _, tc := range []struct{ format, want string }{
 		{"%v", "1234.5"}, {"%s", "1234.5"}, {"%f", "1234.5"}, {"%.2f", "1234.50"},
@@ -389,6 +397,7 @@ func TestDisplayFmtTable(t *testing.T) {
 }
 
 func TestDisplayEngineeringNumericAndImmutable(t *testing.T) {
+	t.Parallel()
 	for _, d := range []Decimal{New(1, 2), New(1, -1), MustParse("12345"), MustParse("-123.4500"), New(1, math.MinInt32), New(1, math.MaxInt32)} {
 		got, err := d.Engineering()
 		if err != nil {
@@ -430,6 +439,7 @@ func TestDisplayEngineeringNumericAndImmutable(t *testing.T) {
 }
 
 func TestDisplayLongCoefficientsAndCarryWidths(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{38, 39, 40} {
 		d := MustParse(strings.Repeat("9", n) + "E-" + strconv.Itoa(n-1))
 		if got, err := d.Fixed(0); err != nil || got != "10" {
@@ -462,6 +472,7 @@ func TestDisplayLongCoefficientsAndCarryWidths(t *testing.T) {
 }
 
 func TestDisplayConcurrentSharedReaders(t *testing.T) {
+	t.Parallel()
 	d := MustParse(strings.Repeat("1234567890", 100))
 	before, err := d.Text(0)
 	if err != nil {
@@ -521,6 +532,7 @@ func (s *displayTestState) Write(p []byte) (int, error) {
 }
 
 func TestDisplayFmtWidthPreflightAndWriteStop(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		width int
 		left  bool
@@ -603,6 +615,7 @@ func displayCorpusRat(t *testing.T, d Decimal) *big.Rat {
 // for small exponents a rounded output lies within one unit of its last
 // place of the math/big.Rat value.
 func TestDisplayDirectivesTotalOverExtremeCorpus(t *testing.T) {
+	t.Parallel()
 	const budget = 4096
 	var corpus []Decimal
 	for _, digits := range []int{0, 1, 19, 20, 38, 39, 200} {
@@ -733,6 +746,7 @@ func TestDisplayDirectivesTotalOverExtremeCorpus(t *testing.T) {
 // at exponent -3, and a slow-band value keeps its limbs and text through
 // every display directive.
 func TestDisplayFixedLeavesValueUnchanged(t *testing.T) {
+	t.Parallel()
 	var _ func(Decimal, uint64) (string, error) = Decimal.Fixed
 	d := MustParse("1.234")
 	out, err := d.Fixed(2)
@@ -916,6 +930,13 @@ func plannedFixed(d Decimal, places uint64) (string, error) {
 // only with zero options. Hit and deferral counts guard against a vacuous
 // pass.
 func TestFixedFastPathMatchesPlanner(t *testing.T) {
+	{
+		v := MustParse("-123.456")
+		if allocs := testing.AllocsPerRun(100, func() { _, _ = v.Fixed(2) }); allocs != 1 {
+			t.Fatalf("Fixed allocates %.0f times, want 1", allocs)
+		}
+	}
+	t.Parallel()
 	for _, tc := range []struct {
 		input  string
 		places uint64
@@ -1049,10 +1070,6 @@ func TestFixedFastPathMatchesPlanner(t *testing.T) {
 	if got, err := MustParse("12.34").FixedWithOptions(2, DisplayOptions{Budget: Budget{MaxOutputBytes: 5, MaxWork: 9}}); err != nil || got != "12.34" {
 		t.Fatalf("admitted budget: %q, %v", got, err)
 	}
-	v := MustParse("-123.456")
-	if allocs := testing.AllocsPerRun(100, func() { _, _ = v.Fixed(2) }); allocs != 1 {
-		t.Fatalf("Fixed allocates %.0f times, want 1", allocs)
-	}
 }
 
 // TestDisplayRenderAllocatesExactBytes pins the display render: output of at
@@ -1130,6 +1147,7 @@ func TestDisplayRenderAllocatesExactBytes(t *testing.T) {
 // must render the field as canonical text (%+v) and as the Go expression
 // that rebuilds it (%#v), not as an unsupported-format diagnostic.
 func TestFormatStructFieldVerbs(t *testing.T) {
+	t.Parallel()
 	type order struct {
 		Price Decimal
 		Qty   int
@@ -1251,6 +1269,7 @@ func checkAppended(t *testing.T, op string, d Decimal, prefix, got []byte, gotEr
 // TestScientificInlineMatchesPlanner pins the one-word Scientific path to
 // the planner.
 func TestScientificInlineMatchesPlanner(t *testing.T) {
+	t.Parallel()
 	rng := randv2.New(randv2.NewPCG(41, 43))
 	taken, carries := 0, 0
 	for range 100000 {
@@ -1316,6 +1335,7 @@ func TestScientificInlineMatchesPlanner(t *testing.T) {
 // runtime cannot allocate is refused, not attempted: beyond the target's
 // largest object an allocation panics, and no exported function may.
 func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
+	t.Parallel()
 	if math.MaxInt == math.MaxInt32 {
 		t.Skip("a 32-bit int already bounds the digit count below the largest object")
 	}
@@ -1357,6 +1377,7 @@ func TestDisplayRefusesUnaddressableOutput(t *testing.T) {
 // rounding to zero, and scientific 1-digit/2-digit/3+-digit exponents with
 // places<=8 and places>8) to the display planner with non-vacuous branch guards.
 func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
+	t.Parallel()
 	rng := randv2.New(randv2.NewPCG(20261207, 1))
 	var fixedUnder1e7, fixedEightDigits, fixedTwoChunk, fixedLarge, fixedZeroPlaces, fixedNegZero int
 	fixedWords := []uint64{

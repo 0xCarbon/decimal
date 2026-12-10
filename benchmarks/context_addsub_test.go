@@ -8,48 +8,13 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
 var contextAddSink decimal.Decimal
 
-// contextAddOracle rounds the exact sum x+y to p digits with TiesToEven
-// using only math/big integers, and returns the coefficient digits, the
-// exponent and the conditions (Inexact, Rounded and the direction)
-// that AddWithContext must report.
 func contextAddOracle(x, y *big.Int, ex, ey int64, p int) (string, int64, decimal.Conditions) {
-	e := min(ex, ey)
-	ten := big.NewInt(10)
-	exact := new(big.Int).Add(
-		new(big.Int).Mul(x, new(big.Int).Exp(ten, big.NewInt(ex-e), nil)),
-		new(big.Int).Mul(y, new(big.Int).Exp(ten, big.NewInt(ey-e), nil)))
-	negative := exact.Sign() < 0
-	exact.Abs(exact)
-	text := exact.String()
-	if len(text) <= p {
-		return text, e, 0
-	}
-	cut := len(text) - p
-	quotient, remainder := new(big.Int).QuoRem(exact, new(big.Int).Exp(ten, big.NewInt(int64(cut)), nil), new(big.Int))
-	half := new(big.Int).Mul(remainder, big.NewInt(2)).Cmp(new(big.Int).Exp(ten, big.NewInt(int64(cut)), nil))
-	conditions := decimal.Rounded
-	up := half > 0 || half == 0 && quotient.Bit(0) == 1
-	if remainder.Sign() != 0 {
-		conditions |= decimal.Inexact
-		if up != negative {
-			conditions |= decimal.Increased
-		} else {
-			conditions |= decimal.Decreased
-		}
-	}
-	if up {
-		quotient.Add(quotient, big.NewInt(1))
-	}
-	e += int64(cut)
-	if digits := quotient.String(); len(digits) > p {
-		quotient.Quo(quotient, ten)
-		e++
-	}
-	return quotient.String(), e, conditions
+	return workloads.ContextAddOracle(x, y, ex, ey, p)
 }
 
 // BenchmarkContextAddGap measures context Add at p=34 as the exponent gap

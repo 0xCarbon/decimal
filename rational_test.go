@@ -51,6 +51,7 @@ func randomRat(rng *rand.Rand, maxDigits int) *big.Rat {
 // rounds once from the exact rational in every mode, with the division
 // oracle (ideal exponent 0) deciding value, conditions and direction.
 func TestFromRatToExponentAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 1))
 	for range 8000 {
 		r := randomRat(rng, 60)
@@ -69,6 +70,7 @@ func TestFromRatToExponentAgainstRationalOracle(t *testing.T) {
 // one rounding to p digits, unguarded and guarded (as for Div),
 // against the division oracles with ideal exponent 0.
 func TestFromRatWithContextAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 2))
 	for range 8000 {
 		r := randomRat(rng, 60)
@@ -97,6 +99,7 @@ func TestFromRatWithContextAgainstRationalOracle(t *testing.T) {
 // conversion without a rounding instruction and the terminating case: FromRat is exact
 // at the largest exponent not above zero, or refuses with the remedy.
 func TestFromRatExactAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 3))
 	for range 8000 {
 		r := randomRat(rng, 50)
@@ -124,6 +127,7 @@ func TestFromRatExactAgainstRationalOracle(t *testing.T) {
 // identity: every FromRat* result, conditions included, equals converting
 // the numerator and denominator with FromBigInt and dividing.
 func TestFromRatMatchesBigIntDivComposition(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 4))
 	for range 3000 {
 		r := randomRat(rng, 30)
@@ -154,6 +158,7 @@ func TestFromRatMatchesBigIntDivComposition(t *testing.T) {
 // Floor and Ceiling results bracket the exact value and are adjacent on the
 // grid, reporting Decreased and Increased.
 func TestFromRatDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"1/3", "2/3", "-1/3", "1/7", "22/7", "-355/113"} {
 		r, _ := new(big.Rat).SetString(s)
 		for _, p := range []uint32{1, 5, 17, 34} {
@@ -177,6 +182,7 @@ func TestFromRatDirectedEnclosure(t *testing.T) {
 // reference are ConversionSyntax; nil wins over an unknown mode; non-reduced
 // pairs convert by value.
 func TestFromRatSourceValidation(t *testing.T) {
+	t.Parallel()
 	check := func(label string, err error, op string, code ErrorCode) {
 		t.Helper()
 		var oe *Error
@@ -220,6 +226,16 @@ func TestFromRatSourceValidation(t *testing.T) {
 // fire on a false premise, and the bare-path factor-5 loop is budgeted
 // before any allocation.
 func TestFromRatBoundaryWitnesses(t *testing.T) {
+	fives := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(1_000_000), nil))
+	allocs := testing.AllocsPerRun(3, func() {
+		if _, _, err := FromRatWithContext(fives, Context{}.WithBudget(Budget{MaxWork: 1})); !errors.Is(err, ErrInsufficientStorage) {
+			t.Fatalf("1/5^(10^6) under cap 1: %v", err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("1/5^(10^6) refusal allocated %g objects (want only the error)", allocs)
+	}
+	t.Parallel()
 	huge := new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 10_000_000))
 	got, _, err := FromRatWithContext(huge, mustContext(t, 34, TiesToEven))
 	if err != nil || got.CoefficientDigits() != 34 {
@@ -234,15 +250,6 @@ func TestFromRatBoundaryWitnesses(t *testing.T) {
 	if err != nil || got.IsZero() {
 		t.Fatalf("tiny-shortcut premise: (%v, %v), want 1E+100000", got, err)
 	}
-	fives := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(1_000_000), nil))
-	allocs := testing.AllocsPerRun(3, func() {
-		if _, _, err := FromRatWithContext(fives, Context{}.WithBudget(Budget{MaxWork: 1})); !errors.Is(err, ErrInsufficientStorage) {
-			t.Fatalf("1/5^(10^6) under cap 1: %v", err)
-		}
-	})
-	if allocs > 1 {
-		t.Fatalf("1/5^(10^6) refusal allocated %g objects (want only the error)", allocs)
-	}
 }
 
 // TestRatAdjustedLowBracket covers the a_lo bracket: for 400 random
@@ -254,6 +261,7 @@ func TestFromRatBoundaryWitnesses(t *testing.T) {
 // The resulting p or p+1 quotient digits are exercised end to end by the
 // context oracle tests.
 func TestRatAdjustedLowBracket(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 5))
 	floorLog10 := func(r *big.Rat) int64 {
 		a := int64(len(new(big.Int).Quo(r.Num(), r.Denom()).String())) - 1
@@ -307,6 +315,7 @@ func TestRatAdjustedLowBracket(t *testing.T) {
 // and the complete charge W = B + 2N + 1 admit at equality and refuse one
 // below through all three budgeted forms, as does the digit quota N.
 func TestFromRatBudgetBoundaries(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 6))
 	for range 1500 {
 		r := randomRat(rng, 40)
@@ -381,6 +390,7 @@ func TestFromRatBudgetBoundaries(t *testing.T) {
 // mode; 1/8 and 3/40 exact and unflagged in every mode; and overflow and
 // underflow at the guard boundaries, all against the division oracles.
 func TestFromRatVectors(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"1/3", "2/3", "-1/3", "1/7", "1/8", "3/40"} {
 		r, _ := new(big.Rat).SetString(text)
 		terminating := text == "1/8" || text == "3/40"
@@ -430,6 +440,7 @@ func TestFromRatVectors(t *testing.T) {
 // largest numerators that must still take the division, against the
 // division oracle in every mode.
 func TestFromRatTinyShortcutBoundary(t *testing.T) {
+	t.Parallel()
 	one := big.NewInt(1)
 	for target := int64(1); target <= 60; target++ {
 		hi, lo := bits.Mul64(uint64(target), 33219280948873623)
@@ -456,6 +467,7 @@ func TestFromRatTinyShortcutBoundary(t *testing.T) {
 // deep subnormal rational costs the tiny shortcut, and the bare path
 // precharges its factor-5 loop b_max·(wd+1) before running it.
 func TestFromRatPlanningWitnesses(t *testing.T) {
+	t.Parallel()
 	deep := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Mul(big.NewInt(3), new(big.Int).Exp(big.NewInt(10), big.NewInt(5000), nil)))
 	ctx, err := NewContext(7, TiesToEven, &ExponentGuards{Emin: -20, Emax: 20}, 0)
 	if err != nil {
@@ -489,6 +501,7 @@ func TestFromRatPlanningWitnesses(t *testing.T) {
 // a non-reduced numerator and denominator cancel by value on the bare
 // path, so its exponent is that of the reduced value.
 func TestFromRatNonReducedSharedTwos(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		numShift, denShift uint
 		num, den           int64
@@ -512,6 +525,7 @@ func TestFromRatNonReducedSharedTwos(t *testing.T) {
 // TestFromRatZeroTariff checks that a zero rational publishes
 // under the division zero-dividend tariff (B = 1, N = 1, W = 4), like Div.
 func TestFromRatZeroTariff(t *testing.T) {
+	t.Parallel()
 	zero := new(big.Rat)
 	for limit, ok := range map[uint64]bool{1: false, 3: false, 4: true} {
 		got, _, err := FromRatWithContext(zero, Context{}.WithBudget(Budget{MaxWork: limit}))
@@ -563,6 +577,7 @@ func TestFromRatContextWorkIndependentOfUnusedPrecision(t *testing.T) {
 // window, while a one-word plan is admitted; oversized result limbs are
 // refused too.
 func TestRatAdmittedRefusesBeyondAddressSpace(t *testing.T) {
+	t.Parallel()
 	if !ratAdmitted(1, 1) {
 		t.Fatal("a one-word plan must be admitted")
 	}
@@ -581,7 +596,7 @@ func TestRatAdmittedRefusesBeyondAddressSpace(t *testing.T) {
 // admitted at W = B+2N+1 with the unbudgeted result.
 func TestFromRatTariffMatchesIndependentWitnesses(t *testing.T) {
 	pow := func(b, e int64) *big.Int { return new(big.Int).Exp(big.NewInt(b), big.NewInt(e), nil) }
-	for _, tc := range []struct {
+	cases := []struct {
 		name      string
 		n, d      *big.Int
 		target    int32
@@ -595,9 +610,18 @@ func TestFromRatTariffMatchesIndependentWitnesses(t *testing.T) {
 		// 2·17·8 = 272, power 54, scale 6, wn 21, wD 7: B = 11175.
 		{"k<0 10^400/7 at 100", pow(10, 400), big.NewInt(7), 100, 0, 11175},
 		{"tiny 1/10^100 at 1", big.NewInt(1), pow(10, 100), 1, 0, 1},
-		{"3^630000/7^356000 p=34", pow(3, 630000), pow(7, 356000), 0, 34, 406566},
 		{"exact-first 3/40 p=34", big.NewInt(3), big.NewInt(40), 0, 34, 211},
-	} {
+	}
+	if !testing.Short() {
+		cases = append(cases, struct {
+			name      string
+			n, d      *big.Int
+			target    int32
+			precision uint32
+			charge    uint64
+		}{"3^630000/7^356000 p=34", pow(3, 630000), pow(7, 356000), 0, 34, 406566})
+	}
+	for _, tc := range cases {
 		r := new(big.Rat).SetFrac(tc.n, tc.d)
 		call := func(b Budget) (Decimal, error) {
 			if tc.precision != 0 {
@@ -733,6 +757,7 @@ func TestFromRatExactFirstPhaseRefusals(t *testing.T) {
 // text from big.Int.String, across the switch-over and with spare
 // capacity for the finisher's carry.
 func TestBigToLimbsPathsAgree(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 9))
 	for _, words := range []int{1, 2, 31, 32, 33, 34, 64, 200, 1000} {
 		for range 20 {
@@ -807,6 +832,7 @@ func TestFromRatScratchEnvelope(t *testing.T) {
 // Rat returns a fresh value in lowest terms equal to the Decimal, which
 // FromRat maps back numerically.
 func TestRatEgressExactAndFresh(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(46, 7))
 	for range 4000 {
 		d := randomDivOperand(rng, 60)
@@ -965,6 +991,7 @@ func TestRationalLoopsAllocateLinearly(t *testing.T) {
 // conversion charge, the division charge and the physical admission rely
 // on.
 func TestRatPlanBoundsQuotient(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 7))
 	for range 20000 {
 		n, d := randomBits(r, 1+r.IntN(400)), randomBits(r, 1+r.IntN(400))
@@ -1010,6 +1037,7 @@ func randomBits(r *rand.Rand, bitLen int) *big.Int {
 // math/big's own internal work is covered by the schoolbook bound and the
 // measured per-unit ceiling, not by counts.
 func TestRatChargesBoundCountedWork(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 13))
 	five := big.NewInt(5)
 	checked := 0
@@ -1057,6 +1085,7 @@ func TestRatChargesBoundCountedWork(t *testing.T) {
 // the hand-derived exponent −max(a, b) of a numerator coprime to 10, and the
 // hand-derived Rat of 5^b·10^−b, which is 1/2^b.
 func TestFromRatFactorFiveValuationBound(t *testing.T) {
+	t.Parallel()
 	five := big.NewInt(5)
 	for _, tc := range []struct{ a, b int64 }{{0, 1000}, {7, 4093}, {0, 20000}, {20001, 20000}, {3, 65537}} {
 		d := new(big.Int).Lsh(new(big.Int).Exp(five, big.NewInt(tc.b), nil), uint(tc.a))
@@ -1119,6 +1148,7 @@ func singleFiveReference(x *big.Int, limit uint64) (*big.Int, uint64) {
 // divisions never exceed the reference's. The guard requires the ladder to
 // serve a substantial share of the cases.
 func TestRemoveFivesMatchesSingleFiveLoop(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(71, 88))
 	five := big.NewInt(5)
 	valuations := []uint64{0, 1, 2, 31, 32, 33, 34, 63, 64, 65, 66, 95, 96, 97, 127, 128, 129, 255, 256, 257, 1000, 1023, 1024, 1025}
@@ -1268,6 +1298,7 @@ func TestFromRatImplicitDenominatorPrecharge(t *testing.T) {
 // descriptor against independent rational rounding in every mode, including
 // target and precision/guard boundaries for both signs.
 func TestFromRatImplicitDenominatorOracle(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"-123456789012345678901234567890", "-125", "-7", "1", "7", "125", "123456789012345678901234567890"} {
 		n, ok := new(big.Int).SetString(text, 10)
 		if !ok {
@@ -1332,6 +1363,7 @@ func removeFives(x, quotient, rem, five *big.Int, limit uint64, count *ratCount)
 // repeating fractions, every rounding mode, zero, and operands just beyond
 // one word, with the conditions and every refusal.
 func TestRatInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x726174, 3))
 	general := Budget{MaxWork: math.MaxUint64}
 	word := func() uint64 {

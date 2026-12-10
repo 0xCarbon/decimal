@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"sync"
 	"testing"
 )
 
@@ -161,14 +162,26 @@ func oracleLog1p(r *big.Float, work uint, upper bool) *big.Float {
 }
 
 // oracleLn10 caches ln 10's enclosure per precision within the test run.
-var oracleLn10 = map[uint][2]*big.Rat{}
+var (
+	oracleLn10Mu sync.RWMutex
+	oracleLn10   = map[uint][2]*big.Rat{}
+)
 
 func oracleLnTen(prec uint) (lo, hi *big.Rat) {
-	if c, ok := oracleLn10[prec]; ok {
+	oracleLn10Mu.RLock()
+	c, ok := oracleLn10[prec]
+	oracleLn10Mu.RUnlock()
+	if ok {
 		return c[0], c[1]
 	}
 	lo, hi = oracleLnMantissa(big.NewRat(10, 1), prec)
+	oracleLn10Mu.Lock()
+	if existing, ok := oracleLn10[prec]; ok {
+		oracleLn10Mu.Unlock()
+		return existing[0], existing[1]
+	}
 	oracleLn10[prec] = [2]*big.Rat{lo, hi}
+	oracleLn10Mu.Unlock()
 	return lo, hi
 }
 
@@ -352,6 +365,7 @@ func oracleMatch(t *testing.T, name string, got Decimal, conditions Conditions, 
 // TestOracleSelfChecks pins the oracle itself on hand-derived values, so a
 // wrong oracle cannot vacuously agree with the evaluator.
 func TestOracleSelfChecks(t *testing.T) {
+	t.Parallel()
 	check := func(name string, lo, hi *big.Rat, want string) {
 		t.Helper()
 		r, ok := enclosureRound(lo, hi, 20, TowardZero)
@@ -375,6 +389,7 @@ func TestOracleSelfChecks(t *testing.T) {
 // tables: at every table length each directed enclosure contains the
 // oracle's value and agrees with the series fallback's enclosure.
 func TestLogConstantTables(t *testing.T) {
+	t.Parallel()
 	c10lo, c10hi := oracleLnTen(4000)
 	c2lo, c2hi := oracleLnMantissa(big.NewRat(2, 1), 4000)
 	pilo, pihi := trigOraclePi(4000)
@@ -420,6 +435,7 @@ func TestLogConstantTables(t *testing.T) {
 // atanhDirected must enclose the oracle's exp and atanh from the requested
 // side.
 func TestSeriesKernelsEncloseOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 7))
 	ev := newEvaluator(Budget{})
 	size := 64
@@ -476,6 +492,7 @@ func TestSeriesKernelsEncloseOracle(t *testing.T) {
 // must enclose exp(u) from both sides. At L = 7 and 13 the upper bound lies
 // within one unit of exp(u), so a bound without the tail excludes it.
 func TestExpSeriesEnclosesTailCriticalArguments(t *testing.T) {
+	t.Parallel()
 	ev := newEvaluator(Budget{})
 	size := 64
 	st := evalStage{ar: ev.arena(uint64(size * 16)), L: 16, size: size}
@@ -524,6 +541,7 @@ func oracleAtanhSeries(z *big.Rat) (lo, hi *big.Rat) {
 // (14, −3) it carries atanh z past that sum. atanhSeries and atanhDirected
 // must enclose atanh z from both sides.
 func TestAtanhSeriesEnclosesTailCriticalArguments(t *testing.T) {
+	t.Parallel()
 	ev := newEvaluator(Budget{})
 	size := 64
 	st := evalStage{ar: ev.arena(uint64(size * 32)), L: 15, size: size}

@@ -56,6 +56,7 @@ func coefficientOracle(t *testing.T, d Decimal) *big.Int {
 // full Int128 range converts both ways exactly, keeps the exponent, and a
 // coefficient outside [−2^127, 2^127−1] reports ok=false.
 func TestInt128CoefficientLanes(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 1))
 	cases := []uint128{{0, 0}, {1, 0}, {math.MaxUint64, math.MaxUint64}, {0, 1 << 63}, {math.MaxUint64, 1<<63 - 1}, {math.MaxUint64, 0}}
 	for range 2000 {
@@ -109,6 +110,7 @@ func nativeLittle() bool {
 // −1, 0, padded encodings and random values against math/big; the exact
 // bounds report ErrIntegerRange with dst unchanged.
 func TestTwosComplementLanes(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 2))
 	for width := 1; width <= 32; width++ {
 		limit := new(big.Int).Lsh(big.NewInt(1), uint(8*width-1))
@@ -179,6 +181,7 @@ func (userOrder) String() string           { return "user" }
 // ByteOrder (never called), width < 1, a width beyond the address window,
 // and empty input, each with its exact carrier and dst unchanged.
 func TestCoefficientLaneRefusals(t *testing.T) {
+	t.Parallel()
 	check := func(err error, op string, code ErrorCode, condition Conditions) {
 		t.Helper()
 		var oe *Error
@@ -229,6 +232,7 @@ func TestCoefficientLaneRefusals(t *testing.T) {
 // DECIMAL(9,2), INT64 DECIMAL(18,4) and FIXED_LEN_BYTE_ARRAY(16)
 // DECIMAL(38,s) at ±(10^38−1), each followed by the precision check.
 func TestParquetDecimalVectors(t *testing.T) {
+	t.Parallel()
 	if d := New(int64(int32(-123456789)), -2); d.String() != "-1234567.89" || d.CoefficientDigits() > 9 {
 		t.Fatalf("INT32 DECIMAL(9,2): %v", d)
 	}
@@ -250,6 +254,7 @@ func TestParquetDecimalVectors(t *testing.T) {
 // and *Decimal.Compose, plus Compose's refusals, atomicity, non-aliasing,
 // budget boundaries and Decompose into a buffer with len > 0.
 func TestComposeDecomposeConvention(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"1.10", "0.00", "-0", "-12345678901234567890123456789012345678E-38", "340282366920938463463374607431768211457E-5", "-" + strings.Repeat("7", 90) + "E+11"} {
 		d := MustParse(text)
 		form, negative, coefficient, exponent := SQLDecimal{d}.Decompose(make([]byte, 3, 64))
@@ -360,6 +365,7 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 // SQLDecimal adapter binds through the decompose convention, and Scan from
 // a foreign decompose-only value reaches *Decimal.Compose exactly.
 func TestDatabaseSQLDecimalBinding(t *testing.T) {
+	t.Parallel()
 	var seen []any
 	sql.Register("decimal-fake-coefficient", fakeDecimalDriver{seen: &seen})
 	db, err := sql.Open("decimal-fake-coefficient", "")
@@ -414,6 +420,7 @@ var paddedTwosComplement32 = append(make([]byte, 30), 0x00, 0x6E)
 // byte orders. The unbudgeted call skips planning and stripping; an unlimited
 // budget takes the planned path, which strips padding first.
 func TestTwosComplementInlinePathMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 3))
 	planned := Budget{MaxInputDigits: math.MaxUint64, MaxDigits: math.MaxUint64, MaxWork: math.MaxUint64}
 	var stripped, wide int
@@ -482,6 +489,7 @@ func TestTwosComplementInlinePathMatchesGeneral(t *testing.T) {
 // bound would refuse fitting values with ErrIntegerRange; beyond uint64 it
 // yields no bound and the exact check decides.
 func TestTwosComplementDigitBoundOverflow(t *testing.T) {
+	t.Parallel()
 	// On 64-bit targets MaxInt/40138 ≈ 2.3e14 bytes: 8w·30103 overflows
 	// uint64 there, so the bound must be absent, never wrapped small.
 	huge := math.MaxInt / 40138
@@ -505,6 +513,7 @@ func TestTwosComplementDigitBoundOverflow(t *testing.T) {
 // TestLimbsToBytesMatchesBigInt pins the slow-band binary conversion used by
 // AppendTwosComplement and Decompose against math/big.
 func TestLimbsToBytesMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 4))
 	for range 2000 {
 		var b strings.Builder
@@ -657,6 +666,7 @@ func TestAppendMagnitudeMatchesBigInt(t *testing.T) {
 // selects: every byte width across the inline boundary, padded magnitudes,
 // both signs and the extreme exponents.
 func TestComposeInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x53514c, 1))
 	planned := Budget{MaxInputDigits: math.MaxUint64, MaxDigits: math.MaxUint64, MaxWork: math.MaxUint64}
 	original := MustParse("12345678901234567890123456789012345678901234567890.00")
@@ -728,6 +738,7 @@ func TestComposeInlineMatchesGeneral(t *testing.T) {
 // byte orders, coefficients on each side of the width's range and at the
 // 64- and 128-bit boundaries, the range refusal and an untouched prefix.
 func TestAppendTwosComplementInlineMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x7477, 5))
 	one := big.NewInt(1)
 	inlineLimit := new(big.Int).Lsh(one, 128)
@@ -828,6 +839,7 @@ func TestInlineConversionsDoNotAllocate(t *testing.T) {
 // the stack and on the heap, over random values and the carries at word,
 // limb and power-of-ten boundaries.
 func TestBinaryInterchangeKernelsMatchBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x62696e, 9))
 	one := big.NewInt(1)
 	var ingress, negative, stack, heap int
@@ -917,6 +929,7 @@ func TestBinaryInterchangeKernelsMatchBigInt(t *testing.T) {
 // against 64-bit arithmetic up to the largest count a 32-bit target can
 // hold, where the product 30·count would wrap an int.
 func TestLimbWordsDoesNotWrap(t *testing.T) {
+	t.Parallel()
 	counts := []int{0, 1, 2, 31, 32, 33, 63, 64, 65, 68, 69, 71_582_788, 71_582_789, 71_582_790, math.MaxInt32 / 4}
 	rng := rand.New(rand.NewPCG(0x77, 2))
 	for range 2000 {
@@ -933,6 +946,7 @@ func TestLimbWordsDoesNotWrap(t *testing.T) {
 // and two-word paths to appendMagnitudeSlow and math/big across every minimal
 // byte width (0..16), both growing and reusing caller-owned capacity.
 func TestAppendMagnitudeFastPathsMatchSlow(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261207, 5))
 	var zeroHit, oneWordHit, twoWordHit, slowHit int
 	var byWidth [17]int

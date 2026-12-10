@@ -25,6 +25,7 @@ func digitSpanBytewise(s string) int {
 // length through two full SWAR words plus a tail, checking both the span and
 // the whole-string predicate.
 func TestDigitPredicate(t *testing.T) {
+	t.Parallel()
 	t.Logf("runtime=%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	for n := 0; n <= 129; n++ {
 		data := []byte(strings.Repeat("9", n))
@@ -54,6 +55,7 @@ func TestDigitPredicate(t *testing.T) {
 // TestZeroSpan checks the SWAR zero run against every byte at every
 // position through two words plus a tail.
 func TestZeroSpan(t *testing.T) {
+	t.Parallel()
 	for n := 0; n <= 40; n++ {
 		data := []byte(strings.Repeat("0", n))
 		if got := zeroSpan(string(data)); got != n {
@@ -76,6 +78,7 @@ func TestZeroSpan(t *testing.T) {
 }
 
 func TestRandomDigits(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260922, 1))
 	for i := range 10000 {
 		n := rng.IntN(4097)
@@ -104,6 +107,7 @@ func TestRandomDigits(t *testing.T) {
 // kernel; the scalar profile runs the same differential through the SWAR
 // twin.
 func TestDigitSpanBytesMatchesScalarTwin(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260929, 3))
 	vector := 0
 	var seen [256]bool

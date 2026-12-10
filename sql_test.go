@@ -154,6 +154,7 @@ func (s decimalSource) Decompose([]byte) (byte, bool, []byte, int32) {
 // NULL scans into NullDecimal and fails into Decimal; and every route,
 // including RowsColumnScanner, agrees.
 func TestScanThroughDatabaseSQL(t *testing.T) {
+	t.Parallel()
 	above := new(big.Int).Lsh(big.NewInt(1), 130)
 	vectors := []string{"1.10", "0.00", "-0", "-12345678901234567890123456789012345678E-38", above.String() + "E-3"}
 	for _, mode := range []string{"default", "columns", "direct"} {
@@ -227,6 +228,7 @@ func TestScanThroughDatabaseSQL(t *testing.T) {
 // both carry NULL and values through database/sql, and only
 // NullDecimal keeps its fields on a failed scan.
 func TestNullDecimalWithStdlibNull(t *testing.T) {
+	t.Parallel()
 	var stdlib sql.Null[Decimal]
 	if err := echo(t, "default", SQLDecimal{MustParse("1.10")}, &stdlib); err != nil || !stdlib.Valid || !sameCohort(stdlib.V, MustParse("1.10")) {
 		t.Fatalf("sql.Null[Decimal]: (%+v, %v)", stdlib, err)
@@ -248,6 +250,7 @@ func TestNullDecimalWithStdlibNull(t *testing.T) {
 // an independent oracle, receiver atomicity on a populated slow receiver,
 // nil receivers, typed-nil decompose sources, and no retention of []byte.
 func TestScanDirectMatrix(t *testing.T) {
+	t.Parallel()
 	populated := MustParse(strings.Repeat("7", 60) + "E-5")
 	failures := []struct {
 		src  any
@@ -447,6 +450,7 @@ func scanErrorCondition(err error) Conditions {
 // syntax and range, digit cap), each through both receivers, with the
 // error code, carrier, Op and Condition pinned.
 func TestScanPrecedence(t *testing.T) {
+	t.Parallel()
 	tight := Budget{MaxInputBytes: 1, MaxDigits: 1, MaxWork: 1}
 	for _, tc := range []struct {
 		name  string
@@ -525,6 +529,7 @@ func TestScanAllocations(t *testing.T) {
 // TestScanReceivers checks the method sets: Value is on the value receiver and
 // Scan on the pointer receiver for both types, and failures are atomic.
 func TestScanReceivers(t *testing.T) {
+	t.Parallel()
 	var valuer driver.Valuer = NullDecimal{}
 	var scanner sql.Scanner = &NullDecimal{}
 	var d Decimal
@@ -543,6 +548,7 @@ func TestScanReceivers(t *testing.T) {
 // TestScanMathBigSources covers exact math/big sources. Integer text and hand-derived reduced rational coefficients are
 // independent of Decimal's conversion engines.
 func TestScanMathBigSources(t *testing.T) {
+	t.Parallel()
 	large, _ := new(big.Int).SetString("-1234567890123456789012345678901234567890", 10)
 	nonReduced := big.NewRat(1, 2)
 	nonReduced.Num().SetInt64(3)
@@ -570,6 +576,7 @@ func TestScanMathBigSources(t *testing.T) {
 // TestScanNonTerminatingRational checks that Scan, which has no
 // rounding instruction, refuses atomically with its own actionable remedy.
 func TestScanNonTerminatingRational(t *testing.T) {
+	t.Parallel()
 	for _, r := range []*big.Rat{big.NewRat(1, 3), big.NewRat(2, 7)} {
 		for _, src := range []any{r, *r} {
 			for _, budgeted := range []bool{false, true} {
@@ -663,6 +670,7 @@ func TestScanBigFloatRefused(t *testing.T) {
 // TestScanMathBigThroughDatabaseSQL checks that database/sql keeps
 // exact dynamic types, typed nils and wrapped error identities intact.
 func TestScanMathBigThroughDatabaseSQL(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"raw", "raw-direct"} {
 		for _, tc := range []struct {
 			src  any
@@ -710,6 +718,7 @@ func TestScanMathBigThroughDatabaseSQL(t *testing.T) {
 // TestScanMathBigPrecedence checks that nil receivers, classified
 // sources and byte caps precede delegated work while failures stay atomic.
 func TestScanMathBigPrecedence(t *testing.T) {
+	t.Parallel()
 	badInt := big.NewInt(1)
 	badInt.Bits()[0] = 0
 	badRat := big.NewRat(1, 2)
@@ -792,6 +801,7 @@ func TestScanMathBigBudget(t *testing.T) {
 // constructors across values and every small digit/work boundary, with a guard
 // requiring successful and refused calls from both constructor families.
 func TestScanEquivalentToConstructors(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(64, 64))
 	var successes, refusals [2]int
 	for range 160 {
@@ -969,6 +979,7 @@ func TestScanZeroRatAllocation(t *testing.T) {
 // TestScanRationalCoefficientOracle covers hand-derived rational witnesses
 // and an independent reduced-factor oracle; no Decimal egress is an oracle.
 func TestScanRationalCoefficientOracle(t *testing.T) {
+	t.Parallel()
 	pow := func(b, e int64) *big.Int { return new(big.Int).Exp(big.NewInt(b), big.NewInt(e), nil) }
 	three := pow(3, 20000)
 	pairs := [][2]*big.Int{
@@ -1063,6 +1074,7 @@ func TestScanRationalLargePrecharge(t *testing.T) {
 // explicit-conversion remedy must bind both Float.Rat return values before
 // calling FromRatToExponent, and the shown statements must compile.
 func TestScanBigFloatRemedy(t *testing.T) {
+	t.Parallel()
 	f := big.NewFloat(1.25)
 	var d Decimal
 	err := d.Scan(f)
@@ -1082,6 +1094,7 @@ func TestScanBigFloatRemedy(t *testing.T) {
 // the decimal integer strconv prints at exponent 0 and the exact binary
 // expansion of a float32, and EstimateScan admits each under its estimate.
 func TestScanEveryIntegerKind(t *testing.T) {
+	t.Parallel()
 	sources := []any{
 		int(-7), int8(math.MinInt8), int16(math.MaxInt16), int32(math.MinInt32),
 		int64(math.MinInt64), uint(0), uint8(255), uint16(math.MaxUint16),
@@ -1138,6 +1151,7 @@ func TestScanEveryIntegerKind(t *testing.T) {
 // TestSQLScanFastPathsMatchGeneral pins the unbudgeted string/[]byte/SQLDecimal/int64/nil
 // fast paths of (*Decimal).Scan and (*NullDecimal).Scan directly to scan().
 func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
+	t.Parallel()
 	var stringFast, bytesFast, sqlDecimalFast, int64Fast, fallbackHit, nullHit int
 	inputs := []any{
 		nil,

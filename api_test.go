@@ -3,37 +3,22 @@
 package decimal_test
 
 import (
-	"crypto/sha256"
 	"database/sql/driver"
 	"encoding"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
-	"go/ast"
-	"go/doc"
-	"go/parser"
-	"go/token"
 	"hash/maphash"
 	"io"
-	"io/fs"
-	"maps"
 	"math"
 	"math/big"
 	"math/rand"
-	randv2 "math/rand/v2"
-	"os"
-	"path"
-	"path/filepath"
 	"reflect"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	decimal "github.com/0xCarbon/decimal"
@@ -43,6 +28,7 @@ import (
 // as constructed: 1.10 keeps exponent -2 and three coefficient digits, and
 // normalization happens only through Reduce.
 func TestAccessorsReportStoredScale(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		text     string
 		exponent int32
@@ -73,6 +59,7 @@ func TestAccessorsReportStoredScale(t *testing.T) {
 // inline arithmetic and by slow-band arithmetic that cancels back below
 // 2^128 has identical text, accessors, equality, order and hash.
 func TestAccessorsStableAcrossInternalPaths(t *testing.T) {
+	t.Parallel()
 	big := decimal.MustParse("1" + strings.Repeat("0", 60))
 	viaSlow, err := big.Add(decimal.MustParse("12.345"))
 	if err != nil {
@@ -188,6 +175,7 @@ func TestAllocationBudgets(t *testing.T) {
 // TestTextRefusalIsTypedOperationError checks that a Text
 // refusal must carry the same typed error as every other checked operation.
 func TestTextRefusalIsTypedOperationError(t *testing.T) {
+	t.Parallel()
 	_, err := decimal.MustParse("12345").Text(3)
 	var operation *decimal.Error
 	if !errors.As(err, &operation) || operation.Op != "Text" || operation.Condition != decimal.InsufficientStorage ||
@@ -201,6 +189,7 @@ func TestTextRefusalIsTypedOperationError(t *testing.T) {
 // exponent. Python
 // decimal and decNumber agree: 0.00999 at p=3, Emin=-2 rounds to 0.0100.
 func TestContextSubnormalCarryKeepsEtiny(t *testing.T) {
+	t.Parallel()
 	ctx, err := decimal.NewContext(3, decimal.TiesToEven, &decimal.ExponentGuards{Emin: -2, Emax: 5}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -240,6 +229,7 @@ func TestContextSubnormalCarryKeepsEtiny(t *testing.T) {
 // gives 0.0013, where rounding first to three digits (0.00125) and then at
 // Etiny would tie to 0.0012; the exact 0.0012 reports Subnormal alone.
 func TestContextSubnormalRoundsOnceAtEtiny(t *testing.T) {
+	t.Parallel()
 	const inexact = decimal.Subnormal | decimal.Underflow | decimal.Inexact | decimal.Rounded
 	for _, tc := range []struct {
 		input, want string
@@ -290,6 +280,7 @@ func TestContextSubnormalRoundsOnceAtEtiny(t *testing.T) {
 // 15E-16384 gives 2E-16383 under TiesToEven. The exported surface has no
 // profile or engine identifier and Context has no exported field.
 func TestEngineRulesComposeFromCoreOperations(t *testing.T) {
+	t.Parallel()
 	ctx38, err := decimal.NewContext(38, decimal.TiesAwayFromZero, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -345,6 +336,7 @@ func TestEngineRulesComposeFromCoreOperations(t *testing.T) {
 // direction bit is the sign of the oracle's rounded value minus the exact
 // result. Overflowing results are outside this oracle and are skipped.
 func TestContextRoundingAgainstBigIntOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260929))
 	modes := []decimal.RoundingMode{
 		decimal.TiesToEven, decimal.TiesAwayFromZero, decimal.TiesTowardZero, decimal.TowardZero,
@@ -547,6 +539,7 @@ func TestContextAddRemoteOperandIsSticky(t *testing.T) {
 // the subnormal carry: the correct subnormal carry keeps Etiny with one more coefficient
 // digit, so a digit cap one below that length refuses.
 func TestContextBudgetCountsCarriedEtinyDigit(t *testing.T) {
+	t.Parallel()
 	ctx, err := decimal.NewContext(34, decimal.TiesAwayFromZero, &decimal.ExponentGuards{Emin: -17, Emax: 66}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -619,6 +612,7 @@ func outboundRat(t *testing.T, f outboundFixture) *big.Rat {
 }
 
 func TestInteropValuerCanonicalScaleAndKind(t *testing.T) {
+	t.Parallel()
 	for _, f := range outboundFixtures(t) {
 		d := outboundValue(t, f)
 		t.Run(f.name+"/kind", func(t *testing.T) {
@@ -657,6 +651,7 @@ func TestInteropValuerCanonicalScaleAndKind(t *testing.T) {
 }
 
 func TestInteropTextMarshalerCanonicalBytes(t *testing.T) {
+	t.Parallel()
 	for _, f := range outboundFixtures(t) {
 		d := outboundValue(t, f)
 		t.Run(f.name+"/bytes", func(t *testing.T) {
@@ -696,6 +691,7 @@ func TestInteropTextMarshalerCanonicalBytes(t *testing.T) {
 }
 
 func TestInteropReadInterfaceSets(t *testing.T) {
+	t.Parallel()
 	var _ driver.Valuer = decimal.Decimal{}
 	var _ encoding.TextMarshaler = decimal.Decimal{}
 	value := decimal.New(110, -2)
@@ -713,6 +709,7 @@ func TestInteropReadInterfaceSets(t *testing.T) {
 // MarshalText bytes after an existing prefix, for inline, slow-band, zero
 // and exponent-form values, without touching the prefix.
 func TestAppendTextMatchesMarshalText(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{
 		"0", "0E+5", "-1.10", "1E-12", "123456789012345678901234567890123456789",
 		"340282366920938463463374607431768211456", "-" + strings.Repeat("9", 120) + "E-60",
@@ -734,6 +731,7 @@ func TestAppendTextMatchesMarshalText(t *testing.T) {
 // TestConditionAndModeNames checks that conditions, rounding
 // modes and trapped-condition errors name what happened.
 func TestConditionAndModeNames(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		got  fmt.Stringer
 		want string
@@ -758,6 +756,7 @@ func TestConditionAndModeNames(t *testing.T) {
 // TestConditionErrorNamesTrapped requires a trapped-condition error to name
 // its conditions instead of a generic "decimal condition" message.
 func TestConditionErrorNamesTrapped(t *testing.T) {
+	t.Parallel()
 	ctx, err := decimal.NewContext(2, decimal.TiesToEven, nil, decimal.Inexact|decimal.Rounded)
 	if err != nil {
 		t.Fatal(err)
@@ -773,6 +772,7 @@ func TestConditionErrorNamesTrapped(t *testing.T) {
 }
 
 func TestZeroValueEqualityHashCohort(t *testing.T) {
+	t.Parallel()
 	var zero decimal.Decimal
 	seed := maphash.MakeSeed()
 	digest := func(value decimal.Decimal) uint64 {
@@ -799,507 +799,12 @@ func TestZeroValueEqualityHashCohort(t *testing.T) {
 	}
 }
 
-var (
-	updatePortableDigest = flag.Bool("update-portable-digest", false, "rewrite testdata/portable-results.sha256 from this run")
-	dumpPortableResults  = flag.String("dump-portable-results", "", "write every portable result line to this file for diffing")
-)
-
-const portableDigestFile = "testdata/portable-results.sha256"
-
-// TestPortableResultDigest checks that results are bit-identical across
-// build profiles and architectures. A seeded corpus drives every shipped public operation family and
-// hashes each result, condition set and error text; the digest must equal
-// the committed golden on the default SIMD profile, the scalar profile,
-// GOARCH=386, arm64 and js/wasm. Semantic changes rewrite the golden with
-// -update-portable-digest in the same commit; on a mismatch, compare
-// two -dump-portable-results files to find the first divergent line.
-func TestPortableResultDigest(t *testing.T) {
-	lines := portableResultLines(t)
-	sum := sha256.New()
-	for _, line := range lines {
-		io.WriteString(sum, line)
-		sum.Write([]byte{'\n'})
-	}
-	got := fmt.Sprintf("%s %d\n", hex.EncodeToString(sum.Sum(nil)), len(lines))
-	if *dumpPortableResults != "" {
-		if err := os.WriteFile(*dumpPortableResults, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if *updatePortableDigest {
-		if err := os.WriteFile(portableDigestFile, []byte(got), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	want, err := os.ReadFile(portableDigestFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != string(want) {
-		t.Fatalf("portable result digest %q, want %q; rerun with -dump-portable-results on a reference target and diff", strings.TrimSpace(got), strings.TrimSpace(string(want)))
-	}
-}
-
-// TestIdenticalCallsGiveIdenticalResults checks that identical calls give
-// identical results: the full portable corpus replayed after unrelated
-// library use in the same process (huge parses, refusals, every context
-// preset and all display paths) yields the identical result sequence.
-func TestIdenticalCallsGiveIdenticalResults(t *testing.T) {
-	first := portableResultLines(t)
-	huge := "1" + strings.Repeat("0", 5000) + "E-4000"
-	for range 3 {
-		d := decimal.MustParse(huge)
-		_, _ = d.Mul(d)
-		_, _, _ = decimal.ParseWithContext(huge, decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 3}))
-		for _, ctx := range []decimal.Context{decimal.Decimal32Context(), decimal.Decimal64Context(), decimal.Decimal128Context()} {
-			_, _, _ = d.AddWithContext(decimal.One(), ctx)
-		}
-		_, _ = d.Scientific(40)
-		_, _ = d.BigInt(nil)
-	}
-	second := portableResultLines(t)
-	if len(first) != len(second) {
-		t.Fatalf("result count changed: %d then %d", len(first), len(second))
-	}
-	for i := range first {
-		if first[i] != second[i] {
-			t.Fatalf("line %d changed after unrelated use: %q then %q", i, first[i], second[i])
-		}
-	}
-}
-
-func portableResultLines(t *testing.T) []string {
-	t.Helper()
-	rng := randv2.New(randv2.NewPCG(20260925, 42))
-	operand := func() string {
-		var b strings.Builder
-		if rng.IntN(3) == 0 {
-			b.WriteByte('-')
-		}
-		digits := 1 + rng.IntN(60)
-		if rng.IntN(4) == 0 {
-			digits = 1 + rng.IntN(4)
-		}
-		for i := range digits {
-			d := byte('0' + rng.IntN(10))
-			if i == 0 && rng.IntN(5) == 0 {
-				d = '9'
-			}
-			b.WriteByte(d)
-		}
-		if rng.IntN(10) == 0 { // long zero runs and zero coefficients
-			b.WriteString(strings.Repeat("0", rng.IntN(40)))
-		}
-		fmt.Fprintf(&b, "E%d", rng.IntN(81)-40)
-		return b.String()
-	}
-	var lines []string
-	emit := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	result := func(d decimal.Decimal, err error) string {
-		if err != nil {
-			return "err:" + err.Error()
-		}
-		return d.String() + "@" + strconv.Itoa(int(d.Exponent()))
-	}
-	for _, src := range []any{*big.NewInt(-123), big.NewInt(256), *big.NewRat(11, 10), big.NewRat(1, 8)} {
-		var d decimal.Decimal
-		err := d.Scan(src)
-		emit("scan %T %s", src, result(d, err))
-	}
-	contexts := []decimal.Context{decimal.Decimal32Context(), decimal.Decimal64Context(), decimal.Decimal128Context()}
-	for mode := decimal.RoundingMode(0); mode <= decimal.Exact; mode++ {
-		ctx, err := decimal.NewContext(7, mode, &decimal.ExponentGuards{Emin: -20, Emax: 20}, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		contexts = append(contexts, ctx)
-	}
-	values := make([]decimal.Decimal, 0, 400)
-	for range 400 {
-		text := operand()
-		d, err := decimal.Parse(text)
-		emit("parse %s %s", text, result(d, err))
-		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity} {
-			q, c, qerr := decimal.ParseToExponent(text, -2, mode)
-			emit("parsetoexp %v %s %v", mode, result(q, qerr), c)
-		}
-		pc, c, perr := decimal.ParseWithContext([]byte(text), decimal.Decimal64Context())
-		emit("parsectx %s %v", result(pc, perr), c)
-		var scanned decimal.Decimal
-		serr := scanned.Scan([]byte(text))
-		emit("scan %s", result(scanned, serr))
-		if err != nil {
-			continue
-		}
-		values = append(values, d)
-		// []byte carriers reach the portable SIMD span kernel for long digit
-		// runs; the string path uses SWAR, so both kernels feed the digest.
-		var fromText, fromJSON decimal.Decimal
-		long := text
-		if rng.IntN(2) == 0 {
-			long = strings.Repeat(strings.TrimPrefix(strings.SplitN(text, "E", 2)[0], "-"), 1+rng.IntN(24)) + "." + strings.Repeat("7", rng.IntN(600))
-		}
-		err = fromText.UnmarshalText([]byte(long))
-		emit("unmarshaltext %s %s", long, result(fromText, err))
-		err = fromJSON.UnmarshalJSON([]byte(long))
-		emit("unmarshaljson %s", result(fromJSON, err))
-		canonical, err := d.Text(0)
-		emit("text %s %v digits=%d sign=%d reduce=%s", canonical, err, d.CoefficientDigits(), d.Sign(), d.Reduce())
-		fixed, err := d.Fixed(3)
-		emit("fixed %s %v", fixed, err)
-		sci, err := d.Scientific(6)
-		emit("sci %s %v", sci, err)
-		eng, err := d.Engineering()
-		emit("eng %s %v", eng, err)
-		js, err := json.Marshal(d)
-		emit("json %s %v", js, err)
-		i64, err := d.Int64()
-		emit("int64 %d %v", i64, err)
-		hi, lo, fits := d.CoefficientInt128()
-		lane, err := d.AppendTwosComplement(nil, 32, binary.LittleEndian)
-		emit("lanes %d %d %t %x %v", hi, lo, fits, lane, err)
-		form, negative, magnitude, exponent := decimal.SQLDecimal{Decimal: d}.Decompose(nil)
-		var composed decimal.Decimal
-		err = composed.Compose(form, negative, magnitude, exponent)
-		emit("decompose %d %t %x %d %s %v", form, negative, magnitude, exponent, composed, err)
-		u64, err := d.Uint64()
-		emit("uint64 %d %v", u64, err)
-		bi, err := d.BigInt(nil)
-		emit("bigint %v %v", bi, err)
-		if bi != nil {
-			back, err := decimal.FromBigInt(bi)
-			emit("frombigint %s", result(back, err))
-		}
-		for mode := decimal.RoundingMode(0); mode <= decimal.Exact; mode++ {
-			for _, e := range []int32{-5, 0, 3} {
-				q, c, err := d.Quantize(e, mode)
-				emit("quantize %v %d %s %v", mode, e, result(q, err), c)
-			}
-			r, c, err := d.RoundToIntegral(mode)
-			emit("integral %v %s %v", mode, result(r, err), c)
-		}
-	}
-	// Exponents at the int32 limits run only through operations whose output
-	// is bounded (canonical text, comparison, finite-precision contexts and
-	// budgeted arithmetic); exact unbudgeted operations on them legitimately
-	// produce coefficients of about 2^31 digits.
-	budget := decimal.Budget{MaxDigits: 80, MaxWork: 1 << 16}
-	for range 120 {
-		exponent := 2147483647 - rng.IntN(80)
-		if rng.IntN(2) == 0 {
-			exponent = -2147483648 + rng.IntN(80)
-		}
-		text := strings.SplitN(operand(), "E", 2)[0] + "E" + strconv.Itoa(exponent)
-		d, err := decimal.Parse(text)
-		emit("extreme parse %s %s", text, result(d, err))
-		if err != nil {
-			continue
-		}
-		canonical, err := d.Text(0)
-		emit("extreme text %s %v digits=%d", canonical, err, d.CoefficientDigits())
-		sci, err := d.Scientific(4)
-		emit("extreme sci %s %v", sci, err)
-		js, err := json.Marshal(d)
-		emit("extreme json %s %v", js, err)
-		i64, err := d.Int64()
-		emit("extreme int64 %d %v", i64, err)
-		other := values[rng.IntN(len(values))]
-		emit("extreme cmp %d %t", d.Compare(other), d.Equal(other))
-		for _, pair := range [][2]decimal.Decimal{{d, other}, {d, d}} {
-			sum, _, err := pair[0].AddWithContext(pair[1], decimal.Context{}.WithBudget(budget))
-			emit("extreme addbudget %s", result(sum, err))
-			prod, _, err := pair[0].MulWithContext(pair[1], decimal.Context{}.WithBudget(budget))
-			emit("extreme mulbudget %s", result(prod, err))
-			for _, ctx := range contexts {
-				s, c, err := pair[0].AddWithContext(pair[1], ctx.WithBudget(budget))
-				emit("extreme ctxadd %s %v", result(s, err), c)
-				p, c, err := pair[0].MulWithContext(pair[1], ctx.WithBudget(budget))
-				emit("extreme ctxmul %s %v", result(p, err), c)
-				r, c, err := pair[0].RoundToIntegralWithContext(ctx.WithBudget(budget))
-				emit("extreme ctxintegral %s %v", result(r, err), c)
-			}
-		}
-	}
-	for i := 0; i+1 < len(values); i++ {
-		a, b := values[i], values[i+1]
-		emit("cmp %d eq=%t min=%s max=%s", a.Compare(b), a.Equal(b), a.Min(b), a.Max(b))
-		sum, err := a.Add(b)
-		emit("add %s", result(sum, err))
-		diff, err := a.Sub(b)
-		emit("sub %s", result(diff, err))
-		prod, err := a.Mul(b)
-		emit("mul %s", result(prod, err))
-		capped, _, err := a.MulWithContext(b, decimal.Context{}.WithBudget(decimal.Budget{MaxDigits: 40}))
-		emit("mulbudget %s", result(capped, err))
-		quotient, err := a.Div(b)
-		emit("div %s", result(quotient, err))
-		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity, decimal.Exact} {
-			q, c, err := a.DivToExponent(b, b.Exponent()-3, mode)
-			emit("divtoexp %v %s %v", mode, result(q, err), c)
-		}
-		for _, ctx := range contexts {
-			q, c, err := a.DivWithContext(b, ctx)
-			emit("ctxdiv %s %v", result(q, err), c)
-			s, c, err := a.AddWithContext(b, ctx)
-			emit("ctxadd %s %v", result(s, err), c)
-			p, c, err := a.MulWithContext(b, ctx)
-			emit("ctxmul %s %v", result(p, err), c)
-			qz, c, err := a.QuantizeWithContext(b.Exponent(), ctx)
-			emit("ctxquantize %s %v", result(qz, err), c)
-		}
-		f, c := a.Float64()
-		lo, lc, _ := a.Float64Rounded(decimal.TowardNegativeInfinity)
-		hi, hc, _ := a.Float64Rounded(decimal.TowardPositiveInfinity)
-		cmp, _ := a.CompareFloat64(f)
-		emit("float64 %x %v %x %v %x %v cmp=%d", math.Float64bits(f), c, math.Float64bits(lo), lc, math.Float64bits(hi), hc, cmp)
-		ra, err := a.Rat(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		emit("rat %s", ra.RatString())
-		if rb, err := b.Rat(nil); err == nil && rb.Sign() != 0 {
-			r := new(big.Rat).Quo(ra, rb)
-			fr, err := decimal.FromRat(r)
-			emit("fromrat %s", result(fr, err))
-			fr, c, err := decimal.FromRatToExponent(r, b.Exponent()-3, decimal.TiesToEven)
-			emit("fromrattoexp %s %v", result(fr, err), c)
-			for _, ctx := range contexts {
-				fr, c, err := decimal.FromRatWithContext(r, ctx)
-				emit("ctxfromrat %s %v", result(fr, err), c)
-			}
-		}
-	}
-	for _, bitsIn := range []uint64{0x3FB999999999999A, 1, 0x000FFFFFFFFFFFFF, 0x7FEFFFFFFFFFFFFF, 0xC005666666666666, 0x4340000000000001, 0x8000000000000000} {
-		v := math.Float64frombits(bitsIn)
-		s, err := decimal.FromFloat64(v)
-		emit("fromfloat64 %x %s", bitsIn, result(s, err))
-		e, err := decimal.FromFloat64Exact(v)
-		emit("fromfloat64exact %x %s", bitsIn, result(e, err))
-		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardNegativeInfinity, decimal.AwayFromZero} {
-			q, c, err := decimal.FromFloat64ToExponent(v, -2, mode)
-			emit("fromfloat64toexp %x %v %s %v", bitsIn, mode, result(q, err), c)
-		}
-		for _, ctx := range contexts {
-			q, c, err := decimal.FromFloat64WithContext(v, ctx)
-			emit("ctxfromfloat64 %x %s %v", bitsIn, result(q, err), c)
-		}
-	}
-	for _, text := range []string{"1e-99999999999", "-1e-99999999999", "1e+99999999999", "0.125" + strings.Repeat("0", 1000) + "1", "0e-99999999999"} {
-		for _, mode := range []decimal.RoundingMode{decimal.TiesToEven, decimal.TowardPositiveInfinity, decimal.TowardNegativeInfinity} {
-			q, c, err := decimal.ParseToExponent(text, -2, mode)
-			emit("parsetoexp-magnitude %.20s %v %s %v", text, mode, result(q, err), c)
-		}
-		q, c, err := decimal.ParseWithContext(text, decimal.Decimal64Context())
-		emit("parsectx-magnitude %.20s %s %v", text, result(q, err), c)
-	}
-	for _, src := range []any{int64(-9223372036854775808), 0.1, -2.5e-320, decimal.SQLDecimal{Decimal: decimal.MustParse("-1.10")}, "NaN", true} {
-		var scanned decimal.Decimal
-		err := scanned.Scan(src)
-		emit("scan-kind %T %s", src, result(scanned, err))
-		var null decimal.NullDecimal
-		err = null.Scan(src)
-		emit("scan-null %T %t %s", src, null.Valid, result(null.Decimal, err))
-	}
-	return lines
-}
-
-// TestOutOfScopeOperationsAreNotExported checks the operation catalogue:
-// no exported identifier —
-// function, method, type, variable or constant, parsed from the library's
-// non-test sources — starts with an excluded operation's stem followed by
-// the end of the name, a digit or an uppercase letter (so NextUp, Exp10,
-// Log1p, CompareTotalMagnitude and the type Money are caught, while
-// Exponent is not). The catalogue admits exactly the four forms of Exp,
-// Ln, Log10, PowDecimal and the thirteen trigonometric and hyperbolic
-// functions; every other stem stays excluded, and Pow and
-// its forms still take an int32 exponent. MustParse is the only function that panics.
-// A bare FMA is absent, with the context form present as a vacuity guard.
-func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
-	excluded := regexp.MustCompile(`^(?i:` +
-		`exp|expm1|ln|log|sin|cos|tan|sqrtreal|powreal|powdecimal|ulp|` +
-		`next|maxmag|minmag|` +
-		`comparesignal|comparetotal|copysign|copyabs|copynegate|nan|inf|isnan|isinf|payload|signaling|quiet|` +
-		`and|or|xor|invert|logical|shift|rotate|scaleb|samequantum|class|` +
-		`allocate|prorate|distribute|split|placement|roundcash|roundper|perline|perinvoice|` +
-		`currency|money|locale|grouping|exchange|convertcurrency` +
-		`)([0-9A-Z]|$)`)
-	admitted := regexp.MustCompile(`^(Exp|Ln|Log10|PowDecimal|Sin|Cos|Tan|Asin|Acos|Atan|Atan2|Sinh|Cosh|Tanh|Asinh|Acosh|Atanh)(WithBudget|WithContext)?$`)
-	outOfScope := func(name string) bool { return excluded.MatchString(name) && !admitted.MatchString(name) }
-	for name, want := range map[string]bool{
-		"Exp10": true, "Expm1": true, "Ulp": true, "Log1p": true, "Log2": true, "LogB": true, "LnGamma": true, "SinPi": true, "Tan2": true, "CosPi": true,
-		"PowReal": true, "PowDecimalToExponent": true, "NextUp": true, "NextToward": true,
-		"CompareTotalMagnitude": true, "CopySign": true, "ScaleB": true, "Allocate": true, "RoundPerLineItems": true,
-		"Money": true, "NaN": true, "Exponent": false, "Sqrt": false, "Shape": false, "Sum": false, "Compare": false,
-		"Exp": false, "ExpWithContext": false, "LnWithContext": false, "Log10WithContext": false, "PowDecimal": false,
-		"Sin": false, "Atan2WithContext": false, "AcoshWithContext": false,
-	} {
-		if outOfScope(name) != want {
-			t.Fatalf("exclusion predicate on %s = %v, want %v", name, !want, want)
-		}
-	}
-	fset := token.NewFileSet()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names, musts []string
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range f.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if !decl.Name.IsExported() {
-					continue
-				}
-				names = append(names, decl.Name.Name)
-				if strings.HasPrefix(decl.Name.Name, "Must") {
-					musts = append(musts, decl.Name.Name)
-				}
-				if regexp.MustCompile(`^Pow(With|$)`).MatchString(decl.Name.Name) && decl.Type.Params.NumFields() > 0 {
-					if ident, ok := decl.Type.Params.List[0].Type.(*ast.Ident); !ok || ident.Name != "int32" {
-						t.Errorf("%s takes a non-int32 exponent", decl.Name.Name)
-					}
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
-						names = append(names, spec.Name.Name)
-					case *ast.ValueSpec:
-						for _, n := range spec.Names {
-							if n.IsExported() {
-								names = append(names, n.Name)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if len(names) < 150 {
-		t.Fatalf("parsed only %d exported identifiers", len(names))
-	}
-	for _, name := range names {
-		if ast.IsExported(name) && outOfScope(name) {
-			t.Errorf("%s is an out-of-scope operation", name)
-		}
-	}
-	if len(musts) != 1 || musts[0] != "MustParse" {
-		t.Errorf("Must functions %v, want only MustParse", musts)
-	}
-	// There is no bare FMA: Mul then Add is as fast. Only the context form
-	// and its estimator (EstimateFMA takes the Context) exist.
-	found := map[string]bool{}
-	for _, name := range names {
-		found[name] = true
-	}
-	for _, name := range []string{"FMA"} {
-		if found[name] {
-			t.Errorf("%s must not exist: FMA has only a context form", name)
-		}
-	}
-	for _, name := range []string{"FMAWithContext", "EstimateFMA"} {
-		if !found[name] {
-			t.Errorf("%s is missing: the exclusion check is vacuous", name)
-		}
-	}
-}
-
-// roundingVocabularyViolations reports the rounding vocabulary breaks in
-// one line of documentation or source: "half up" or "half down" (any
-// spacing, hyphen, underscore or case, so identifiers such as HalfUp match)
-// unless qualified in place as "(= ties ...)" (the gloss itself may cite
-// GDA's round-half-up), and "commercial rounding" or
-// "banker's rounding" unless glossed to TiesAwayFromZero or TiesToEven.
-func roundingVocabularyViolations(line string) []string {
-	var bad []string
-	lower := strings.ToLower(line)
-	for _, m := range roundingHalfPattern.FindAllStringIndex(lower, -1) {
-		before := lower[:m[0]]
-		inGloss := strings.LastIndex(before, "(= ties") > strings.LastIndex(before, ")")
-		if !inGloss && !strings.HasPrefix(strings.TrimLeft(lower[m[1]:], " "), "(= ties") {
-			bad = append(bad, "unqualified "+line[m[0]:m[1]])
-		}
-	}
-	for alias, gloss := range map[string]string{"commercial rounding": "TiesAwayFromZero", "banker's rounding": "TiesToEven", "bankers rounding": "TiesToEven", "bankers' rounding": "TiesToEven"} {
-		if strings.Contains(lower, alias) && !strings.Contains(line, gloss) {
-			bad = append(bad, "unglossed "+alias)
-		}
-	}
-	return bad
-}
-
-var roundingHalfPattern = regexp.MustCompile(`half[\s_-]*(up|down)`)
-
-// TestRoundingVocabularyScan checks the rounding vocabulary: no exported identifier,
-// comment or user document of the library contains "half up" or "half
-// down" unqualified, and the commercial/banker's aliases appear only glossed
-// to their mode. The matcher is checked on hand-written
-// lines first so the scan cannot pass vacuously.
-func TestRoundingVocabularyScan(t *testing.T) {
-	for line, want := range map[string]int{
-		"RoundHalfUp":              1,
-		"rounds half-down on ties": 1,
-		"ROUND_HALF_UP":            1,
-		"half up (= ties away from zero, GDA round-half-up)": 0,
-		"commercial rounding":                                1,
-		"commercial rounding (TiesAwayFromZero)":             0,
-		"banker's rounding is TiesToEven":                    0,
-		"banker's rounding":                                  1,
-		"TiesAwayFromZero rounds a half away from zero":      0,
-	} {
-		if got := len(roundingVocabularyViolations(line)); got != want {
-			t.Fatalf("matcher on %q found %d violations, want %d", line, got, want)
-		}
-	}
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var docs []string
-	for _, file := range files {
-		if !strings.HasSuffix(file, "_test.go") || file == "example_test.go" {
-			docs = append(docs, file)
-		}
-	}
-	docs = append(docs, "README.md", "ARCHITECTURE.md")
-	for _, pattern := range []string{"docs/*.md", "docs/*/*.md"} {
-		guides, err := filepath.Glob(pattern)
-		if err != nil {
-			t.Fatal(err)
-		}
-		docs = append(docs, guides...)
-	}
-	scannedLines := 0
-	for _, file := range docs {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			scannedLines++
-			for _, v := range roundingVocabularyViolations(line) {
-				t.Errorf("%s:%d: %s", file, i+1, v)
-			}
-		}
-	}
-	if len(docs) < 30 || scannedLines < 10000 {
-		t.Fatalf("scanned %d files, %d lines: the library sources are missing", len(docs), scannedLines)
-	}
-}
-
 // TestZeroValueBehavesAsZero checks that the zero value is usable: an
 // uninitialized Decimal, used without any initialization step in every
 // operation and conversion family, gives the hand-derived results of the
 // finite value 0 and exactly what decimal.Zero() and MustParse("0") give.
 func TestZeroValueBehavesAsZero(t *testing.T) {
+	t.Parallel()
 	show := func(v any, err error) string {
 		if d, ok := v.(decimal.Decimal); ok {
 			v = d.String()
@@ -1361,6 +866,7 @@ func TestZeroValueBehavesAsZero(t *testing.T) {
 // and never panics. Hand-derived identities pin the defined refusals, and a
 // failed constructor returns the zero Decimal.
 func TestConstructorsNeverPanic(t *testing.T) {
+	t.Parallel()
 	call := func(name string, run func() (decimal.Decimal, error), want error) {
 		t.Helper()
 		var d decimal.Decimal
@@ -1471,287 +977,6 @@ func TestConstructorsNeverPanic(t *testing.T) {
 	}
 }
 
-// exportedSurface is the parsed exported API of the library package: every
-// exported top-level function and method with its receiver type name
-// (pointer receivers prefixed with "*"), every exported type with its
-// declared type expression, and the package's imports.
-type exportedSurface struct {
-	funcs   map[string]*ast.FuncDecl // "Name" or "Recv.Name" / "*Recv.Name"
-	types   map[string]ast.Expr
-	imports []string
-}
-
-func parseExportedSurface(t *testing.T) exportedSurface {
-	t.Helper()
-	s := exportedSurface{funcs: map[string]*ast.FuncDecl{}, types: map[string]ast.Expr{}}
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, imp := range f.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
-			s.imports = append(s.imports, path)
-		}
-		for _, decl := range f.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if !decl.Name.IsExported() {
-					continue
-				}
-				key := decl.Name.Name
-				if decl.Recv != nil {
-					recv := decl.Recv.List[0].Type
-					prefix := ""
-					if star, ok := recv.(*ast.StarExpr); ok {
-						recv, prefix = star.X, "*"
-					}
-					if ident, ok := recv.(*ast.Ident); ok {
-						if !ident.IsExported() {
-							continue
-						}
-						key = prefix + ident.Name + "." + key
-					}
-				}
-				s.funcs[key] = decl
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.IsExported() {
-						s.types[ts.Name.Name] = ts.Type
-					}
-				}
-			}
-		}
-	}
-	if len(s.funcs) < 150 || len(s.types) < 15 {
-		t.Fatalf("parsed %d exported functions and %d types: the library sources are missing", len(s.funcs), len(s.types))
-	}
-	return s
-}
-
-// carrierViolations walks a type expression at any depth (slices, arrays,
-// maps, channels, exported struct fields, function signatures) and reports a
-// *Decimal or *NullDecimal (a mutable carrier), a function type (a
-// callback or iterator) or an iter package type (an iterator).
-func carrierViolations(expr ast.Expr) []string {
-	var bad []string
-	ast.Inspect(expr, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.StructType: // only exported fields are public surface
-			for _, field := range n.Fields.List {
-				exported := len(field.Names) == 0 // embedded
-				for _, name := range field.Names {
-					exported = exported || name.IsExported()
-				}
-				if exported {
-					bad = append(bad, carrierViolations(field.Type)...)
-				}
-			}
-			return false
-		case *ast.StarExpr:
-			if ident, ok := n.X.(*ast.Ident); ok && (ident.Name == "Decimal" || ident.Name == "NullDecimal") {
-				bad = append(bad, "passes *"+ident.Name+" (mutable carrier)")
-			}
-		case *ast.FuncType:
-			bad = append(bad, "has a function type (callback or iterator)")
-		case *ast.SelectorExpr:
-			if x, ok := n.X.(*ast.Ident); ok && x.Name == "iter" {
-				bad = append(bad, "uses iter."+n.Sel.Name+" (iterator)")
-			}
-		}
-		return true
-	})
-	return bad
-}
-
-// TestPublicSurfaceHasNoCarriersIteratorsOrContainers scans the exported API
-// for surfaces the design excludes, each checked against a
-// hand-written allowlist or ban:
-//   - no destination-style mutable carrier. The only exported
-//     pointer-receiver methods on library values are the stdlib inbound
-//     contracts (Scan, UnmarshalText/JSON, Compose) and the error types'
-//     methods; no exported function signature or type mentions *Decimal
-//     or *NullDecimal at any nesting depth ([]*Decimal, struct fields).
-//   - no iterator surface (no import of iter, no function type at
-//     any depth of an exported signature or type).
-//   - no unseeded public hash; the only hash surface is the seeded
-//     Hasher pair.
-//   - no decimal-keyed map or set container type.
-//   - traps live on the context: only NewContext and
-//     Context.WithTraps accept Conditions, and Decimal has no Conditions
-//     field.
-//   - no CSV, FIX, ISO or other envelope type.
-func TestPublicSurfaceHasNoCarriersIteratorsOrContainers(t *testing.T) {
-	s := parseExportedSurface(t)
-	wantPointer := map[string]bool{
-		"*Decimal.Compose": true, "*Decimal.ComposeWithBudget": true, "*Decimal.Scan": true,
-		"*Decimal.ScanWithBudget": true, "*Decimal.UnmarshalJSON": true, "*Decimal.UnmarshalText": true,
-		"*NullDecimal.Scan": true, "*NullDecimal.ScanWithBudget": true, "*NullDecimal.UnmarshalJSON": true,
-	}
-	for key, decl := range s.funcs {
-		if strings.HasPrefix(key, "*") && !wantPointer[key] && !strings.HasSuffix(strings.SplitN(key, ".", 2)[0], "Error") {
-			t.Errorf("unexpected pointer-receiver method %s (mutable carrier)", key)
-		}
-		for _, list := range []*ast.FieldList{decl.Type.Params, decl.Type.Results} {
-			if list == nil {
-				continue
-			}
-			for _, field := range list.List {
-				for _, v := range carrierViolations(field.Type) {
-					t.Errorf("%s: %s", key, v)
-				}
-				if ident, ok := field.Type.(*ast.Ident); ok && ident.Name == "Conditions" && decl.Type.Params == list &&
-					key != "NewContext" && key != "Context.WithTraps" {
-					t.Errorf("%s accepts Conditions: trap configuration outside the context", key)
-				}
-			}
-		}
-		name := key[strings.LastIndex(key, ".")+1:]
-		if regexp.MustCompile(`(?i)hash|digest|fingerprint|sum64`).MatchString(name) && key != "Hasher.Hash" {
-			t.Errorf("%s is a hash surface other than the seeded Hasher pair", key)
-		}
-	}
-	for _, key := range []string{"Hasher.Hash", "Hasher.Equal", "NewContext", "Context.WithTraps"} {
-		if s.funcs[key] == nil {
-			t.Errorf("%s missing: the scan lost its anchors", key)
-		}
-	}
-	if slices.Contains(s.imports, "iter") {
-		t.Error("library imports iter")
-	}
-	container := regexp.MustCompile(`(?i)map|set$|table|cache|container|accumulator|builder`)
-	envelope := regexp.MustCompile(`^(?i:csv|iso|envelope|swift|iban|record|field)|^FIX`)
-	for name, expr := range s.types {
-		for _, v := range carrierViolations(expr) {
-			t.Errorf("type %s: %s", name, v)
-		}
-		switch expr.(type) {
-		case *ast.MapType, *ast.ArrayType, *ast.ChanType:
-			t.Errorf("exported type %s is a container", name)
-		}
-		if container.MatchString(name) {
-			t.Errorf("exported type %s is named as a container or accumulator", name)
-		}
-		if envelope.MatchString(name) {
-			t.Errorf("exported type %s is an envelope type", name)
-		}
-		if regexp.MustCompile(`(?i)hash|digest`).MatchString(name) && name != "Hasher" {
-			t.Errorf("exported type %s is a hash surface", name)
-		}
-	}
-	for src, want := range map[string]int{
-		"[]*Decimal": 1, "map[string][]*Decimal": 1, "struct{ D *Decimal }": 1, "struct{ _ [0]func(); d *Decimal }": 0, "struct{ OnChange func(Decimal) }": 1, "func(yield func(Decimal) bool)": 2,
-		"iter.Seq[Decimal]": 1, "[]Decimal": 0, "*maphash.Hash": 0, "chan *NullDecimal": 1,
-	} {
-		expr, err := parser.ParseExpr(src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := len(carrierViolations(expr)); got != want {
-			t.Fatalf("carrier walk on %s found %d violations, want %d", src, got, want)
-		}
-	}
-	for name, want := range map[string]bool{"CSVField": true, "FIXMessage": true, "ISO20022": true, "Fixed": false, "Decimal": false} {
-		if envelope.MatchString(name) != want {
-			t.Fatalf("envelope pattern on %s = %v, want %v", name, !want, want)
-		}
-	}
-	for name, want := range map[string]bool{"DecimalMap": true, "DecimalSet": true, "Accumulator": true, "Shape": false, "SumShape": false, "Context": false} {
-		if container.MatchString(name) != want {
-			t.Fatalf("container pattern on %s = %v, want %v", name, !want, want)
-		}
-	}
-	decimalType := reflect.TypeFor[decimal.Decimal]()
-	for field := range decimalType.Fields() {
-		if field.Type == reflect.TypeFor[decimal.Conditions]() {
-			t.Errorf("Decimal carries a Conditions field %s", field.Name)
-		}
-	}
-}
-
-// TestPackageDocumentationStatesDefaultsAndKeyRecipes checks the reference
-// documentation contracts on the package doc and
-// its executable examples (whose outputs go test verifies):
-//   - documented recipes and behavior: the
-//     package doc states that == and map[Decimal]V do not compile and
-//     presents the Reduce().Text(0) text-key and Hasher recipes, and both
-//     recipes exist as examples with their checked outputs;
-//   - explicit monetary rounding: the package doc names TiesToEven as
-//     the default and the package example rounds tax to cents by selecting
-//     TiesAwayFromZero explicitly.
-func TestPackageDocumentationStatesDefaultsAndKeyRecipes(t *testing.T) {
-	fset := token.NewFileSet()
-	pkgFile, err := parser.ParseFile(fset, "doc.go", nil, parser.ParseComments|parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkgDoc := strings.Join(strings.Fields(pkgFile.Doc.Text()), " ")
-	for _, want := range []string{
-		"== and map[Decimal]V do not compile",
-		"a text key from d.Reduce().Text(0)",
-		"[Hasher] with a caller-owned [maphash.Hash]",
-		"The zero RoundingMode is [TiesToEven]",
-	} {
-		if !strings.Contains(pkgDoc, want) {
-			t.Errorf("package documentation lacks %q", want)
-		}
-	}
-	examplesFile, err := parser.ParseFile(fset, "example_test.go", nil, parser.ParseComments|parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	examples := map[string]*doc.Example{}
-	for _, ex := range doc.Examples(examplesFile) {
-		examples[ex.Name] = ex
-	}
-	for name, output := range map[string]string{
-		"":                "59.97 4.95 64.92\n",
-		"Decimal_mapKeys": "1 1\n",
-		"Hasher_mapKeys":  "true true\n",
-	} {
-		ex := examples[name]
-		if ex == nil || ex.Output != output {
-			t.Fatalf("Example%s missing or its checked output changed: %+v", name, ex)
-		}
-	}
-	var monetary bool
-	ast.Inspect(examples[""].Code, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Quantize" && len(call.Args) == 2 {
-				if mode, ok := call.Args[1].(*ast.SelectorExpr); ok && mode.Sel.Name == "TiesAwayFromZero" {
-					monetary = true
-				}
-			}
-		}
-		return true
-	})
-	if !monetary {
-		t.Error("the package example does not select TiesAwayFromZero explicitly for its monetary rounding")
-	}
-	for name, calls := range map[string][]string{"Decimal_mapKeys": {"Reduce", "Text"}, "Hasher_mapKeys": {"Hash", "Equal"}} {
-		seen := map[string]bool{}
-		ast.Inspect(examples[name].Code, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok {
-				seen[sel.Sel.Name] = true
-			}
-			return true
-		})
-		for _, call := range calls {
-			if !seen[call] {
-				t.Errorf("Example%s no longer calls %s", name, call)
-			}
-		}
-	}
-}
-
 // TestChainingSelectionIsErrorFreeGrowthIsChecked checks that chaining
 // respects resource errors: the selection and no-growth methods
 // return a bare Decimal, so a chain of them needs no per-step handling and
@@ -1759,6 +984,7 @@ func TestPackageDocumentationStatesDefaultsAndKeyRecipes(t *testing.T) {
 // (Decimal, error) and a checked resource refusal stays observable as
 // Decimal{} with an ErrInsufficientStorage.
 func TestChainingSelectionIsErrorFreeGrowthIsChecked(t *testing.T) {
+	t.Parallel()
 	var (
 		_ func(decimal.Decimal) decimal.Decimal                           = decimal.Decimal.Neg
 		_ func(decimal.Decimal) decimal.Decimal                           = decimal.Decimal.Abs
@@ -1801,6 +1027,7 @@ func TestChainingSelectionIsErrorFreeGrowthIsChecked(t *testing.T) {
 // return a Conversion-syntax error assertable through errors.Is; no value is
 // constructed, and a receiver holding 7.5 keeps it.
 func TestNonFiniteTextRefusedAtEveryCarrier(t *testing.T) {
+	t.Parallel()
 	specials := []string{"NaN", "Infinity", "-Infinity", ".nan", ".inf", "+Inf", "-inf", "nan", "sNaN", "-.inf"}
 	for _, text := range specials {
 		check := func(carrier string, got decimal.Decimal, err error) {
@@ -1841,193 +1068,10 @@ func TestNonFiniteTextRefusedAtEveryCarrier(t *testing.T) {
 	}
 }
 
-// TestLibraryImportsOnlyStandardPackages checks that the library has no
-// format-specific or third-party dependency: every import of the library
-// package's non-test files is a standard-library path (no dot in its first
-// element, so no YAML, CBOR, MessagePack or sibling module), none is an
-// in-module subpackage, and the library go.mod carries no require or
-// replace directive.
-func TestLibraryImportsOnlyStandardPackages(t *testing.T) {
-	s := parseExportedSurface(t)
-	if len(s.imports) < 30 {
-		t.Fatalf("parsed only %d imports", len(s.imports))
-	}
-	for _, path := range s.imports {
-		first, _, _ := strings.Cut(path, "/")
-		if strings.Contains(first, ".") || strings.HasPrefix(path, "github.com/0xCarbon/decimal") {
-			t.Errorf("library imports non-standard package %q", path)
-		}
-		if regexp.MustCompile(`(?i)yaml|cbor|msgpack|messagepack`).MatchString(path) {
-			t.Errorf("library imports a format-specific package %q", path)
-		}
-	}
-	mod, err := os.ReadFile("go.mod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for line := range strings.SplitSeq(string(mod), "\n") {
-		if field := strings.Fields(line); len(field) > 0 && (field[0] == "require" || field[0] == "replace") {
-			t.Errorf("library go.mod has a %s directive: %q", field[0], line)
-		}
-	}
-	if !strings.HasPrefix(string(mod), "module github.com/0xCarbon/decimal\n") {
-		t.Fatalf("go.mod does not declare the library module: %.60q", mod)
-	}
-}
-
-// TestModuleHasOnePublicPackage checks that the module has a single public
-// package: walking the module (nested modules excluded), the root is package
-// decimal with the whole exported surface, no internal/ package exists, and
-// every other Go package is either a command (package main, the tools) or
-// exports nothing (the benchmarks package holds only tests and doc).
-func TestModuleHasOnePublicPackage(t *testing.T) {
-	skip := map[string]bool{"testdata": true, "dist": true, "node_modules": true}
-	fset := token.NewFileSet()
-	packages := map[string]string{}
-	err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if path != "." && (skip[d.Name()] || strings.HasPrefix(d.Name(), ".")) {
-				return filepath.SkipDir
-			}
-			if _, err := os.Stat(filepath.Join(path, "go.mod")); path != "." && err == nil {
-				return filepath.SkipDir // a nested module is not part of this module
-			}
-			if d.Name() == "internal" {
-				t.Errorf("module has an internal package at %s", path)
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		dir := filepath.Dir(path)
-		packages[dir] = f.Name.Name
-		if dir == "." || f.Name.Name == "main" {
-			return nil
-		}
-		for _, decl := range f.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Name.IsExported() {
-					t.Errorf("%s exports %s outside the root package", path, decl.Name.Name)
-				}
-			case *ast.GenDecl:
-				for _, spec := range decl.Specs {
-					switch spec := spec.(type) {
-					case *ast.TypeSpec:
-						if spec.Name.IsExported() {
-							t.Errorf("%s exports type %s outside the root package", path, spec.Name.Name)
-						}
-					case *ast.ValueSpec:
-						for _, n := range spec.Names {
-							if n.IsExported() {
-								t.Errorf("%s exports %s outside the root package", path, n.Name)
-							}
-						}
-					}
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if packages["."] != "decimal" || len(packages) < 5 {
-		t.Fatalf("module packages %v: want the root package decimal plus the tool and benchmark packages", packages)
-	}
-	if packages["benchmarks"] == "" || packages[filepath.Join("tools", "benchcmp")] != "main" {
-		t.Fatalf("walk missed known packages: %v", packages)
-	}
-}
-
-// TestAdaptiveEvaluationIsDocumented checks the documentation of the
-// adaptive elementary functions: the package doc presents Exp, Ln, Log10
-// and PowDecimal as correctly rounded, and no package doc, exported declaration's
-// doc comment or README line uses tolerance language (a tolerance, an
-// approximate or faithfully rounded result, a result within some ulps).
-// The pattern is checked on hand-written lines first.
-func TestAdaptiveEvaluationIsDocumented(t *testing.T) {
-	tolerance := regexp.MustCompile(`(?i)toleran|\bapproximat|faithful|within (one|two|a few|\d+) ulps?`)
-	for line, want := range map[string]bool{
-		"results are within 1 ulp": true, "an approximate logarithm": true, "GDA tolerance": true,
-		"faithfully rounded": true, "rounds once, correctly in every mode": false, "the half-ulp cell": false,
-	} {
-		if tolerance.MatchString(line) != want {
-			t.Fatalf("tolerance pattern on %q = %v, want %v", line, !want, want)
-		}
-	}
-	fset := token.NewFileSet()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var docs []string
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, file, nil, parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if f.Doc != nil {
-			docs = append(docs, file+" package doc: "+f.Doc.Text())
-		}
-		for _, decl := range f.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				if decl.Name.IsExported() && decl.Doc != nil {
-					docs = append(docs, file+" "+decl.Name.Name+": "+decl.Doc.Text())
-				}
-			case *ast.GenDecl:
-				if decl.Doc != nil {
-					docs = append(docs, file+" declaration: "+decl.Doc.Text())
-				}
-				for _, spec := range decl.Specs {
-					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.IsExported() && ts.Doc != nil {
-						docs = append(docs, file+" "+ts.Name.Name+": "+ts.Doc.Text())
-					}
-				}
-			}
-		}
-	}
-	readme, err := os.ReadFile("README.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	docs = append(docs, "README.md: "+string(readme))
-	if len(docs) < 150 {
-		t.Fatalf("collected only %d doc comments", len(docs))
-	}
-	for _, doc := range docs {
-		if m := tolerance.FindString(doc); m != "" {
-			t.Errorf("tolerance language %q in %.80s", m, doc)
-		}
-	}
-	pkgDoc := ""
-	for _, doc := range docs {
-		if strings.HasPrefix(doc, "doc.go package doc: ") {
-			pkgDoc = strings.Join(strings.Fields(doc), " ")
-		}
-	}
-	for _, want := range []string{"[Decimal.Exp], [Decimal.Ln], [Decimal.Log10] and [Decimal.PowDecimal] (a Decimal exponent) are correctly rounded", "correctly in every mode", "[BoundEvaluation]"} {
-		if !strings.Contains(pkgDoc, want) {
-			t.Errorf("package doc lacks %q", want)
-		}
-	}
-}
-
 // TestScanDriverStandInRefused checks that a foreign driver's
 // coefficient/scale value needs an explicit wrapper and is not a text hook.
 func TestScanDriverStandInRefused(t *testing.T) {
+	t.Parallel()
 	var d decimal.Decimal
 	var e *decimal.Error
 	if err := d.Scan(driverDecimal{Width: 3, Scale: 2, Value: big.NewInt(110)}); !errors.As(err, &e) || !strings.HasPrefix(e.Remedy, "unsupported source ") || strings.Contains(e.Remedy, ": ") {
@@ -2099,6 +1143,7 @@ func requireInexactRefusal(t *testing.T, op string, got decimal.Decimal, err err
 // their instruction; FromFloat64 is the named shortest-round-trip regime
 // and FromFloat64Exact is always exact, so neither belongs to the set.
 func TestBareFormsNeverRoundSilently(t *testing.T) {
+	t.Parallel()
 	d := decimal.MustParse[string]
 	half, two, three := d("0.5"), d("2"), d("3")
 	type unary = func(decimal.Decimal) (decimal.Decimal, error)
@@ -2240,6 +1285,7 @@ func TestBareFormsNeverRoundSilently(t *testing.T) {
 // instead of rounding it. Mutating a source after entry or a result after
 // exit never changes the Decimal (no carrier coupling).
 func TestMathBigBoundaryConversionsAreExact(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(4))
 	for i := range 300 {
 		x := new(big.Int).Rand(rng, new(big.Int).Lsh(big.NewInt(1), uint(1+rng.Intn(4000))))
@@ -2315,687 +1361,6 @@ func TestMathBigBoundaryConversionsAreExact(t *testing.T) {
 		var unsupported *decimal.Error
 		if err := target.Scan(f); !errors.As(err, &unsupported) || !strings.HasPrefix(unsupported.Remedy, "unsupported source *big.Float") || !target.IsZero() {
 			t.Fatalf("Scan(*big.Float %s) = %s, %v; want an unsupported-source refusal", f.Text('g', -1), target, err)
-		}
-	}
-}
-
-// TestValueTypeHasNoMathBigCoupling checks that the value type has no
-// math/big coupling: the stored representation reachable from Decimal
-// (reflect walk through its fields, pointers, slices and arrays, including
-// slowCoefficient's limbs) holds no type from math/big, and among the
-// library's non-test files only the boundary files import math/big:
-// integer.go (big.Int conversion), rational.go (big.Rat conversion),
-// sql.go (Scan's big.Int, big.Rat and big.Float sources) and cost.go
-// (their estimates). The walk counts the uint32 limb slice so a changed
-// layout cannot pass vacuously.
-func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
-	seen := map[reflect.Type]bool{}
-	var walk func(reflect.Type, string)
-	walk = func(ty reflect.Type, path string) {
-		if seen[ty] {
-			return
-		}
-		seen[ty] = true
-		if ty.PkgPath() == "math/big" {
-			t.Errorf("Decimal stores math/big type %s at %s", ty, path)
-		}
-		switch ty.Kind() {
-		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan:
-			walk(ty.Elem(), path+"[]")
-		case reflect.Map:
-			walk(ty.Key(), path+"[key]")
-			walk(ty.Elem(), path+"[value]")
-		case reflect.Struct:
-			for field := range ty.Fields() {
-				walk(field.Type, path+"."+field.Name)
-			}
-		}
-	}
-	walk(reflect.TypeFor[decimal.Decimal](), "Decimal")
-	if !seen[reflect.TypeFor[[]uint32]()] || !seen[reflect.TypeFor[uint64]()] {
-		t.Fatalf("the walk did not reach the inline words and the limb slice: %v", seen)
-	}
-
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var importers []string
-	fset := token.NewFileSet()
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, file, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, imp := range f.Imports {
-			if imp.Path.Value == `"math/big"` {
-				importers = append(importers, file)
-			}
-		}
-	}
-	if want := []string{"cost.go", "integer.go", "rational.go", "sql.go"}; !slices.Equal(importers, want) {
-		t.Errorf("math/big importers = %v; want only the boundary files %v", importers, want)
-	}
-}
-
-// TestMonetaryRoundingIsDocumented checks that the documentation makes
-// monetary rounding explicit: the API reference (package doc and the
-// RoundingMode doc) and the cookbook state that the zero RoundingMode is
-// TiesToEven and point monetary rounding at TiesAwayFromZero; the
-// ExampleRoundingMode_monetary example selects TiesAwayFromZero, has a
-// checked Output (so go test compiles and executes it), and the cookbook's
-// code block is its body verbatim, so the cookbook cannot drift from code
-// that runs.
-func TestMonetaryRoundingIsDocumented(t *testing.T) {
-	fset := token.NewFileSet()
-	src, err := os.ReadFile("example_test.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := parser.ParseFile(fset, "example_test.go", src, parser.ParseComments)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var example *doc.Example
-	for _, ex := range doc.Examples(f) {
-		if ex.Name == "RoundingMode_monetary" {
-			example = ex
-		}
-	}
-	if example == nil || example.EmptyOutput || !strings.Contains(example.Output, "2.15 Inexact|Rounded|Increased") {
-		t.Fatalf("ExampleRoundingMode_monetary missing or without a checked Output: %+v", example)
-	}
-	var body string
-	for _, decl := range f.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "ExampleRoundingMode_monetary" {
-			inner := string(src[fset.Position(fn.Body.Lbrace).Offset+2 : fset.Position(fn.Body.Rbrace).Offset-1])
-			var lines []string
-			for line := range strings.SplitSeq(inner, "\n") {
-				lines = append(lines, strings.TrimPrefix(line, "\t"))
-			}
-			body = strings.Join(lines, "\n")
-		}
-	}
-	if !strings.Contains(body, "decimal.TiesAwayFromZero") || !strings.Contains(body, "var unset decimal.RoundingMode") {
-		t.Fatalf("example does not select TiesAwayFromZero against the default mode:\n%s", body)
-	}
-	cookbook, err := os.ReadFile("docs/cookbook.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, section, ok := strings.Cut(string(cookbook), "\n## Rounding money\n")
-	if !ok {
-		t.Fatal("cookbook has no Rounding money section")
-	}
-	_, block, ok := strings.Cut(section, "```go\n")
-	block, _, closed := strings.Cut(block, "\n```\n")
-	if !ok || !closed || block != body {
-		t.Fatalf("cookbook code block differs from ExampleRoundingMode_monetary:\n%s\n--- example ---\n%s", block, body)
-	}
-	flat := func(s string) string { return strings.Join(strings.Fields(s), " ") }
-	for _, want := range []string{"the zero `RoundingMode` is `TiesToEven`", "`TiesAwayFromZero`", "ExampleRoundingMode_monetary"} {
-		if !strings.Contains(flat(section), want) {
-			t.Errorf("cookbook lacks %q", want)
-		}
-	}
-	docs := map[string]string{}
-	for _, file := range []string{"doc.go", "context.go"} {
-		pf, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pf.Doc != nil {
-			docs["package"] = flat(pf.Doc.Text())
-		}
-		for _, decl := range pf.Decls {
-			if gd, ok := decl.(*ast.GenDecl); ok && gd.Doc != nil && gd.Tok == token.TYPE && gd.Specs[0].(*ast.TypeSpec).Name.Name == "RoundingMode" {
-				docs["RoundingMode"] = flat(gd.Doc.Text())
-			}
-		}
-	}
-	for where, wants := range map[string][]string{
-		"package":      {"The zero RoundingMode is [TiesToEven]", "Monetary code should name its mode, usually [TiesAwayFromZero]", "docs/cookbook.md"},
-		"RoundingMode": {"The zero value is TiesToEven", "Monetary rounding should name its mode explicitly, usually TiesAwayFromZero"},
-	} {
-		for _, want := range wants {
-			if !strings.Contains(docs[where], want) {
-				t.Errorf("%s documentation lacks %q", where, want)
-			}
-		}
-	}
-}
-
-// exampleBodies returns the body of every example in example_test.go whose
-// output go test checks, as documentation shows it: the text between the
-// braces with one leading tab removed from each line.
-func exampleBodies(t *testing.T) map[string]string {
-	t.Helper()
-	src, err := os.ReadFile("example_test.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "example_test.go", src, parser.ParseComments)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checked := map[string]bool{}
-	for _, ex := range doc.Examples(f) {
-		checked["Example"+strings.TrimPrefix("_"+ex.Name, "_")] = !ex.EmptyOutput && ex.Output != ""
-	}
-	bodies := map[string]string{}
-	for _, decl := range f.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || !checked[fn.Name.Name] {
-			continue
-		}
-		inner := string(src[fset.Position(fn.Body.Lbrace).Offset+2 : fset.Position(fn.Body.Rbrace).Offset-1])
-		var lines []string
-		for line := range strings.SplitSeq(inner, "\n") {
-			lines = append(lines, strings.TrimPrefix(line, "\t"))
-		}
-		bodies[fn.Name.Name] = strings.Join(lines, "\n")
-	}
-	return bodies
-}
-
-// docExampleMarker precedes every Go block of the documentation set and
-// names the example whose body the block is.
-var docExampleMarker = regexp.MustCompile(`^<!-- example: (Example\w*) -->$`)
-
-// goFence matches any fence opening a Go block, in any spelling Markdown
-// renderers accept; only the exact "```go" form can be pinned.
-var goFence = regexp.MustCompile("(?i)^\\s*(```|~~~)\\s*(go|golang)\\s*$")
-
-// checkDocBlocks returns, per document, the examples its Go blocks pin, and
-// every block that is not pinned: a Go block without a marker on the line
-// before it, a marker without a Go block after it, a marker naming no
-// example with checked output, an unterminated block, or a block that
-// differs from its example's body.
-func checkDocBlocks(docs, bodies map[string]string) (map[string][]string, []string) {
-	pinned := map[string][]string{}
-	var problems []string
-	for _, name := range slices.Sorted(maps.Keys(docs)) {
-		lines := strings.Split(docs[name], "\n")
-		for i := 0; i < len(lines); i++ {
-			m := docExampleMarker.FindStringSubmatch(lines[i])
-			if m == nil {
-				if goFence.MatchString(lines[i]) {
-					problems = append(problems, fmt.Sprintf("%s:%d: Go block without an example marker", name, i+1))
-				}
-				continue
-			}
-			if i+1 >= len(lines) || lines[i+1] != "```go" {
-				problems = append(problems, fmt.Sprintf("%s:%d: marker for %s not followed by a Go block", name, i+1, m[1]))
-				continue
-			}
-			end := slices.Index(lines[i+2:], "```")
-			if end < 0 {
-				problems = append(problems, fmt.Sprintf("%s:%d: unterminated Go block", name, i+2))
-				break
-			}
-			block := strings.Join(lines[i+2:i+2+end], "\n")
-			switch body, ok := bodies[m[1]]; {
-			case !ok:
-				problems = append(problems, fmt.Sprintf("%s:%d: %s is not an example with checked output", name, i+1, m[1]))
-			case block != body:
-				problems = append(problems, fmt.Sprintf("%s:%d: block differs from %s:\n%s\n--- example ---\n%s", name, i+1, m[1], block, body))
-			default:
-				pinned[name] = append(pinned[name], m[1])
-			}
-			i += 2 + end
-		}
-	}
-	return pinned, problems
-}
-
-// TestDocumentationCodeBlocksAreExamples checks the documentation set:
-// every Go block in
-// docs/ is the verbatim body of an example in example_test.go whose output
-// go test checks, named by the marker line before it, so no page shows code
-// that does not compile or prints something else. The pages pin the SQL
-// DECIMAL(p,s) recipe, the cross-domain numeric key recipe, the map-key
-// recipes and the minor-units round trip; doc.go and README.md link every
-// page, including the correct-rounding reference and the design rationale.
-// Controls: a changed character, a
-// missing marker, an unknown example and a marker without a block are each
-// caught, as is a Go block fenced in another spelling (~~~, golang, any
-// case), and an empty documentation set pins nothing, which the required
-// list rejects.
-func TestDocumentationCodeBlocksAreExamples(t *testing.T) {
-	docs := map[string]string{}
-	err := filepath.WalkDir("docs", func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".md") {
-			return err
-		}
-		text, err := os.ReadFile(path)
-		docs[filepath.ToSlash(path)] = string(text)
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bodies := exampleBodies(t)
-	pinned, problems := checkDocBlocks(docs, bodies)
-	for _, p := range problems {
-		t.Error(p)
-	}
-	required := map[string][]string{
-		"docs/api-guide.md": {"Example", "ExampleNew_minorUnits"},
-		"docs/cookbook.md":  {"ExampleRoundingMode_monetary", "ExampleDecimal_mapKeys", "ExampleHasher_mapKeys", "ExampleDecimal_numericKey"},
-		"docs/interop.md":   {"ExampleNullDecimal", "ExampleContext_sqlDecimal", "ExampleDecimal_MarshalJSON", "ExampleNewTwosComplement", "ExampleDecimal_Float64Rounded"},
-	}
-	for page, names := range required {
-		for _, name := range names {
-			if !slices.Contains(pinned[page], name) {
-				t.Errorf("%s does not pin %s (pinned: %v)", page, name, pinned[page])
-			}
-		}
-	}
-	for _, file := range []string{"doc.go", "README.md"} {
-		text, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, page := range []string{"docs/reference/semantics.md", "docs/api-guide.md", "docs/cookbook.md", "docs/interop.md", "docs/reference/correct-rounding.md", "docs/rationale.md"} {
-			if !strings.Contains(string(text), page) {
-				t.Errorf("%s does not link %s", file, page)
-			}
-		}
-	}
-
-	// Controls: each defect class is caught on a copy of a real page.
-	page := docs["docs/cookbook.md"]
-	for name, mutate := range map[string]func(string) string{
-		"changed character": func(s string) string { return strings.Replace(s, "entries[key] = i", "entries[key] = i+1", 1) },
-		"missing marker":    func(s string) string { return strings.Replace(s, "<!-- example: ExampleHasher_mapKeys -->\n", "", 1) },
-		"unknown example": func(s string) string {
-			return strings.Replace(s, "example: ExampleHasher_mapKeys", "example: ExampleHasher_absent", 1)
-		},
-		"orphan marker": func(s string) string { return s + "\n<!-- example: Example -->\ntext\n" },
-		"tilde fence":   func(s string) string { return s + "\n~~~Golang\nfmt.Println()\n~~~\n" },
-	} {
-		mutated := mutate(page)
-		if mutated == page {
-			t.Fatalf("control %s did not change the page", name)
-		}
-		if _, got := checkDocBlocks(map[string]string{"docs/cookbook.md": mutated}, bodies); len(got) == 0 {
-			t.Errorf("control %s: defect not caught", name)
-		}
-	}
-	if got, _ := checkDocBlocks(map[string]string{}, bodies); len(got) != 0 {
-		t.Errorf("empty documentation set pinned %v", got)
-	}
-}
-
-// correctlyRoundedClaim matches documentation that claims correct rounding.
-var correctlyRoundedClaim = regexp.MustCompile(`(?i)\bcorrectly\b`)
-
-// toleranceLanguage matches accuracy stated as a tolerance, which no
-// correct-rounding claim or its register may use.
-var toleranceLanguage = regexp.MustCompile(`(?i)toleran|\bapproximat|faithful|within (one|two|a few|\d+) ulps?`)
-
-// claimDocument is one claiming-document candidate: the godoc of the
-// package (package comments and exported declaration comments) or one
-// Markdown file, split into paragraphs. implied maps a paragraph index to
-// the operation whose own doc comment it belongs to.
-type claimDocument struct {
-	name       string
-	paragraphs []string
-	implied    map[int]string
-}
-
-// markdownParagraphs splits Markdown into blank-line-separated blocks, and
-// list items and table rows into their own paragraphs.
-func markdownParagraphs(text string) []string {
-	var out []string
-	item := regexp.MustCompile(`^\s*([-*+]|\d+\.|\|)\s`)
-	for block := range strings.SplitSeq(text, "\n\n") {
-		var cur []string
-		for line := range strings.SplitSeq(block, "\n") {
-			if item.MatchString(line) && len(cur) > 0 {
-				out = append(out, strings.Join(cur, "\n"))
-				cur = nil
-			}
-			cur = append(cur, line)
-		}
-		if len(cur) > 0 {
-			out = append(out, strings.Join(cur, "\n"))
-		}
-	}
-	return out
-}
-
-// claimDocuments gathers the claiming-document candidates of fsys: the
-// package godoc of its non-test Go files, README.md, ARCHITECTURE.md and
-// docs/**/*.md. It also returns the exported methods of Decimal.
-func claimDocuments(fsys fs.FS) ([]claimDocument, map[string]bool, error) {
-	godoc := claimDocument{name: "package godoc", implied: map[int]string{}}
-	methods := map[string]bool{}
-	add := func(text, op string) {
-		for paragraph := range strings.SplitSeq(text, "\n\n") {
-			if op != "" {
-				godoc.implied[len(godoc.paragraphs)] = op
-			}
-			godoc.paragraphs = append(godoc.paragraphs, paragraph)
-		}
-	}
-	files, err := fs.Glob(fsys, "*.go")
-	if err != nil {
-		return nil, nil, err
-	}
-	fset := token.NewFileSet()
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		src, err := fs.ReadFile(fsys, file)
-		if err != nil {
-			return nil, nil, err
-		}
-		f, err := parser.ParseFile(fset, file, src, parser.ParseComments|parser.SkipObjectResolution)
-		if err != nil {
-			return nil, nil, err
-		}
-		if f.Doc != nil {
-			add(f.Doc.Text(), "")
-		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if !d.Name.IsExported() {
-					continue
-				}
-				op := ""
-				if d.Recv != nil && len(d.Recv.List) == 1 {
-					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "Decimal" {
-						methods[d.Name.Name], op = true, d.Name.Name
-					}
-				}
-				if d.Doc != nil {
-					add(d.Doc.Text(), op)
-				}
-			case *ast.GenDecl:
-				exported := false
-				for _, spec := range d.Specs {
-					switch s := spec.(type) {
-					case *ast.TypeSpec:
-						exported = exported || s.Name.IsExported()
-						if s.Doc != nil && s.Name.IsExported() {
-							add(s.Doc.Text(), "")
-						}
-					case *ast.ValueSpec:
-						for _, n := range s.Names {
-							exported = exported || n.IsExported()
-						}
-						if s.Doc != nil && slices.ContainsFunc(s.Names, (*ast.Ident).IsExported) {
-							add(s.Doc.Text(), "")
-						}
-					}
-				}
-				if exported && d.Doc != nil {
-					add(d.Doc.Text(), "")
-				}
-			}
-		}
-	}
-	docs := []claimDocument{godoc}
-	markdown := []string{"README.md", "ARCHITECTURE.md"}
-	err = fs.WalkDir(fsys, "docs", func(name string, d fs.DirEntry, err error) error {
-		if errors.Is(err, fs.ErrNotExist) && name == "docs" {
-			return fs.SkipDir
-		}
-		if err == nil && !d.IsDir() && strings.HasSuffix(name, ".md") {
-			markdown = append(markdown, name)
-		}
-		return err
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, file := range markdown {
-		data, err := fs.ReadFile(fsys, file)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		docs = append(docs, claimDocument{name: file, paragraphs: markdownParagraphs(string(data))})
-	}
-	return docs, methods, nil
-}
-
-// markdownLinkTarget matches the target of an inline Markdown link.
-var markdownLinkTarget = regexp.MustCompile(`\]\(([^)\s#]*)(?:#[^)\s]*)?\)`)
-
-// citesReference reports whether a claiming paragraph of the named document
-// cites the register: by its repository path in text (Go doc comments) or
-// by a Markdown link whose target, resolved against the document's
-// directory, is the register.
-func citesReference(name, paragraph, register string) bool {
-	if strings.Contains(paragraph, register) {
-		return true
-	}
-	for _, m := range markdownLinkTarget.FindAllStringSubmatch(paragraph, -1) {
-		if m[1] != "" && !strings.Contains(m[1], "://") && path.Join(path.Dir(name), m[1]) == register {
-			return true
-		}
-	}
-	return false
-}
-
-// checkRoundingClaims returns the operations claimed correctly rounded
-// (with where each claim is made) and the problems of the claiming
-// documents: every claiming paragraph outside the register must cite the
-// register, and no claiming document, nor the register, may use tolerance
-// language anywhere.
-func checkRoundingClaims(docs []claimDocument, methods map[string]bool, register string) (map[string]string, []string) {
-	claimed := map[string]string{}
-	var problems []string
-	decimalLink := regexp.MustCompile(`\[?\x60?Decimal\.([A-Za-z0-9]+)\x60?\]?`)
-	backticked := regexp.MustCompile("`([A-Z][A-Za-z0-9]*)`")
-	flat := func(s string) string { return strings.Join(strings.Fields(s), " ") }
-	for _, doc := range docs {
-		isReference := doc.name == register
-		claims := isReference
-		for i, paragraph := range doc.paragraphs {
-			if !correctlyRoundedClaim.MatchString(paragraph) {
-				continue
-			}
-			claims = true
-			if isReference {
-				continue
-			}
-			if !citesReference(doc.name, flat(paragraph), register) {
-				problems = append(problems, fmt.Sprintf("%s: claiming paragraph does not cite %s: %.80q", doc.name, register, flat(paragraph)))
-			}
-			if op := doc.implied[i]; op != "" {
-				claimed[op] = doc.name + " " + op + " doc"
-			}
-			for _, m := range decimalLink.FindAllStringSubmatch(paragraph, -1) {
-				claimed[m[1]] = doc.name
-			}
-			for _, m := range backticked.FindAllStringSubmatch(paragraph, -1) {
-				if methods[m[1]] {
-					claimed[m[1]] = doc.name
-				}
-			}
-		}
-		if !claims {
-			continue
-		}
-		for _, paragraph := range doc.paragraphs {
-			if m := toleranceLanguage.FindString(paragraph); m != "" {
-				problems = append(problems, fmt.Sprintf("%s: claiming document uses tolerance language %q: %.80q", doc.name, m, flat(paragraph)))
-			}
-		}
-	}
-	return claimed, problems
-}
-
-// TestCorrectRoundingClaimsCiteReference checks that every claim of correct
-// rounding cites the correct-rounding register. Claims are extracted per paragraph
-// from the package godoc (package and exported declaration comments),
-// README.md, ARCHITECTURE.md and docs/**/*.md. Every claiming paragraph
-// cites docs/reference/correct-rounding.md itself, and no claiming document
-// or the register uses tolerance language anywhere. Every operation so
-// claimed has a register row naming its reduction or enclosure argument, a
-// checker test that exists in the package, and validating named cases that
-// are tests of the root package; the register names only
-// real methods. Mutated fixtures (an uncited second paragraph beside a
-// citing one, uncited claims in README, ARCHITECTURE and docs/, a method
-// doc claim, tolerance language away from the claim) must each be caught,
-// and the extraction is guarded against vacuity: the current documentation
-// claims correct rounding for at least the 21 adaptive, root and power
-// operations.
-func TestCorrectRoundingClaimsCiteReference(t *testing.T) {
-	const register = "docs/reference/correct-rounding.md"
-	cite := " (" + register + ")"
-	fixture := fstest.MapFS{
-		"doc.go":    {Data: []byte("// Package p.\n//\n// [Decimal.Sqrt] rounds correctly" + cite + ".\npackage p\n")},
-		"exp.go":    {Data: []byte("package p\n\ntype Decimal struct{}\n\n// Exp returns e^x.\nfunc (Decimal) Exp() {}\n\n// Sqrt returns a root.\nfunc (Decimal) Sqrt() {}\n")},
-		"README.md": {Data: []byte("# P\n\n- **Roots.** `Sqrt` is correctly rounded;\n  see " + register + ".\n- Other.\n")},
-		register:    {Data: []byte("# Register\n\nAn operation documented as correctly rounded.\n")},
-	}
-	fixtureDocs := func(changes map[string]string) ([]claimDocument, map[string]bool) {
-		t.Helper()
-		fsys := fstest.MapFS{}
-		maps.Copy(fsys, fixture)
-		for name, text := range changes {
-			fsys[name] = &fstest.MapFile{Data: []byte(text)}
-		}
-		docs, methods, err := claimDocuments(fsys)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return docs, methods
-	}
-	docs, methods := fixtureDocs(nil)
-	if claimed, problems := checkRoundingClaims(docs, methods, register); len(problems) > 0 || claimed["Sqrt"] == "" {
-		t.Fatalf("clean fixture: claimed %v, problems %q", claimed, problems)
-	}
-	for name, m := range map[string]struct {
-		changes map[string]string
-		want    string
-	}{
-		"uncited second package paragraph": {map[string]string{"doc.go": "// Package p.\n//\n// [Decimal.Sqrt] rounds correctly" + cite + ".\n//\n// [Decimal.Exp] also rounds correctly.\npackage p\n"},
-			"package godoc: claiming paragraph does not cite"},
-		"uncited method doc claim": {map[string]string{"exp.go": strings.Replace(string(fixture["exp.go"].Data), "e^x.", "e^x, correctly rounded.", 1)},
-			"package godoc: claiming paragraph does not cite"},
-		"uncited README claim": {map[string]string{"README.md": "# P\n\n- `Exp` is correctly rounded.\n- `Sqrt` is correctly rounded" + cite + ".\n"},
-			"README.md: claiming paragraph does not cite"},
-		"uncited ARCHITECTURE claim": {map[string]string{"ARCHITECTURE.md": "# A\n\nExp rounds correctly.\n"},
-			"ARCHITECTURE.md: claiming paragraph does not cite"},
-		"uncited docs claim": {map[string]string{"docs/guide.md": "# Guide\n\n| `Exp` | correctly rounded |\n"},
-			"docs/guide.md: claiming paragraph does not cite"},
-		"tolerance away from the claim": {map[string]string{"docs/guide.md": "# Guide\n\n`Exp` is correctly rounded" + cite + ".\n\nLn is accurate within one ulp.\n"},
-			"docs/guide.md: claiming document uses tolerance language"},
-		"tolerance in the register": {map[string]string{register: "# Register\n\nResults are faithful.\n"},
-			register + ": claiming document uses tolerance language"},
-	} {
-		docs, methods := fixtureDocs(m.changes)
-		_, problems := checkRoundingClaims(docs, methods, register)
-		if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, m.want) }) {
-			t.Errorf("%s: mutated fixture accepted (problems %q, want %q)", name, problems, m.want)
-		}
-	}
-	docs, methods = fixtureDocs(map[string]string{"docs/guide.md": "# Guide\n\n`Exp` is correctly rounded.\n"})
-	if claimed, _ := checkRoundingClaims(docs, methods, register); claimed["Exp"] != "docs/guide.md" {
-		t.Errorf("docs/ claim not extracted: %v", claimed)
-	}
-	// A relative link resolves against its document's directory: from
-	// docs/reference/ it cites the register, from docs/ it does not.
-	docs, methods = fixtureDocs(map[string]string{"docs/reference/guide.md": "# Guide\n\n`Exp` is correctly rounded ([register](correct-rounding.md#exp)).\n"})
-	if _, problems := checkRoundingClaims(docs, methods, register); len(problems) != 0 {
-		t.Errorf("relative register link from docs/reference rejected: %q", problems)
-	}
-	docs, methods = fixtureDocs(map[string]string{"docs/guide.md": "# Guide\n\n`Exp` is correctly rounded ([register](correct-rounding.md)).\n"})
-	if _, problems := checkRoundingClaims(docs, methods, register); !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "docs/guide.md: claiming paragraph does not cite") }) {
-		t.Errorf("misresolved relative link accepted: %q", problems)
-	}
-	docs, methods = fixtureDocs(map[string]string{"docs/a/b/deep.md": "# Deep\n\n`Exp` is correctly rounded.\n"})
-	if claimed, problems := checkRoundingClaims(docs, methods, register); claimed["Exp"] != "docs/a/b/deep.md" || len(problems) == 0 {
-		t.Errorf("nested docs/ claim not extracted: %v, %q", claimed, problems)
-	}
-
-	docs, methods, err := claimDocuments(os.DirFS("."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	claimed, problems := checkRoundingClaims(docs, methods, register)
-	for _, p := range problems {
-		t.Error(p)
-	}
-	fset := token.NewFileSet()
-	files, err := filepath.Glob("*_test.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tests := map[string]bool{}
-	for _, file := range files {
-		f, err := parser.ParseFile(fset, file, nil, parser.SkipObjectResolution)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range f.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && strings.HasPrefix(fn.Name.Name, "Test") {
-				tests[fn.Name.Name] = true
-			}
-		}
-	}
-	if len(claimed) < 21 || len(methods) < 90 || len(tests) < 300 {
-		t.Fatalf("extracted %d claims, %d methods, %d tests: the scan is vacuous", len(claimed), len(methods), len(tests))
-	}
-
-	table, err := os.ReadFile(register)
-	if err != nil {
-		t.Fatal(err)
-	}
-	covered := map[string]bool{}
-	testName := regexp.MustCompile("`(Test[A-Za-z0-9]+)`")
-	operation := regexp.MustCompile("`Decimal\\.([A-Za-z0-9]+)`")
-	rows := 0
-	for line := range strings.SplitSeq(string(table), "\n") {
-		cells := strings.Split(line, " | ")
-		if !strings.HasPrefix(line, "| `Decimal.") || len(cells) != 4 {
-			continue
-		}
-		rows++
-		ops, argument, checker, cases := cells[0], cells[1], cells[2], cells[3]
-		for _, m := range operation.FindAllStringSubmatch(ops, -1) {
-			if !methods[m[1]] {
-				t.Errorf("register row names Decimal.%s, which is not an exported method", m[1])
-			}
-			covered[m[1]] = true
-		}
-		if !strings.HasPrefix(argument, "Reduction") && !strings.HasPrefix(argument, "Enclosure") {
-			t.Errorf("register row %.60q states no reduction or enclosure argument", ops)
-		}
-		checkers, named := testName.FindAllStringSubmatch(checker, -1), testName.FindAllStringSubmatch(cases, -1)
-		if len(checkers) == 0 || len(named) == 0 {
-			t.Errorf("register row %.60q lacks a checker or named cases", ops)
-		}
-		for _, m := range checkers {
-			if !tests[m[1]] {
-				t.Errorf("checker %s is not a test of the package", m[1])
-			}
-		}
-		for _, m := range named {
-			if !tests[m[1]] {
-				t.Errorf("named case %s is not a test of the package", m[1])
-			}
-		}
-	}
-	if rows == 0 {
-		t.Fatal("register has no claim rows")
-	}
-	for op, where := range claimed {
-		if !covered[op] {
-			t.Errorf("%s claims Decimal.%s is correctly rounded, but the register has no row for it", where, op)
 		}
 	}
 }

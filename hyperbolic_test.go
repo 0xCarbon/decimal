@@ -19,6 +19,7 @@ import (
 // a logarithm (observed: nine), so a loose or reversed bound cannot pass by
 // containment alone.
 func TestHyperbolicKernelsEncloseOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(67, 8))
 	ev := newEvaluator(Budget{})
 	size := 64
@@ -100,6 +101,7 @@ func positiveSumOracleCosh(a *big.Rat) (lo, hi *big.Rat) {
 // for one K. positiveSum and sinhCoshSmall must enclose cosh a from both
 // sides.
 func TestPositiveSeriesEnclosesTailCriticalArguments(t *testing.T) {
+	t.Parallel()
 	ev := newEvaluator(Budget{})
 	size := 64
 	st := evalStage{ar: ev.arena(uint64(size * 32)), L: 5, size: size}
@@ -156,6 +158,7 @@ func TestPositiveSeriesEnclosesTailCriticalArguments(t *testing.T) {
 // that margin, and some cases must give different upper bounds for the two
 // directions, so the rounded-down ratio is observable and still sound.
 func TestPositiveSumAbsorbsRatioRounding(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(67, 4))
 	ev := newEvaluator(Budget{})
 	size := 64

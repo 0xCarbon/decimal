@@ -8,7 +8,7 @@ needs an issue first; see [Compatibility](docs/rationale.md#scope-and-compatibil
 
 ## Setup
 
-You need Go 1.27.1 or newer. Every build uses `CGO_ENABLED=0`; the
+You need Go 1.27.5 or newer. Every build uses `CGO_ENABLED=0`; the
 Makefile sets it, and builds with `GOEXPERIMENT=simd` unless told
 otherwise.
 
@@ -116,9 +116,8 @@ The comparison with other libraries lives in
 
 ## Generated files
 
-`make generate` rewrites `float64_table.go` (from `tools/float64table`) and
-refreshes the `benchmarks/incumbents/decimal_*_test.go` copies from
-`benchmarks/*_test.go`; tests fail when generated files are stale.
+`make generate` rewrites `float64_table.go` (from `tools/float64table`);
+CI fails when generated files are stale.
 
 ## Pull requests
 

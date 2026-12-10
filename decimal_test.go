@@ -70,6 +70,7 @@ func (d Decimal) coefficientDigits() string {
 }
 
 func TestNewPreservesCohortAndUnsignedZero(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		input    int64
@@ -102,6 +103,7 @@ func TestNewPreservesCohortAndUnsignedZero(t *testing.T) {
 }
 
 func TestInlineCoefficientDigitsAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	values := []uint128{{0, 0}, {math.MaxUint64, 0}, {0, 1}, {math.MaxUint64, math.MaxUint64}}
 	for _, words := range values {
 		d := inlineDecimal(words, 0, false)
@@ -115,6 +117,7 @@ func TestInlineCoefficientDigitsAgainstBigInt(t *testing.T) {
 }
 
 func TestParseAcceptedLiberalForms(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ input, canonical string }{
 		{"+5", "5"},
 		{".5", "0.5"},
@@ -137,6 +140,7 @@ func TestParseAcceptedLiberalForms(t *testing.T) {
 }
 
 func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ input, canonical string }{
 		{"-0", "0"}, {"-0.00", "0.00"}, {"-0E+9", "0E+9"},
 	} {
@@ -152,6 +156,7 @@ func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
 }
 
 func TestParseAndParseWithZeroBudgetEquivalent(t *testing.T) {
+	t.Parallel()
 	inputs := []string{"", "1.2300", "+5", "-0.00", "1E+2147483648", "NaN", "1e999999999", "1234567890123456789012345678901234567890"}
 	for _, input := range inputs {
 		plain, plainErr := Parse(input)
@@ -178,6 +183,7 @@ func TestParseAndParseWithZeroBudgetEquivalent(t *testing.T) {
 }
 
 func TestCanonicalRoundTripCohortProperty(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923))
 	values := []Decimal{Zero(), New(0, -20), New(0, 20), MustParse("1.2300"), MustParse("1234567890123456789012345678901234567890.00")}
 	for range 500 {
@@ -204,6 +210,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 }
 
 func TestSortFuncCompareNumericOrder(t *testing.T) {
+	t.Parallel()
 	values := []Decimal{MustParse("1.00"), MustParse("-1.5"), MustParse("2"), MustParse("0.00"), MustParse("-2.0")}
 	slices.SortFunc(values, Decimal.Compare)
 	want := []string{"-2.0", "-1.5", "0.00", "1.00", "2"}
@@ -244,6 +251,7 @@ func TestParseLargeValidExponentBounded(t *testing.T) {
 }
 
 func TestParseLexicalExponentBeyondInt32CanonicalText(t *testing.T) {
+	t.Parallel()
 	value, err := Parse("1.2E+2147483648")
 	if err != nil || value.coefficientDigits() != "12" || value.exponent() != math.MaxInt32 {
 		t.Fatalf("adjusted exponent: value %+v, error %v", value, err)
@@ -257,6 +265,7 @@ func TestParseLexicalExponentBeyondInt32CanonicalText(t *testing.T) {
 }
 
 func TestParseFullInt32ExponentDomain(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		literal  string
 		exponent int32
@@ -274,6 +283,7 @@ func TestParseFullInt32ExponentDomain(t *testing.T) {
 }
 
 func TestComparisonMethodSet(t *testing.T) {
+	t.Parallel()
 	// Reflect an actual value: TypeFor[Decimal] triggers Go 1.27.1 linker crashes for a comparable variant of the type.
 	var value Decimal
 	typ := reflect.TypeOf(value)
@@ -287,6 +297,7 @@ func TestComparisonMethodSet(t *testing.T) {
 }
 
 func TestSharedDecimalConcurrentUse(t *testing.T) {
+	t.Parallel()
 	const literal = "1234567890123456789012345678901234567890.00"
 	const cohort = "1234567890123456789012345678901234567890.000"
 	const wantReduced = "1.23456789012345678901234567890123456789E+39"
@@ -348,6 +359,7 @@ func TestSharedDecimalConcurrentUse(t *testing.T) {
 // lives in its holder's own array and a longer one in an exact copy, and
 // neither retains the caller's scratch; an owned slice is kept as is.
 func TestPublishersCanonicalAndUnaliased(t *testing.T) {
+	t.Parallel()
 	limbsOf := func(n *big.Int) []uint32 {
 		var out []uint32
 		base := big.NewInt(1_000_000_000)
@@ -408,6 +420,7 @@ func TestPublishersCanonicalAndUnaliased(t *testing.T) {
 // holder give identical text, accessors, Equal, Compare, hash, arithmetic
 // results and emitted conditions, over random values across 0..2^128.
 func TestBandInvisibleObservers(t *testing.T) {
+	t.Parallel()
 	seed := maphash.MakeSeed()
 	ctx := Decimal64Context()
 	observe := func(d, other Decimal) string {
@@ -473,6 +486,7 @@ func TestBandInvisibleObservers(t *testing.T) {
 // stay exact against math/big, raise no condition, and every result is
 // published in the canonical band for its magnitude.
 func TestNoInlineWidthWall(t *testing.T) {
+	t.Parallel()
 	two128 := new(big.Int).Lsh(big.NewInt(1), 128)
 	r := rand.New(rand.NewSource(128))
 	digits := func() string {
@@ -536,6 +550,7 @@ func TestNoInlineWidthWall(t *testing.T) {
 // interchange and JSON, keeps its coefficient and exponent. Expected
 // states are hand-derived.
 func TestCohortStatesSurviveConstructionAndBands(t *testing.T) {
+	t.Parallel()
 	x := MustParse("1.4700")
 	if hi, lo, ok := x.CoefficientInt128(); !ok || hi != 0 || lo != 14700 || x.Exponent() != -4 || x.CoefficientDigits() != 5 || x.String() != "1.4700" {
 		t.Fatalf("1.4700 = (%d,%d,%v) e%d digits %d text %s; want 14700 e-4, 5 digits", hi, lo, ok, x.Exponent(), x.CoefficientDigits(), x)
@@ -586,6 +601,7 @@ func TestCohortStatesSurviveConstructionAndBands(t *testing.T) {
 // bytes) and needs at most four integer registers, so two operands fit
 // amd64's nine argument registers. It stays non-comparable.
 func TestDecimalLayoutIsRegisterAssignable(t *testing.T) {
+	t.Parallel()
 	// Reflect an actual value: TypeFor[Decimal] triggers Go 1.27.1 linker crashes for a comparable variant of the type.
 	var value Decimal
 	typ := reflect.TypeOf(value)
@@ -639,6 +655,7 @@ func TestDecimalLayoutIsRegisterAssignable(t *testing.T) {
 // locals=0x0), and Second must never load its second Decimal from the stack,
 // which happens when two values need more than nine integer registers.
 func TestDecimalCrossesCallsInRegisters(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" || runtime.GOARCH == "wasm" {
 		t.Skip("the compiler subprocess runs on native targets")
 	}
@@ -713,6 +730,7 @@ func ValidRepresentationForTest(d Decimal) bool { return d.validRepresentation()
 // bands and zero. Every constructor and pure update must preserve the cohort,
 // unsigned zero, reserved bits and immutable input.
 func TestDecimalPackedMetadataPreservesFullExponentSign(t *testing.T) {
+	t.Parallel()
 	for _, e := range []int32{math.MinInt32, math.MinInt32 + 1, -123456789, -1, 0, 1, math.MaxInt32 - 1, math.MaxInt32} {
 		for _, coefficient := range []string{"0", "1", "18446744073709551616", "340282366920938463463374607431768211455", "340282366920938463463374607431768211456", "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999"} {
 			for _, negative := range []bool{false, true} {
@@ -763,6 +781,7 @@ func TestDecimalPackedMetadataPreservesFullExponentSign(t *testing.T) {
 // validity predicate against independently derived base-10^9 threshold limbs.
 // These deliberately invalid carriers are test fixtures, never published values.
 func TestDecimalRepresentationRejectsInvalidBands(t *testing.T) {
+	t.Parallel()
 	for _, d := range []Decimal{
 		{words: uint128{lo: 1}, slow: &slowCoefficient{limbs: []uint32{768211456, 374607431, 938463463, 282366920, 340}}},
 		{slow: &slowCoefficient{limbs: []uint32{768211455, 374607431, 938463463, 282366920, 340}}},

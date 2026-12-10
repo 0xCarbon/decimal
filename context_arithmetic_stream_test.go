@@ -16,6 +16,7 @@ import (
 // guard requires both the one-word and the two-word column branch to serve a
 // substantial share of the groups.
 func TestContextMulStreamCarrySplitMatchesBigOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261032))
 	base := big.NewInt(1_000_000_000)
 	two64 := new(big.Int).Lsh(big.NewInt(1), 64)

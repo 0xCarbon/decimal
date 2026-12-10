@@ -218,6 +218,7 @@ func checkQuoRem(t *testing.T, label string, got Decimal, err error, want *big.I
 // zero, through the bare, budget, unlimited-context and counted forms. A
 // guard requires every path to run.
 func TestQuoRemIdentity(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 59))
 	paths := map[string]int{}
 	cases := 6000
@@ -261,6 +262,7 @@ func TestQuoRemIdentity(t *testing.T) {
 // (speleotrove.com/decimal/daops.html, hand-copied), plus libmpdec
 // rows: Rem and RemNear at exponent min(ex, ey), Quo at 0.
 func TestQuoRemMatchesGDAVectors(t *testing.T) {
+	t.Parallel()
 	for _, v := range []struct{ x, y, quo, rem, near string }{
 		// GDA v1.70 examples.
 		{"2", "3", "0", "2", "-1"},
@@ -320,6 +322,7 @@ func TestQuoRemMatchesGDAVectors(t *testing.T) {
 // conditions; RemNear has no extra failure when n has p+1 digits (9.9
 // RemNear 1 at p = 1).
 func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 60))
 	refused, admitted := 0, 0
 	for range 3000 {
@@ -427,6 +430,7 @@ func quoRemTie(rng *rand.Rand, path intDivPath, q int64) (Decimal, Decimal) {
 // to math/big, and the directed ties 10 RemNear 4 = 2, 5 RemNear 2 = 1,
 // 1.5 RemNear 1 = −0.5 and 2.5 RemNear 1 = 0.5.
 func TestRemNearTiesToEven(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 61))
 	seen := map[string]int{}
 	for i := range 4000 {
@@ -475,6 +479,7 @@ func quoRemCoefficientAt(y Decimal, m int32) *big.Int {
 // pairs with q ≠ 0; a guard requires both forced paths to run and exact
 // ties on the modular path.
 func TestRemStreamMatchesModular(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 62))
 	modularTies, compared := 0, 0
 	for i := range 3000 {
@@ -528,6 +533,7 @@ func quoRemCharges(x, y Decimal, op intDivOp, qZero bool, qDigits uint64) (b uin
 // near-complement tails, all-nines quotients, and the stream/modular crossover
 // for 20-digit operands.
 func TestQuoRemTariffBoundsCountedWork(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 63))
 	type call struct {
 		x, y  Decimal
@@ -632,6 +638,7 @@ func viewPtr(d Decimal) *coefficientView {
 // 1E+2147483647 Rem 7 (3, 1,260, 1, 1,266), whose modular C expands as
 // 1·19 + 31·(20+19) + 20 + 8 + 4; each W admits and W−1 refuses.
 func TestQuoRemTariffMatchesHandWitnesses(t *testing.T) {
+	t.Parallel()
 	muH, muS := uint64(2*1+1+(2*2*2+2*4)), uint64(1+3*1+(2*2*2+2*4)) // n′ = 1: D(2,1) = 16
 	if muH != 19 || muS != 20 {
 		t.Fatalf("μH %d, μS %d", muH, muS)
@@ -952,6 +959,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 // operations, keep each other's value and holder unchanged; the digit cap
 // still applies to N = dx.
 func TestRemReusedOperandIsImmutable(t *testing.T) {
+	t.Parallel()
 	text := "-" + strings.Repeat("1234567890", 10) + "E-7"
 	x := MustParse(text)
 	y := MustParse("1E+200")
@@ -1011,6 +1019,7 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 // reports Subnormal alone, and a selected trap returns that result with an
 // *Error; every other outcome equals the unlimited oracle result.
 func TestQuoRemGuardedContextAgainstOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 65))
 	counts := map[string]int{}
 	for range 4000 {
@@ -1107,6 +1116,7 @@ func TestQuoRemStackCasesDoNotAllocate(t *testing.T) {
 // N = m+1 and refuses at m; values against math/big, for j up to 40
 // across the 9- and 18-digit limb boundaries.
 func TestRemNearSplitComplementLength(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 68))
 	for j := 1; j <= 40; j++ {
 		for m := 0; m < j; m++ {

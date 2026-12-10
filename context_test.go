@@ -22,6 +22,7 @@ import (
 )
 
 func TestContextPublicSignatureShapes(t *testing.T) {
+	t.Parallel()
 	var construct func(uint32, RoundingMode, *ExponentGuards, Conditions) (Context, error) = NewContext
 	var precision func(Context) uint32 = Context.Precision
 	var rounding func(Context) RoundingMode = Context.Rounding
@@ -35,6 +36,7 @@ func TestContextPublicSignatureShapes(t *testing.T) {
 }
 
 func TestContextZeroAndCopiedGuard(t *testing.T) {
+	t.Parallel()
 	var zero Context
 	if zero.Precision() != 0 || zero.Rounding() != TiesToEven || zero.Traps() != 0 {
 		t.Fatalf("zero context = %+v", zero)
@@ -74,6 +76,7 @@ func TestContextZeroAndCopiedGuard(t *testing.T) {
 }
 
 func TestContextInvalidIdentityAndBounds(t *testing.T) {
+	t.Parallel()
 	allModes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	for _, mode := range allModes {
 		if _, err := NewContext(0, mode, nil, 0); err != nil {
@@ -123,6 +126,7 @@ func TestContextInvalidIdentityAndBounds(t *testing.T) {
 }
 
 func TestContextInvalidGuardTrapIndependence(t *testing.T) {
+	t.Parallel()
 	reversed := ExponentGuards{Emin: 2, Emax: 1}
 	for _, traps := range [...]Conditions{0, InvalidContext} {
 		got, err := NewContext(3, TiesToEven, &reversed, traps)
@@ -131,6 +135,7 @@ func TestContextInvalidGuardTrapIndependence(t *testing.T) {
 }
 
 func TestContextTrapDerivationAndErrorTotality(t *testing.T) {
+	t.Parallel()
 	allKnown := Conditions((Underflow << 1) - 1)
 	base, err := NewContext(3, TiesAwayFromZero, &ExponentGuards{Emin: -2, Emax: 2}, allKnown)
 	if err != nil || base.Traps() != allKnown {
@@ -182,6 +187,7 @@ func assertInvalidContext(t *testing.T, got Context, err error, op string) {
 }
 
 func TestContextTupleValidationIndependentBigIntOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec17, 0x71ec))
 	precisions := []uint32{0, 1, 2, 7, 34, math.MaxUint32}
 	endpoints := []int32{math.MinInt32, math.MinInt32 + 1, -100, -1, 0, 1, 100, math.MaxInt32 - 1, math.MaxInt32}
@@ -219,6 +225,7 @@ func checkContextTupleOracle(t *testing.T, p uint32, emin, emax int32) {
 }
 
 func TestContextNumericalPresets(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		make  func() Context
@@ -254,6 +261,7 @@ func TestContextNumericalPresets(t *testing.T) {
 }
 
 func TestContextSharedConcurrentUse(t *testing.T) {
+	t.Parallel()
 	input := ExponentGuards{Emin: -383, Emax: 384}
 	shared, err := NewContext(16, TiesToEven, &input, Inexact)
 	if err != nil {
@@ -282,6 +290,7 @@ func TestContextSharedConcurrentUse(t *testing.T) {
 }
 
 func TestContextArithmeticZeroPrecision(t *testing.T) {
+	t.Parallel()
 	a, b := MustParse("1.10"), MustParse("-2.5")
 	for _, tc := range []struct {
 		name    string
@@ -318,6 +327,7 @@ func TestContextArithmeticZeroPrecision(t *testing.T) {
 }
 
 func TestConditionErrorTotalAndMultiCause(t *testing.T) {
+	t.Parallel()
 	var nilError *Error
 	if nilError.Error() == "" || nilError.Unwrap() != nil {
 		t.Fatal("nil Error is not total")
@@ -336,6 +346,7 @@ func TestConditionErrorTotalAndMultiCause(t *testing.T) {
 }
 
 func TestContextArithmeticZeroPrecisionPositiveBudgetParity(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, operation string
 		a, b            Decimal
@@ -419,6 +430,7 @@ func TestContextArithmeticZeroPrecisionPositiveBudgetParity(t *testing.T) {
 }
 
 func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
+	t.Parallel()
 	a := MustParse("1" + strings.Repeat("0", 39) + "1")
 	b := MustParse(strings.Repeat("9", 40))
 	if a.slow == nil || b.slow == nil {
@@ -528,6 +540,7 @@ func TestContextArithmeticConcurrentSharedOperandsAndContext(t *testing.T) {
 }
 
 func TestContextArithmeticRoundsOnce(t *testing.T) {
+	t.Parallel()
 	ctx, err := NewContext(2, TiesToEven, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -555,6 +568,7 @@ func TestContextArithmeticRoundsOnce(t *testing.T) {
 }
 
 func TestContextPreferredScaleBareAndZeroContext(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, left, right, want, coefficient string
 		exponent                             int32
@@ -647,6 +661,7 @@ func TestContextMulTileCharge(t *testing.T) {
 }
 
 func TestContextConditionAndTrapIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := contextTestContext(t, 2, TiesToEven, nil, 0)
 	trapped, err := ctx.WithTraps(Inexact)
 	if err != nil || ctx.Traps() != 0 || trapped.Traps() != Inexact {
@@ -697,6 +712,7 @@ func TestContextConditionAndTrapIsolation(t *testing.T) {
 }
 
 func TestContextGuardedBoundaries(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -2, Emax: 2}
 	for _, tc := range []struct {
 		name, input, want string
@@ -753,6 +769,7 @@ func TestContextGuardedBoundaries(t *testing.T) {
 }
 
 func TestBareArithmeticHasNoGuardEvents(t *testing.T) {
+	t.Parallel()
 	// These exact operands lie above the guarded p=3/Emax=2 Bmax used in the
 	// context tests. Bare methods have neither a guard argument nor a
 	// condition channel, so they retain the exact value and ideal cohort.
@@ -774,6 +791,7 @@ func TestBareArithmeticHasNoGuardEvents(t *testing.T) {
 }
 
 func TestExactZeroPreferredExponentAcrossBareAndContext(t *testing.T) {
+	t.Parallel()
 	guarded := contextTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, 0)
 	for _, tc := range []struct {
 		name     string
@@ -906,6 +924,7 @@ func contextOracle(a, b Decimal, operation string, precision uint32, mode Roundi
 }
 
 func TestContextArithmeticUngardedModesBigOracle(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity} {
 		ctx := contextTestContext(t, 2, mode, nil, 0)
 		for _, operation := range []string{"add", "sub", "mul"} {
@@ -974,6 +993,7 @@ func TestContextArithmeticUngardedModesBigOracle(t *testing.T) {
 }
 
 func TestContextMulLargeConvolutionBigOracle(t *testing.T) {
+	t.Parallel()
 	a := MustParse(strings.Repeat("739182645", 1111) + "7")
 	b := MustParse(strings.Repeat("845291736", 1111) + "8")
 	for _, precision := range []uint32{34, 20000} {
@@ -988,6 +1008,7 @@ func TestContextMulLargeConvolutionBigOracle(t *testing.T) {
 }
 
 func TestContextArithmeticMixedSignBigOracle(t *testing.T) {
+	t.Parallel()
 	pairs := [][2]string{
 		{"123.45", "0.00678"},
 		{"-123.45", "0.00678"},
@@ -1027,6 +1048,7 @@ func TestContextArithmeticMixedSignBigOracle(t *testing.T) {
 }
 
 func TestContextArithmeticDeterministicBigOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x74120, 0xc9117))
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity}
 	operand := func() Decimal {
@@ -1070,6 +1092,7 @@ func TestContextArithmeticDeterministicBigOracle(t *testing.T) {
 }
 
 func TestContextArithmeticFiniteWorkPathCaps(t *testing.T) {
+	t.Parallel()
 	ctx := contextTestContext(t, 3, TiesToEven, nil, 0)
 	for _, tc := range []struct {
 		name  string
@@ -1121,6 +1144,7 @@ func TestContextArithmeticFiniteWorkPathCaps(t *testing.T) {
 }
 
 func TestContextArithmeticGuardsAndCollision(t *testing.T) {
+	t.Parallel()
 	guard := &ExponentGuards{Emin: -2, Emax: 2}
 	ctx := contextTestContext(t, 3, TiesToEven, guard, 0)
 	for _, tc := range []struct {
@@ -1164,6 +1188,7 @@ func TestContextArithmeticGuardsAndCollision(t *testing.T) {
 }
 
 func TestContextArithmeticAllModeGuardOverflow(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -2, Emax: 2}
 	for _, mode := range []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity} {
 		ctx := contextTestContext(t, 3, mode, guards, 0)
@@ -1190,6 +1215,7 @@ func TestContextArithmeticAllModeGuardOverflow(t *testing.T) {
 }
 
 func TestContextArithmeticPreferredCohorts(t *testing.T) {
+	t.Parallel()
 	ctx := contextTestContext(t, 4, TiesToEven, nil, 0)
 	for _, tc := range []struct {
 		name        string
@@ -1213,6 +1239,7 @@ func TestContextArithmeticPreferredCohorts(t *testing.T) {
 }
 
 func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
+	t.Parallel()
 	ctx := contextTestContext(t, 2, TiesToEven, nil, 0)
 	for _, cap := range []uint64{4, 5, 9, 10} {
 		got, conditions, err := New(12, 0).MulWithContext(New(34, 0), ctx.WithBudget(Budget{MaxDigits: 2, MaxWork: cap}))
@@ -1275,6 +1302,7 @@ func TestContextArithmeticExactRangeTrapAndBudgetOrder(t *testing.T) {
 // rounding position (L=3, B=3, W=8). The unreduced full-span charges
 // (B=1,000,004 and W=1,000,007) survive only through the reference seam.
 func TestContextArithmeticHugeAlignmentAndFinalDigits(t *testing.T) {
+	t.Parallel()
 	type call func(Budget) (Decimal, Conditions, error)
 	refuses := func(label string, run call, budget Budget) {
 		t.Helper()
@@ -1324,6 +1352,7 @@ func TestContextArithmeticHugeAlignmentAndFinalDigits(t *testing.T) {
 }
 
 func TestContextArithmeticGuardedSignsAndMultiTrap(t *testing.T) {
+	t.Parallel()
 	guard := &ExponentGuards{Emin: -2, Emax: 2}
 	for _, tc := range []struct {
 		mode            RoundingMode
@@ -1370,6 +1399,7 @@ func TestContextArithmeticGuardedSignsAndMultiTrap(t *testing.T) {
 }
 
 func TestContextArithmeticRangeAndPresets(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []RoundingMode{TiesToEven, TowardZero, Exact} {
 		ctx := contextTestContext(t, 1, mode, nil, 0)
 		for _, operation := range []string{"add", "sub"} {
@@ -1407,6 +1437,7 @@ func TestContextArithmeticRangeAndPresets(t *testing.T) {
 }
 
 func TestContextArithmeticSlowOperandImmutability(t *testing.T) {
+	t.Parallel()
 	a := MustParse(strings.Repeat("739182645", 100))
 	b := MustParse(strings.Repeat("845291736", 100))
 	aCopy, bCopy := a, b
@@ -1532,6 +1563,7 @@ func contextDirectionOperand(rng *rand.Rand) Decimal {
 // subnormal results, zero-only discards (Rounded, no direction), Exact
 // refusals and resource refusals (no value, no direction).
 func TestContextArithmeticDirectionAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 1))
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	counts := map[Conditions]int{}
@@ -1618,6 +1650,7 @@ func TestContextArithmeticDirectionAgainstRationalOracle(t *testing.T) {
 // strictly between; a carry into a new decade (9.995 to 10.0 at p=3) is
 // covered by named rows.
 func TestContextArithmeticDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 2))
 	checked, inexact := 0, 0
 	type sample struct {
@@ -1680,6 +1713,7 @@ func TestContextArithmeticDirectedEnclosure(t *testing.T) {
 // direction because they truncate toward zero; Exact refuses with no
 // direction.
 func TestContextArithmeticOverflowDirectionVectors(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -2, Emax: 2}
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	for _, magnitude := range []string{"1000.1", "1000", "999.9", "999.5"} {
@@ -1751,6 +1785,7 @@ func TestContextArithmeticOverflowDirectionVectors(t *testing.T) {
 // full-width path. The direction is also checked against the exact rational
 // sum, including borrows in Sub and negative operands.
 func TestContextRemoteOperandKeepsDirection(t *testing.T) {
+	t.Parallel()
 	budget := Budget{MaxDigits: 1 << 20, MaxWork: 1 << 30}
 	seen := map[Conditions]int{}
 	for _, texts := range [][2]string{
@@ -1815,6 +1850,7 @@ func TestContextRemoteOperandKeepsDirection(t *testing.T) {
 // reject them, alone or beside GDA bits, with ErrInvalidContext, while the
 // full GDA inventory stays valid.
 func TestContextRejectsDirectionTraps(t *testing.T) {
+	t.Parallel()
 	gda := Conditions((Underflow << 1) - 1)
 	if _, err := NewContext(3, TiesToEven, nil, gda); err != nil {
 		t.Fatalf("GDA inventory as traps: %v", err)
@@ -1847,6 +1883,7 @@ func TestContextRejectsDirectionTraps(t *testing.T) {
 // result is returned, and its untrapped conditions keep the direction bit;
 // Error.Condition never carries a direction bit.
 func TestContextInexactTrapKeepsDirection(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []RoundingMode{TowardNegativeInfinity, TowardPositiveInfinity} {
 		direction := Decreased
 		if mode == TowardPositiveInfinity {
@@ -1983,6 +2020,7 @@ func checkContextWorkIndependentOfGap(t *testing.T, name string, pair func(gap s
 // on the gap g, and the result equals the unbudgeted call's and the unreduced
 // reference seam's (checkContextWorkIndependentOfGap).
 func TestContextAddBudgetIndependentOfGap(t *testing.T) {
+	t.Parallel()
 	for _, small := range []string{"1", "-7.25"} {
 		checkContextWorkIndependentOfGap(t, "1E+g, "+small, func(g string) (Decimal, Decimal) {
 			return MustParse("1E+" + g), MustParse(small)
@@ -1997,6 +2035,7 @@ func TestContextAddBudgetIndependentOfGap(t *testing.T) {
 // below that position, budgeted or not, so the work does not depend on g
 // (checkContextWorkIndependentOfGap).
 func TestContextAddZeroOperandIndependentOfGap(t *testing.T) {
+	t.Parallel()
 	checkContextWorkIndependentOfGap(t, "1, 0E-g", func(g string) (Decimal, Decimal) { return MustParse("1"), MustParse("0E-" + g) })
 	checkContextWorkIndependentOfGap(t, "0E-g, 1", func(g string) (Decimal, Decimal) { return MustParse("0E-" + g), MustParse("1") })
 	checkContextWorkIndependentOfGap(t, "1E+g, 0", func(g string) (Decimal, Decimal) { return MustParse("1E+" + g), MustParse("0") })
@@ -2010,6 +2049,7 @@ func TestContextAddZeroOperandIndependentOfGap(t *testing.T) {
 // exponent gaps swept around both firing thresholds. A guard requires it to
 // skip the planner in most draws.
 func TestContextMayReduceIsNecessary(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(62, 3))
 	skipped, fired := 0, 0
 	check := func(x, y Decimal, ctx Context) {
@@ -2226,6 +2266,7 @@ func sameContextOutcome(got Decimal, conditions Conditions, err error, want Deci
 // against math/big. A vacuity guard requires both reductions, and the
 // conditions around them, to fire.
 func TestContextReductionMatchesReference(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(62, 1))
 	draws := 200_000
 	if testing.Short() {
@@ -2338,6 +2379,7 @@ func abs64(v int64) int64 {
 // fired, and the reduced path admits every work and digit cap the reference
 // admits.
 func TestContextReductionMonotoneCharges(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(62, 2))
 	draws := 4000
 	if testing.Short() {
@@ -2393,6 +2435,7 @@ func contextCallResult(d Decimal, c Conditions, err error) string {
 // constructed context whose mode field is the zero RoundingMode also rounds
 // 2.25 to 2.2 at p=2, where a silent half-up would give 2.3.
 func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
+	t.Parallel()
 	var zero Context
 	if _, guarded := zero.ExponentGuards(); zero.Precision() != 0 || zero.Rounding() != TiesToEven || guarded || zero.Traps() != 0 {
 		t.Fatalf("Context{} = precision %d, mode %v, guarded %v, traps %v", zero.Precision(), zero.Rounding(), guarded, zero.Traps())
@@ -2454,6 +2497,7 @@ func TestContextZeroValueIsExactTiesToEvenUnguardedUntrapped(t *testing.T) {
 // precision rounding, with no condition. A GDA clamp=1 context would pad it
 // to exponent Emax-(p-1) with p-1 trailing zeros and report Clamped.
 func TestPresetsNeverClampExponent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		ctx  Context
@@ -2484,6 +2528,7 @@ func TestPresetsNeverClampExponent(t *testing.T) {
 // half-odd mode. The exclusion pattern is checked on hand-written samples
 // first.
 func TestRoundingCatalogHasExactlyEightModes(t *testing.T) {
+	t.Parallel()
 	excluded := regexp.MustCompile(`(?i)05up|half[-_ ]?odd|roundup05|zerofiveup`)
 	for name, want := range map[string]bool{
 		"Round05Up": true, "HalfOdd": true, "TiesToOdd": false, "ROUND_05UP": true, "RoundHalf_Odd": true,
@@ -2569,6 +2614,7 @@ func TestRoundingCatalogHasExactlyEightModes(t *testing.T) {
 // Overflow, Underflow or Subnormal, even with those three trapped. Vectors
 // are hand-derived.
 func TestUnguardedArithmeticEmitsNoGuardConditions(t *testing.T) {
+	t.Parallel()
 	trapping, err := NewContext(1, TiesToEven, nil, Overflow|Underflow|Subnormal)
 	if err != nil {
 		t.Fatal(err)
@@ -2650,6 +2696,7 @@ func reduceTestShape(r *rand.Rand, other Shape, p int64) Shape {
 // requires the unchanged case, both sticky substitutions and both zero
 // clamps.
 func TestReduceSpansMatchShapes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 67))
 	seen := map[string]int{}
 	for i := range 200000 {
@@ -2735,6 +2782,7 @@ func contextAddSubStaged(d, other Decimal, ctx Context, budget Budget, subtract 
 // representation, Conditions and error. A vacuity guard requires refusals,
 // reductions and every path.
 func TestContextAddSubPlanMatchesKernel(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 69))
 	seen := map[string]int{}
 	const op = "AddWithContext"
@@ -2818,6 +2866,7 @@ func TestContextAddSubPlanMatchesKernel(t *testing.T) {
 // the pre-round Subnormal/Underflow events. This is a signed cancellation
 // witness, independent of RemNear semantics.
 func TestContextNegativeResidueBelowNmin(t *testing.T) {
+	t.Parallel()
 	for _, negative := range []bool{false, true} {
 		for mode := TiesToEven; mode <= Exact; mode++ {
 			for _, operation := range []string{"add", "sub"} {
@@ -2905,6 +2954,7 @@ func roundTenthsOracle(n int64, mode RoundingMode) (tenths int64, ok bool) {
 // the library's Quantize(-1, mode), with Exact's refusals reported as
 // ErrInexact.
 func TestRoundingModeWorkedTable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		n    int64
 		mode RoundingMode
@@ -3062,6 +3112,7 @@ func fromRatWithContextAndBudget(r *big.Rat, ctx Context, b Budget) (Decimal, Co
 // receiver, and fail with Context{} and an ErrInvalidContext error naming the
 // method.
 func TestContextDerivations(t *testing.T) {
+	t.Parallel()
 	budget := Budget{MaxDigits: 40, MaxWork: 900}
 	base := Decimal64Context().WithBudget(budget)
 	frozen := base
@@ -3152,6 +3203,7 @@ func farProductOracle(exact *big.Int, ideal, p int64, mode RoundingMode, g fmaGu
 // rounded once, guards report Overflow or Underflow, and ErrExponentRange
 // is returned only for a result whose own exponent cannot be stored.
 func TestMulWithContextRoundsBeforeExponentRange(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x6d756c, 31))
 	type bounds struct{ lo, hi int32 }
 	high, low, middle := bounds{math.MaxInt32 - 60, math.MaxInt32}, bounds{math.MinInt32, math.MinInt32 + 60}, bounds{-40, 40}
@@ -3211,6 +3263,7 @@ func TestMulWithContextRoundsBeforeExponentRange(t *testing.T) {
 // traps, operands of one and two words at ordinary and extreme exponents,
 // and the all-nines sums and products that carry into a new digit.
 func TestContextInlineRoundingMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x696e6c, 11))
 	general := Budget{MaxWork: math.MaxUint64}
 	operand := func() Decimal {
@@ -3307,6 +3360,7 @@ func TestContextInlineRoundingMatchesGeneral(t *testing.T) {
 // bound, every precision class, every mode, guards, traps and budgets on
 // both sides of each refusal, with the conditions and the error text.
 func TestContextProductMatchesStream(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x70726f64, 5))
 	var product, streamed, refused, flagged int
 	for i := range 40000 {

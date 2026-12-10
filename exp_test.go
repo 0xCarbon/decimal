@@ -39,6 +39,7 @@ func randomElementaryInput(rng *rand.Rand, negative bool) Decimal {
 // TestExpMatchesOracleInEveryMode checks that every mode certifies
 // nontrivial values for Exp against the independent oracle.
 func TestExpMatchesOracleInEveryMode(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 2))
 	checked := 0
 	for i := range 300 {
@@ -65,6 +66,7 @@ func TestExpMatchesOracleInEveryMode(t *testing.T) {
 // TestExpExactAndRefusals checks the exact zero context and special
 // cohorts for Exp: Exp(0) is 1E0, other exact calls refuse with the remedy.
 func TestExpExactAndRefusals(t *testing.T) {
+	t.Parallel()
 	for _, zero := range []Decimal{New(0, 0), New(0, -7), New(0, 5)} {
 		got, err := zero.Exp()
 		if err != nil || got.String() != "1" || got.Exponent() != 0 {
@@ -93,6 +95,7 @@ func TestExpExactAndRefusals(t *testing.T) {
 // predecessor 0.9 below one, and far arguments refuse or saturate from the
 // range filter without exponent-sized work.
 func TestExpCompactExtremes(t *testing.T) {
+	t.Parallel()
 	tiny := New(1, -2147483648)
 	cases := []struct {
 		x    Decimal
@@ -153,6 +156,7 @@ func (c Context) withRounding(mode RoundingMode) (Context, error) {
 // nondecimal Exp(1), Ln(2), Log10(2) and (9/4)^(−.5) with zero, Inexact and
 // the context remedy; no default precision is introduced.
 func TestAdaptiveExactZeroContext(t *testing.T) {
+	t.Parallel()
 	half, _ := Parse("0.5")
 	nine4, _ := Parse("2.25")
 	type call func(ctx Context) (Decimal, Conditions, error)

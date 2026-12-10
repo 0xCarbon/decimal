@@ -81,6 +81,7 @@ func quantizeWordOracle(coefficient string, exponent, target int32, negative boo
 // A positive budget forces the general path; the independent big.Int oracle
 // owns the expected coefficient, cohort, sign, conditions and Exact identity.
 func TestQuantizeOneWordPublicMatchesOracle(t *testing.T) {
+	t.Parallel()
 	type fixture struct {
 		coefficient string
 		exponent    int32
@@ -253,6 +254,7 @@ func TestQuantizeOneWordBudgetAndAllocation(t *testing.T) {
 }
 
 func TestQuantizeEntryPointsAgree(t *testing.T) {
+	t.Parallel()
 	got, conditions, err := MustParse("1.245").Quantize(-2, TiesToEven)
 	if err != nil || got.coefficientDigits() != "124" || got.exponent() != -2 || conditions != Inexact|Rounded|Decreased {
 		t.Errorf("direct tie: coefficient %s exponent %d conditions %v error %v", got.coefficientDigits(), got.exponent(), conditions, err)
@@ -269,6 +271,7 @@ func TestQuantizeEntryPointsAgree(t *testing.T) {
 }
 
 func TestQuantizeExactTargetVector(t *testing.T) {
+	t.Parallel()
 	got, conditions, err := MustParse("1.234").Quantize(-2, TiesToEven)
 	if err != nil || got.coefficientDigits() != "123" || got.exponent() != -2 || got.negative() || conditions != Inexact|Rounded|Decreased {
 		t.Fatalf("1.234 at -2: coefficient %s e%d sign%v conditions %v error %v", got.coefficientDigits(), got.exponent(), got.negative(), conditions, err)
@@ -276,6 +279,7 @@ func TestQuantizeExactTargetVector(t *testing.T) {
 }
 
 func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
+	t.Parallel()
 	value := MustParse(strings.Repeat("739182645", 5) + "E-1")
 	copyValue := value
 	integralGrowth := MustParse(strings.Repeat("739182645", 5) + "E+1")
@@ -346,6 +350,7 @@ func TestQuantizeAndIntegralSharedOwnership(t *testing.T) {
 }
 
 func TestQuantizeAndIntegralLeaveContextUnchanged(t *testing.T) {
+	t.Parallel()
 	ctx := quantizeTestContext(t, 0, TiesAwayFromZero, nil, Rounded)
 	before := ctx
 	for _, tc := range []struct {
@@ -408,6 +413,7 @@ func TestQuantizeAndIntegralLeaveContextUnchanged(t *testing.T) {
 }
 
 func TestRoundToIntegralGuardFitAndNoUnderflow(t *testing.T) {
+	t.Parallel()
 	excluded := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 5}, Underflow)
 	got, conditions, err := One().RoundToIntegralWithContext(excluded)
 	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "RoundToIntegralWithContext")
@@ -433,6 +439,7 @@ func TestRoundToIntegralGuardFitAndNoUnderflow(t *testing.T) {
 }
 
 func TestQuantizeAndIntegralExactRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		call func() (Decimal, Conditions, error)
@@ -487,6 +494,7 @@ func quantizeCheckAbort(t *testing.T, got Decimal, conditions Conditions, err er
 }
 
 func TestQuantizeFormsAgree(t *testing.T) {
+	t.Parallel()
 	ctx := quantizeTestContext(t, 0, TiesToEven, nil, 0)
 	input := MustParse("1.245")
 	for _, call := range []func() (Decimal, Conditions, error){
@@ -540,6 +548,7 @@ func TestQuantizeFormsAgree(t *testing.T) {
 }
 
 func TestQuantizeExactZeroOnly(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input  string
 		target int32
@@ -566,6 +575,7 @@ func TestQuantizeExactZeroOnly(t *testing.T) {
 }
 
 func TestQuantizeFullDiscardDigitBoundary(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input       string
 		target      int32
@@ -591,6 +601,7 @@ func TestQuantizeFullDiscardDigitBoundary(t *testing.T) {
 }
 
 func TestQuantizeCandidateFit(t *testing.T) {
+	t.Parallel()
 	toward := quantizeTestContext(t, 2, TowardZero, nil, 0)
 	got, conditions, err := MustParse("9.99").QuantizeWithContext(-1, toward)
 	if err != nil || got.coefficientDigits() != "99" || got.exponent() != -1 || conditions != Inexact|Rounded|Decreased {
@@ -623,6 +634,7 @@ func TestQuantizeCandidateFit(t *testing.T) {
 }
 
 func TestQuantizeExactBeforeHypotheticalFit(t *testing.T) {
+	t.Parallel()
 	input := MustParse("9.99")
 	for _, ctx := range []Context{
 		quantizeTestContext(t, 2, Exact, nil, 0),
@@ -649,6 +661,7 @@ func TestQuantizeExactBeforeHypotheticalFit(t *testing.T) {
 }
 
 func TestQuantizeModeIsolation(t *testing.T) {
+	t.Parallel()
 	input := MustParse("1.245")
 	direct, directConditions, directErr := input.Quantize(-2, TiesToEven)
 	ctx := quantizeTestContext(t, 0, TiesAwayFromZero, nil, 0)
@@ -672,6 +685,7 @@ func TestQuantizeModeIsolation(t *testing.T) {
 }
 
 func TestQuantizeSourceQualifiedGDA(t *testing.T) {
+	t.Parallel()
 	// GDA extended/quantize.decTest SHA-256
 	// bf320e26d5dc7596a669c606389e2227520390b4ce7daddf73593431f366900c.
 	// The finite-only API replaces GDA NaN with an InvalidOperation error and
@@ -706,6 +720,7 @@ func TestQuantizeSourceQualifiedGDA(t *testing.T) {
 }
 
 func TestQuantizeTrapPartition(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -999, Emax: 999}
 	input := MustParse("1.666666E-1000")
 	ctx := quantizeTestContext(t, 7, TiesAwayFromZero, guards, Inexact|Rounded|Subnormal|Underflow)
@@ -734,6 +749,7 @@ func TestQuantizeTrapPartition(t *testing.T) {
 }
 
 func TestQuantizeSharedOwnership(t *testing.T) {
+	t.Parallel()
 	value := MustParse(strings.Repeat("739182645", 112))
 	copyValue := value
 	before := slices.Clone(value.slow.limbs)
@@ -761,6 +777,7 @@ func TestQuantizeSharedOwnership(t *testing.T) {
 }
 
 func TestQuantizeUsesOnlyItsOwnModeAndBudget(t *testing.T) {
+	t.Parallel()
 	value := MustParse("1.245")
 	even, evenConditions, evenErr := value.Quantize(-2, TiesToEven)
 	awayContext := quantizeTestContext(t, 0, TiesAwayFromZero, nil, Rounded)
@@ -777,6 +794,7 @@ func TestQuantizeUsesOnlyItsOwnModeAndBudget(t *testing.T) {
 }
 
 func TestQuantizeFivePathCharges(t *testing.T) {
+	t.Parallel()
 	ctx := Context{}
 	for _, tc := range []struct {
 		name, input        string
@@ -825,6 +843,7 @@ func TestQuantizeFivePathCharges(t *testing.T) {
 }
 
 func TestQuantizePrecedenceAndOneBuffer(t *testing.T) {
+	t.Parallel()
 	guarded := quantizeTestContext(t, 3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 0}, Inexact|Rounded)
 	got, conditions, err := MustParse("9.99").QuantizeWithContext(-5, guarded.WithBudget(Budget{MaxWork: 1}))
 	quantizeCheckAbort(t, got, conditions, err, ErrInvalidOperation, "QuantizeWithContext")
@@ -858,6 +877,7 @@ func TestQuantizePrecedenceAndOneBuffer(t *testing.T) {
 }
 
 func TestQuantizeExactCapCollision(t *testing.T) {
+	t.Parallel()
 	for _, ctx := range []Context{
 		quantizeTestContext(t, 2, Exact, nil, 0),
 		quantizeTestContext(t, 3, Exact, &ExponentGuards{Emin: -2, Emax: 0}, 0),
@@ -874,6 +894,7 @@ func TestQuantizeExactCapCollision(t *testing.T) {
 }
 
 func TestQuantizeTypedAborts(t *testing.T) {
+	t.Parallel()
 	got, conditions, err := One().RoundToIntegral(RoundingMode(255))
 	quantizeCheckAbort(t, got, conditions, err, ErrInvalidContext, "RoundToIntegral")
 	ctx := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 3}, 0)
@@ -891,6 +912,7 @@ func TestQuantizeTypedAborts(t *testing.T) {
 }
 
 func TestQuantizeTrapVersusDomain(t *testing.T) {
+	t.Parallel()
 	ctx := quantizeTestContext(t, 7, TiesAwayFromZero, &ExponentGuards{Emin: -999, Emax: 999}, Inexact|Rounded)
 	value := MustParse("1.666666E-1000")
 	got, conditions, err := value.QuantizeWithContext(-1005, ctx)
@@ -903,6 +925,7 @@ func TestQuantizeTrapVersusDomain(t *testing.T) {
 }
 
 func TestQuantizeBoundaryLengthsAndExtremeGaps(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{38, 39, 40, 1000, 10000} {
 		value := MustParse(strings.Repeat("739182645", width/9) + strings.Repeat("7", width%9))
 		for _, target := range []int32{-1, 1} {
@@ -936,6 +959,7 @@ func TestQuantizeBoundaryLengthsAndExtremeGaps(t *testing.T) {
 }
 
 func TestQuantizeCarrierBoundaryGrowthShrink(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{38, 39, 40, 1000, 10000} {
 		for _, sign := range []string{"", "-"} {
 			input := MustParse(sign + "1" + strings.Repeat("0", width-1))
@@ -991,6 +1015,7 @@ func TestQuantizeCarrierBoundaryGrowthShrink(t *testing.T) {
 }
 
 func TestQuantizeExtremeVirtualGap(t *testing.T) {
+	t.Parallel()
 	for _, negative := range []bool{false, true} {
 		value := New(5, math.MinInt32)
 		if negative {
@@ -1062,6 +1087,7 @@ func TestQuantizeExtremeGrowthQuota(t *testing.T) {
 }
 
 func TestQuantizeCarryAcrossLimb(t *testing.T) {
+	t.Parallel()
 	for _, retained := range []int{8, 9, 18, 37, 38, 39, 1000, 10000} {
 		input := MustParse(strings.Repeat("9", retained) + "5E-1")
 		got, conditions, err := input.Quantize(0, TiesAwayFromZero)
@@ -1122,6 +1148,7 @@ func TestQuantizeOneBufferGrowthAllocation(t *testing.T) {
 }
 
 func TestQuantizeConcurrentReaders(t *testing.T) {
+	t.Parallel()
 	value := MustParse(strings.Repeat("123456789", 5) + "E-4")
 	copyValue := value
 	ctx := quantizeTestContext(t, 0, TiesToEven, nil, Inexact|Rounded)
@@ -1291,6 +1318,7 @@ func quantizeAssertOracle(t *testing.T, input Decimal, target int32, mode Roundi
 }
 
 func TestQuantizeAllModesSignsAndCutClasses(t *testing.T) {
+	t.Parallel()
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	classes := [...]struct {
 		name, input string
@@ -1329,6 +1357,7 @@ func TestQuantizeAllModesSignsAndCutClasses(t *testing.T) {
 }
 
 func TestQuantizeDeterministicBigOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x717a, 0x9245))
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity}
 	for i := range 800 {
@@ -1361,6 +1390,7 @@ func TestQuantizeDeterministicBigOracle(t *testing.T) {
 // TestQuantizeFiveTargetPaths pins the public B/W/N charge for every
 // target path, with separate unlimited axes and the integral target-zero alias.
 func TestQuantizeFiveTargetPaths(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, input   string
 		target        int32
@@ -1553,6 +1583,7 @@ func quantizeAbort(t *testing.T, got Decimal, conditions Conditions, err error, 
 // TestQuantizeAbortIdentity checks the exact outer type, wrapped cause,
 // operation name and zero return for each publicly reachable abort class.
 func TestQuantizeAbortIdentity(t *testing.T) {
+	t.Parallel()
 	guarded := quantizeTestContext(t, 2, TiesToEven, &ExponentGuards{Emin: 2, Emax: 3}, 0)
 	fit := quantizeTestContext(t, 2, TiesToEven, nil, 0)
 	for _, tc := range []struct {
@@ -1657,6 +1688,7 @@ func quantizeDirectionInput(rng *rand.Rand) Decimal {
 // Etiny quantum under guards, zero-only discards (Rounded, no direction),
 // Exact refusals and resource refusals (no value, no direction).
 func TestQuantizeDirectionAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 3))
 	modes := [...]RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	counts := map[Conditions]int{}
@@ -1759,6 +1791,7 @@ func TestQuantizeDirectionAgainstRationalOracle(t *testing.T) {
 // bracket it and no multiple of the target quantum lies strictly between,
 // including carries such as 9.995 to 10.00 and guarded subnormal targets.
 func TestQuantizeDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 4))
 	checked, inexact := 0, 0
 	guarded := func(mode RoundingMode) Context {
@@ -1847,6 +1880,7 @@ func quantizeCallResult(d Decimal, c Conditions, err error) string {
 // 1.200 with no condition, while the same p=3 context rounds 1.2345+0 to
 // its working precision, 1.23.
 func TestQuantizeTargetOverridesContextPrecision(t *testing.T) {
+	t.Parallel()
 	p10, err := NewContext(10, TiesToEven, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1883,6 +1917,7 @@ func TestQuantizeTargetOverridesContextPrecision(t *testing.T) {
 // TowardZero and TowardPositiveInfinity (Increased), always Inexact and
 // Rounded; Exact refuses with Inexact; 2.25 under TiesToEven is 2.2.
 func TestQuantizeOneDecimalTieGroundTruth(t *testing.T) {
+	t.Parallel()
 	neg := MustParse("-2.35")
 	for _, tc := range []struct {
 		mode RoundingMode
@@ -1917,6 +1952,7 @@ func TestQuantizeOneDecimalTieGroundTruth(t *testing.T) {
 // hand-derived results. RoundToIntegral's target 0 above Emax -1 is refused
 // the same way.
 func TestQuantizeGuardedTargetOutsideLattice(t *testing.T) {
+	t.Parallel()
 	ctx, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, Overflow|Underflow)
 	if err != nil {
 		t.Fatal(err)
@@ -1961,6 +1997,7 @@ func TestQuantizeGuardedTargetOutsideLattice(t *testing.T) {
 // unguarded context Quantize to the general target-rounding path in all
 // eight modes, including Exact refusal, traps and zero results.
 func TestInlineQuantizeMatchesLimbPath(t *testing.T) {
+	t.Parallel()
 	r := randv1.New(randv1.NewSource(20261002))
 	fast := 0
 	for range 200_000 {

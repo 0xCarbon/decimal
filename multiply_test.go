@@ -65,6 +65,7 @@ func limbView(limbs []uint32, inline bool) coefficientView {
 // first estimate short by at most one (the bound in pairDivStep's doc)
 // and a guard that both zero and one were observed.
 func TestPairDivStepAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	if want, _ := bits.Div64(^uint64(pairNorm), math.MaxUint64, pairNorm); want != pairReciprocal {
 		t.Fatalf("pairReciprocal = %#x, want %#x", uint64(pairReciprocal), want)
 	}
@@ -117,6 +118,7 @@ func TestPairDivStepAgainstBigInt(t *testing.T) {
 // math/big over each of its paths: a nonzero top word, a dividend below
 // 10^18·2^64 (one step) and the two-step middle.
 func TestPairDivideAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	base := new(big.Int).SetUint64(pairBase)
 	var paths [3]int
 	check := func(t2, t1, t0 uint64) {
@@ -173,6 +175,7 @@ func TestPairDivideAgainstBigInt(t *testing.T) {
 // A short out returns false from both kernels and from the dispatcher
 // exactly when the product does not fit.
 func TestPairedMultiplyMatchesScalarKernel(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(60, 3))
 	nines := func(n int) []uint32 {
 		s := make([]uint32, n)
@@ -258,6 +261,7 @@ func TestPairedMultiplyMatchesScalarKernel(t *testing.T) {
 // paired on amd64 only, and the public Mul equal to math/big on both sides
 // of each dispatch threshold.
 func TestFillMultiplySelection(t *testing.T) {
+	t.Parallel()
 	if pairedMultiplyKernel != (runtime.GOARCH == "amd64") {
 		t.Fatalf("pairedMultiplyKernel = %v on %s", pairedMultiplyKernel, runtime.GOARCH)
 	}
@@ -345,6 +349,7 @@ func BenchmarkMultiplyKernels(b *testing.B) {
 // streaming fallback) to fillMultiplyScalar and math/big across exact
 // boundary limb counts, odd/even lengths, rectangular shapes and all-nines.
 func TestPairedMultiplyKaratsubaTiers(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(20261206, 7))
 	makeLimbs := func(n int, allNines bool) []uint32 {
 		s := make([]uint32, n)

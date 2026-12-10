@@ -27,6 +27,7 @@ func oraclePow(x, y Decimal, prec uint) (lo, hi *big.Rat) {
 // TestPowDecimalMatchesOracleInEveryMode checks that every mode certifies
 // nontrivial values for noninteger PowDecimal.
 func TestPowDecimalMatchesOracleInEveryMode(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 4))
 	checked := 0
 	for i := range 400 {
@@ -57,6 +58,7 @@ func TestPowDecimalMatchesOracleInEveryMode(t *testing.T) {
 // TestPowDecimalExactCohortsAndTies covers rational power midpoints
 // and directions and the exact cohorts of noninteger powers.
 func TestPowDecimalExactCohortsAndTies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ x, y, want string }{
 		{"4", "0.5", "2"}, {"4.00", "0.5", "2"}, {"32", "0.2", "2"}, {"1024", "0.1", "2"},
 		{"0.25", "0.5", "0.5"}, {"100", "0.5", "1E+1"}, {"4", "1.5", "8"}, {"4", "-1.5", "0.125"},
@@ -134,6 +136,7 @@ func TestPowDecimalExactCohortsAndTies(t *testing.T) {
 
 // TestPowDecimalDomains covers domains and full exponent parity.
 func TestPowDecimalDomains(t *testing.T) {
+	t.Parallel()
 	half, _ := Parse("0.5")
 	for _, tc := range []struct {
 		x, y Decimal
@@ -166,6 +169,7 @@ func TestPowDecimalDomains(t *testing.T) {
 // TestPowDecimalCompactExtremes covers compact extreme-scale
 // evaluation: huge and tiny exponents, bases 1, −1, 10 and near one.
 func TestPowDecimalCompactExtremes(t *testing.T) {
+	t.Parallel()
 	huge := New(1, 2147483647)
 	tiny := New(1, -2147483648)
 	near, _ := Parse("1.0000001")
@@ -210,6 +214,7 @@ func TestPowDecimalCompactExtremes(t *testing.T) {
 // TestPowDecimalMatchesPowOnInt32 covers the adaptive public forms on
 // the integer subdomain: value, cohort, conditions and refusals equal Pow.
 func TestPowDecimalMatchesPowOnInt32(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(66, 5))
 	ctxs := []Context{{}, mustContext(t, 5, TiesToEven), mustContext(t, 3, Exact), mustContext(t, 12, TowardPositiveInfinity), Decimal32Context()}
 	for i := range 2000 {
@@ -247,6 +252,7 @@ func sameErrorIdentity(want, got error) bool {
 // admission, and a noninteger power whose shortest exponent exceeds
 // MaxInt32 keeps only the coefficient zeros it needs.
 func TestAdaptiveExactShortcutsFinalize(t *testing.T) {
+	t.Parallel()
 	below, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -10, Emax: -1}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -310,6 +316,7 @@ func TestPowDecimalDigitCapAndCohortRefusals(t *testing.T) {
 // cohort product is a stored exponent: y = 2^31 at a base exponent of −1
 // gives y·e = MinInt32, in every spelling of y and for a zero base.
 func TestPowDecimalMinInt32Cohort(t *testing.T) {
+	t.Parallel()
 	const want = "1E-2147483648"
 	for _, y := range []string{"2147483648", "2147483648.000", "2.147483648E+9"} {
 		exponent := MustParse(y)

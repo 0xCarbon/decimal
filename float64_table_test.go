@@ -12,6 +12,7 @@ import (
 // 2^128), 5^q lies in [M, M + 1)·2^s with s = float64PowerExponent(q),
 // equality exactly where float64PowerExact holds, and M + 1 never wraps.
 func TestFloat64PowersTable(t *testing.T) {
+	t.Parallel()
 	five := big.NewInt(5)
 	for q := int64(float64TableMin); q <= float64TableMax; q++ {
 		entry := float64Powers[q-float64TableMin]

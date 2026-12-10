@@ -130,6 +130,7 @@ func TestMulOneWordBoundaries(t *testing.T) {
 }
 
 func TestArithmeticPublicSignatureShapes(t *testing.T) {
+	t.Parallel()
 	var add func(Decimal, Decimal) (Decimal, error) = Decimal.Add
 	var sub func(Decimal, Decimal) (Decimal, error) = Decimal.Sub
 	var mul func(Decimal, Decimal) (Decimal, error) = Decimal.Mul
@@ -142,6 +143,7 @@ func TestArithmeticPublicSignatureShapes(t *testing.T) {
 }
 
 func TestOperationErrorZeroValueTotal(t *testing.T) {
+	t.Parallel()
 	var zero Error
 	if got := zero.Error(); got != "decimal: error" {
 		t.Fatalf("zero-value Error() = %q", got)
@@ -156,6 +158,7 @@ func TestOperationErrorZeroValueTotal(t *testing.T) {
 }
 
 func TestArithmeticBareZeroBudgetParity(t *testing.T) {
+	t.Parallel()
 	a, b := MustParse("12.30"), MustParse("-2.5")
 	for _, tc := range []struct {
 		name    string
@@ -181,6 +184,7 @@ func TestArithmeticBareZeroBudgetParity(t *testing.T) {
 // identity and preferred cohort, including slow carriers whose inline words
 // cannot supply the value.
 func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
+	t.Parallel()
 	var refusals, admitted, slow int
 	for _, literals := range [][2]string{
 		{"0E+3", "0E-2"}, {"0E+19", "-12E-2"}, {"12E+1", "0"},
@@ -281,6 +285,7 @@ func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
 }
 
 func TestArithmeticCancellationPrecharge(t *testing.T) {
+	t.Parallel()
 	x := MustParse(strings.Repeat("9", 10_000) + "E-5000")
 	got, _, err := x.SubWithContext(x, Context{}.WithBudget(Budget{MaxWork: 1}))
 	var oe *Error
@@ -290,6 +295,7 @@ func TestArithmeticCancellationPrecharge(t *testing.T) {
 }
 
 func TestArithmeticSubMulResourceIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, op string
 		call     func() (Decimal, error)
@@ -314,6 +320,7 @@ func TestArithmeticSubMulResourceIdentity(t *testing.T) {
 }
 
 func TestArithmeticExactPreferredCohorts(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		left, right string
@@ -341,6 +348,7 @@ func TestArithmeticExactPreferredCohorts(t *testing.T) {
 }
 
 func TestArithmeticBudgetPaths(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		call      func(Budget) (Decimal, error)
@@ -414,6 +422,7 @@ func TestArithmeticBudgetPaths(t *testing.T) {
 }
 
 func TestArithmeticRangeIdentityAndZero(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		a, b Decimal
@@ -459,6 +468,7 @@ func TestArithmeticRangeIdentityAndZero(t *testing.T) {
 }
 
 func TestArithmeticLogicalResultQuotaOnReuse(t *testing.T) {
+	t.Parallel()
 	x := MustParse(strings.Repeat("7", 1000))
 	if _, _, err := x.AddWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 999})); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("999-digit cap on reusable x: %v", err)
@@ -470,6 +480,7 @@ func TestArithmeticLogicalResultQuotaOnReuse(t *testing.T) {
 }
 
 func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
+	t.Parallel()
 	// On 386 this is a synthetic plan just beyond the maximum addressable
 	// uint32 slice byte count; no allocation is attempted. On 64-bit the
 	// corresponding digit count exceeds uint64 and cannot be represented.
@@ -502,6 +513,7 @@ func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
 }
 
 func TestArithmeticSharedSlowOperandsConcurrent(t *testing.T) {
+	t.Parallel()
 	a := MustParse(strings.Repeat("9", 80) + "E-40")
 	b := MustParse(strings.Repeat("1234567890", 6) + "E-20")
 	if a.slow == nil || b.slow == nil {
@@ -577,6 +589,7 @@ func TestArithmeticInlineAllocation(t *testing.T) {
 }
 
 func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
+	t.Parallel()
 	wide := strings.Repeat("9", 1000)
 	for _, tc := range []struct {
 		name, left, right string
@@ -631,6 +644,7 @@ func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
 }
 
 func TestArithmeticSameSignDigitBudgetBigIntOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923017))
 	for i := range 360 {
 		coefficient := func() string {
@@ -708,6 +722,7 @@ func assertCarryRefusal(t testing.TB, got Decimal, err error, op string) {
 }
 
 func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, digits, operation string
 		carry                   bool
@@ -759,6 +774,7 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 }
 
 func TestArithmeticCarryAdmissionCallLocal(t *testing.T) {
+	t.Parallel()
 	for round := range 20 {
 		for _, tc := range []struct {
 			name  string
@@ -793,6 +809,7 @@ func TestArithmeticCarryAdmissionCallLocal(t *testing.T) {
 }
 
 func TestArithmeticCarryPlanBareUnlimitedLooseTight(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, left, right, leftCoefficient, operation string
 		carry                                         bool
@@ -888,6 +905,7 @@ func TestArithmeticCarryRefusalPreallocationAndOwnership(t *testing.T) {
 }
 
 func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		budget Budget
@@ -931,6 +949,7 @@ func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
 }
 
 func TestArithmeticTightCarryWidthBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{19, 38, 39, 1000} {
 		digits := strings.Repeat("4", width)
 		a, b := MustParse(digits+"E-3"), MustParse(digits+"E-3")
@@ -1001,6 +1020,7 @@ func TestArithmeticTightCarryWidthBoundaries(t *testing.T) {
 }
 
 func TestArithmeticCarryRefusalOperationIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, right, operation string
 		call                   func(Decimal, Decimal, Budget) (Decimal, error)
@@ -1016,6 +1036,7 @@ func TestArithmeticCarryRefusalOperationIdentity(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarrySparseExtremeGap(t *testing.T) {
+	t.Parallel()
 	const highExponent int32 = 1<<31 - 1
 	const lowExponent int32 = -1 << 31
 	high := New(9, highExponent)
@@ -1031,6 +1052,7 @@ func TestArithmeticGroupedCarrySparseExtremeGap(t *testing.T) {
 // virtual base-10^9 Add/Sub writer. The independent oracle constructs
 // signed integer coefficients and applies the exponent shifts with math/big.
 func TestArithmeticVirtualLimbAlignment(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, ac, bc string
 		ae, be       int32
@@ -1090,6 +1112,7 @@ func mulChargeDigits(n int) string {
 }
 
 func TestMulWorkChargeCheckedBoundary(t *testing.T) {
+	t.Parallel()
 	const twoTo32 = uint64(1) << 32
 	for _, tc := range []struct {
 		name string
@@ -1130,6 +1153,7 @@ func TestMulTileChargeRefusalAllocation(t *testing.T) {
 }
 
 func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		left, right   int
@@ -1186,6 +1210,7 @@ func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarryTopWidthBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{8, 9, 17, 18, 38, 39} {
 		for _, tc := range []struct {
 			name, left, right string
@@ -1234,6 +1259,7 @@ func TestArithmeticGroupedCarryTopWidthBoundaries(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarryConcurrentSharedReaders(t *testing.T) {
+	t.Parallel()
 	leftText, rightText := strings.Repeat("4", 1000), strings.Repeat("5", 1000)
 	left, right := MustParse(leftText), MustParse(rightText)
 	negativeRight := MustParse("-" + rightText)
@@ -1287,6 +1313,7 @@ func assertOracleParts(t testing.TB, got Decimal, want *big.Int, exponent int32)
 }
 
 func TestArithmeticIndependentBigIntOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923))
 	for i := range 360 {
 		coeff := func() string {
@@ -1349,6 +1376,7 @@ func TestArithmeticIndependentBigIntOracle(t *testing.T) {
 }
 
 func TestArithmeticInlineBoundaryAndLimbCarries(t *testing.T) {
+	t.Parallel()
 	max128 := MustParse("340282366920938463463374607431768211455")
 	got, err := max128.Add(One())
 	if err != nil {
@@ -1507,6 +1535,7 @@ func BenchmarkCarryGroupSubPreflight(b *testing.B) {
 // at exponent −2 with no conditions, and random bare Add equals the
 // math/big sum at min(ex, ey), with Context{} Add identical.
 func TestAddExactAtPreferredScale(t *testing.T) {
+	t.Parallel()
 	x, zero := MustParse("1.10"), MustParse("0")
 	bare, err := x.Add(zero)
 	if err != nil || bare.String() != "1.10" || bare.exponent() != -2 {
@@ -1542,6 +1571,7 @@ func TestAddExactAtPreferredScale(t *testing.T) {
 // the operation on the literal. Context results equal the same call on
 // freshly parsed, unaliased operands.
 func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
+	t.Parallel()
 	ctx := Decimal128Context()
 	for _, literal := range []string{strings.Repeat("9", 80) + "E-40", "1234.50"} {
 		x := MustParse(literal)
@@ -1622,6 +1652,7 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 // and growth under a caller budget is a checked InsufficientStorage refusal
 // one digit below the 4000-digit result, admitted at 4000.
 func TestDefaultRegimeIsExactUntilLimits(t *testing.T) {
+	t.Parallel()
 	nines := strings.Repeat("9", 2000)
 	x := MustParse(nines)
 	got, err := x.Mul(x)
@@ -1680,6 +1711,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 // included) or its refusal. A vacuity guard requires refusals, carries
 // and every path.
 func TestAddSubStagesMatchAddKernel(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(53, 66))
 	seen := map[string]int{}
 	for range 30000 {
@@ -1732,6 +1764,7 @@ func TestAddSubStagesMatchAddKernel(t *testing.T) {
 // fails the test. Each overflowing pair has an in-domain neighbour one exponent
 // step back that multiplies exactly to the math/big product at the int32 edge.
 func TestMulIdealExponentOverflowIsExactOrError(t *testing.T) {
+	t.Parallel()
 	coefficients := []string{"1", "10", "7", "18446744073709551615", "100000000000000000000", strings.Repeat("9", 100), "1" + strings.Repeat("0", 90)}
 	var refused, exact int
 	for _, ca := range coefficients {
@@ -1940,6 +1973,7 @@ func dispatchBase(r *rand.Rand) int32 {
 // rounding mode at exact ties. Vacuity guards require the inline paths to
 // serve a substantial share of the cases and to decline others.
 func TestExactDispatchMatchesGeneralPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261030))
 	ten := big.NewInt(10)
 	pow10 := func(k int64) *big.Int { return new(big.Int).Exp(ten, big.NewInt(k), nil) }

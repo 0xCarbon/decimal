@@ -196,6 +196,7 @@ func sqrtDecimal(c *big.Int, e int64) Decimal {
 // direction bit agrees with sign(result² − v), and the directed pair
 // encloses the root on its p-digit grid.
 func TestSqrtAgainstBigOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 3))
 	cases := 6000
 	if testing.Short() {
@@ -253,6 +254,7 @@ func boolInt(b bool) int {
 // tie in the direction of the perturbation. √1.5625 at p = 2 is 1.2 under
 // TiesToEven and TiesTowardZero and 1.3 under TiesAwayFromZero.
 func TestSqrtTieCorpus(t *testing.T) {
+	t.Parallel()
 	v := MustParse("1.5625")
 	for _, tc := range []struct {
 		mode RoundingMode
@@ -302,6 +304,7 @@ func TestSqrtTieCorpus(t *testing.T) {
 // permits: √(10000000000) at p = 3 is 1.00E+5 with Rounded. Bare Sqrt publishes
 // every exact root at ⌊e/2⌋, over random squares against big.Int.Sqrt.
 func TestSqrtExactRoots(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in, want   string
 		p          uint32
@@ -400,6 +403,7 @@ func TestSqrtExactRoots(t *testing.T) {
 // every form and mode, even Exact and Context{}, while any zero, negative
 // included, is an unsigned zero at ⌊e/2⌋ with no Conditions.
 func TestSqrtNegativeAndZero(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"-1", "-4", "-0.25", "-1E-999999", "-" + strings.Repeat("9", 200)} {
 		v := MustParse(in)
 		check := func(op string, got Decimal, conditions Conditions, err error) {
@@ -446,6 +450,7 @@ func TestSqrtNegativeAndZero(t *testing.T) {
 // are those of GDA's fixed half-even squareroot (the digits of √2 and
 // √10 are hand-checked, and ties are pinned against the oracle).
 func TestSqrtDefaultModeCoincidesWithGDA(t *testing.T) {
+	t.Parallel()
 	var zero RoundingMode
 	if zero != TiesToEven || Decimal128Context().Rounding() != TiesToEven {
 		t.Fatal("the zero rounding mode is not TiesToEven")
@@ -475,6 +480,7 @@ func TestSqrtDefaultModeCoincidesWithGDA(t *testing.T) {
 // Inexact, errors.Is ErrInexact) naming SqrtWithContext, under each
 // form's own Op, including for a long operand and an odd exponent.
 func TestSqrtBareRefusesNonExactRoot(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"2", "0.5", "1E+1", "4E-1", "1.5625E-1", "99", strings.Repeat("7", 301)} {
 		v := MustParse(in)
 		check := func(op string, got Decimal, conditions Conditions, err error) {
@@ -501,6 +507,7 @@ func TestSqrtBareRefusesNonExactRoot(t *testing.T) {
 // Conditions and the Inexact refusal whatever the traps, while an exact root
 // succeeds, including the zero-only discard that reports Rounded.
 func TestSqrtExactModeRefusal(t *testing.T) {
+	t.Parallel()
 	traps, err := NewContext(5, Exact, nil, Rounded|Inexact|Subnormal)
 	if err != nil {
 		t.Fatal(err)
@@ -539,6 +546,7 @@ func (c Context) withPrecision(p uint32) Context {
 // the overflow; traps select from the emitted set. Random guarded cases
 // match the oracle in every mode.
 func TestSqrtGuards(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -3, Emax: 3}
 	mk := func(mode RoundingMode, traps Conditions) Context {
 		ctx, err := NewContext(3, mode, guards, traps)
@@ -617,6 +625,7 @@ func TestSqrtGuards(t *testing.T) {
 // with X = N + δ, N = r² + r and δ below, at and above 1/4, the class is
 // below, half and above, and δ = 0 with N = r² is exact.
 func TestSqrtKernelClass(t *testing.T) {
+	t.Parallel()
 	var stack [sqrtStackLimbs]uint32
 	run := func(c *big.Int, k int64) ([]uint32, divHalf) {
 		d := sqrtDecimal(c, 0)
@@ -707,6 +716,7 @@ func limbsString(r []uint32) string {
 // ties), and context roots at precisions of hundreds of digits, all
 // against the oracle.
 func TestSqrtLongCoefficients(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 8))
 	count := 120
 	if testing.Short() {
@@ -752,6 +762,7 @@ func TestSqrtLongCoefficients(t *testing.T) {
 // coefficient per result digit, so N has 2p+1 or 2p+2 digits), checked
 // with big.Int.Sqrt; under guards t′ is raised to Etiny and no further.
 func TestSqrtContextTargetDigits(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 11))
 	raised := 0
 	for range 3000 {
@@ -789,6 +800,7 @@ func TestSqrtContextTargetDigits(t *testing.T) {
 // Exact refuses it, and a tie is broken upward in every tie mode.
 // √4000001 at p = 1 is 2E+3 with Inexact, not a zero-only Rounded.
 func TestSqrtDeepStickyDigits(t *testing.T) {
+	t.Parallel()
 	got, conditions, err := MustParse("4000001").SqrtWithContext(mustContext(t, 1, TiesToEven))
 	if err != nil || got.String() != "2E+3" || conditions != Inexact|Rounded|Decreased {
 		t.Fatalf("√4000001 p=1: %v %v %v", got, conditions, err)
@@ -957,6 +969,7 @@ func TestSqrtBudget(t *testing.T) {
 // 15·2^j), the kernel's counted work never exceeds the precharge B and
 // its Newton iterations never exceed the planned max(1, ⌈log2(R/15)⌉)+3.
 func TestSqrtCountedWorkWithinTariff(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 10))
 	sizes := []int{1, 2, 3, 9, 10, 14, 15, 16, 17, 18, 28, 29, 30, 31, 58, 59, 60, 61, 118, 119, 120, 121, 238, 239, 240, 241, 400}
 	checks := 0
@@ -1050,6 +1063,7 @@ func TestSqrtCountedWorkWithinTariff(t *testing.T) {
 // the Newton iterations and the smallest admitting work cap of a context
 // root do not depend on the operand's exponent, from 0 to ±2·10⁹.
 func TestSqrtWorkIndependentOfExponent(t *testing.T) {
+	t.Parallel()
 	ctx := mustContext(t, 34, TiesToEven)
 	for _, coefficient := range []string{"2", "123456789012345678901234567890", strings.Repeat("4", 500)} {
 		var first sqrtCount
@@ -1115,6 +1129,7 @@ func TestSqrtAllocations(t *testing.T) {
 // random operands, all nines, perfect squares and their neighbors (whose
 // roots sit just below an integer, the case that needs a third step).
 func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x5152, 8))
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)
@@ -1182,6 +1197,7 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 // and 2m at most the root's limbs less two, Newton's iteration reaches the
 // root and confirms it in at most three steps.
 func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x5152, 9))
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)

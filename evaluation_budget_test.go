@@ -32,6 +32,7 @@ func evaluationObjectOracle(n uint64) uint64 {
 // TestEvaluationPhaseAdmission checks the admission boundaries of the
 // evaluation phases.
 func TestEvaluationPhaseAdmission(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ a, h uint64 }{{0, 0}, {7, 0}, {4, 96}, {100, 8192}} {
 		q := 1 + tc.a + tc.h
 		m := newEvaluationMeter(Budget{MaxWork: q})
@@ -58,6 +59,7 @@ func TestEvaluationPhaseAdmission(t *testing.T) {
 
 // TestEvaluationUnlimitedAndDigits covers zero axes, stored digits, and no lifetime counter.
 func TestEvaluationUnlimitedAndDigits(t *testing.T) {
+	t.Parallel()
 	m := newEvaluationMeter(Budget{})
 	for range 3 {
 		if s := m.phase(math.MaxUint64, math.MaxUint64); s.code != 0 {
@@ -89,6 +91,7 @@ func TestEvaluationUnlimitedAndDigits(t *testing.T) {
 
 // TestEvaluationObjectAdmission covers preallocation, ownership release and physical aggregation.
 func TestEvaluationObjectAdmission(t *testing.T) {
+	t.Parallel()
 	for _, n := range []uint64{0, 1, 16, 17, 4097, 32768, 32769} {
 		q := 1 + n + evaluationObjectOracle(n)
 		m := newEvaluationMeter(Budget{MaxWork: q})
@@ -182,6 +185,7 @@ func TestEvaluationCumulativeAllocation(t *testing.T) {
 // with a Budget parameter is the budgeted form of an operation the comment
 // names, so the family list cannot fall behind the API.
 func TestEvaluationBudgetDocNamesEveryBudgetedFunction(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

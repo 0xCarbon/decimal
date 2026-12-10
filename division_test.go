@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -250,6 +251,7 @@ var allDivModes = []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, T
 // across the inline and slow bands, targets from -80 to +20 and the
 // Rounded-iff-inexact-or-above-ideal rule.
 func TestDivToExponentAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260925, 43))
 	for i := range 6000 {
 		x, y := randomDivOperand(rng, 70), randomDivisor(rng, 45)
@@ -272,6 +274,7 @@ func TestDivToExponentAgainstRationalOracle(t *testing.T) {
 // TestDivWithContextAgainstRationalOracle covers instructed division under a finite unguarded precision: one rounding at p digits,
 // exact quotients stripped toward the ideal exponent.
 func TestDivWithContextAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260925, 44))
 	for range 6000 {
 		x, y := randomDivOperand(rng, 70), randomDivisor(rng, 45)
@@ -293,6 +296,7 @@ func TestDivWithContextAgainstRationalOracle(t *testing.T) {
 // quotients return the exact value at the exponent closest to the ideal;
 // every other quotient returns the Inexact refusal with a remedy.
 func TestDivExactAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260925, 45))
 	for range 6000 {
 		x, y := randomDivOperand(rng, 60), randomDivisor(rng, 30)
@@ -315,6 +319,7 @@ func TestDivExactAgainstRationalOracle(t *testing.T) {
 // TestDivNamedVectors pins named vectors: 38-digit ties and the AVG shape, the Rounded table, signs, zero cohorts, zero divisors
 // and the int32 exponent rows.
 func TestDivNamedVectors(t *testing.T) {
+	t.Parallel()
 	d := MustParse[string]
 	for _, tc := range []struct {
 		x, y   string
@@ -415,6 +420,7 @@ func TestDivNamedVectors(t *testing.T) {
 // TestDivideLimbsAgainstBigInt pins the Algorithm D kernel (quotient and
 // remainder) against math/big over random multi-limb operands.
 func TestDivideLimbsAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(7, 8))
 	toBig := func(limbs []uint32) *big.Int {
 		v := new(big.Int)
@@ -535,6 +541,7 @@ func oracleGuarded(q *big.Rat, ideal, p int64, emin, emax int64, mode RoundingMo
 // substitution, the Etiny quantum with Subnormal and
 // Underflow, and exact quotients outside the lattice rounding ordinarily.
 func TestDivGuardedContextAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260925, 46))
 	for range 6000 {
 		x, y := randomDivOperand(rng, 40), randomDivisor(rng, 30)
@@ -557,6 +564,7 @@ func TestDivGuardedContextAgainstRationalOracle(t *testing.T) {
 // condition returns the finite result with the untrapped conditions, and
 // an Exact refusal is Inexact regardless of the trap selection.
 func TestDivTrapsRetainFiniteResult(t *testing.T) {
+	t.Parallel()
 	ctx, _ := NewContext(5, TiesToEven, nil, Inexact)
 	got, cond, err := One().DivWithContext(MustParse("3"), ctx)
 	var ce *Error
@@ -587,6 +595,7 @@ func mustContext(t *testing.T, p uint32, mode RoundingMode) Context {
 // over a size sweep and hand-picked witnesses, the kernel's counted limb operations and digit
 // reads never exceed the precharge B.
 func TestDivTariffBoundsCountedWork(t *testing.T) {
+	t.Parallel()
 	type witness struct {
 		x, y Decimal
 		t    int64
@@ -627,6 +636,7 @@ func TestDivTariffBoundsCountedWork(t *testing.T) {
 // TestDivBudgetBoundaries covers the Div budget twins: the precharge B and
 // the final digit count N admit at equality and refuse one below.
 func TestDivBudgetBoundaries(t *testing.T) {
+	t.Parallel()
 	x, y := MustParse("123456789012345678901234567890"), MustParse("7")
 	s := newDivSource(x, y)
 	p := s.plan(-10)
@@ -687,6 +697,7 @@ func TestDivStackCasesDoNotAllocate(t *testing.T) {
 // precision wide enough to hold them, never padded or stripped past the
 // ideal exponent.
 func TestDivExactAtIdealExponent(t *testing.T) {
+	t.Parallel()
 	wide := mustContext(t, 10, TiesToEven)
 	for _, tc := range []struct {
 		x, y, want string
@@ -714,6 +725,7 @@ func TestDivExactAtIdealExponent(t *testing.T) {
 // which error distinctly: every Div form returns
 // no value, zero conditions and a distinct typed identity.
 func TestDivZeroDivisorIdentities(t *testing.T) {
+	t.Parallel()
 	ctx := mustContext(t, 5, TiesToEven)
 	for _, dividend := range []Decimal{MustParse("-7.5"), Zero(), MustParse("0E-9")} {
 		code, condition := ErrDivisionByZero, DivisionByZero
@@ -752,6 +764,7 @@ func TestDivZeroDivisorIdentities(t *testing.T) {
 // rounding-refused (Inexact) class whose remedy names DivWithContext and
 // DivToExponent.
 func TestDivNonTerminatingRequiresInstruction(t *testing.T) {
+	t.Parallel()
 	check := func(op string, got Decimal, cond Conditions, err error) {
 		t.Helper()
 		var ce *Error
@@ -774,6 +787,7 @@ func TestDivNonTerminatingRequiresInstruction(t *testing.T) {
 // target rounds the exact rational once (1251/1000 to one place is 1.3,
 // where rounding to three digits first would give 1.2).
 func TestDivInstructedRoundsOnce(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode      RoundingMode
 		want      string
@@ -819,6 +833,7 @@ func divChargedExponent(s *divSource, ctx *Context, target *int64) int64 {
 // the complete charge W = B + 2N + 1 admit at equality and refuse one
 // below, as does the final digit quota N.
 func TestDivBudgetBoundariesEveryPath(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260925, 48))
 	paths := map[string]int{}
 	type call func(Budget) (Decimal, error)
@@ -953,6 +968,7 @@ func TestDivToExponentRefusesHugeGapBeforeAllocating(t *testing.T) {
 // = 3, N = 1, W = 6), and a guarded context plans at Etiny (1E−100/3 at p=5,
 // Emin=−10: tiny, B = 2, N = 1, W = 5).
 func TestDivTariffMatchesWitnesses(t *testing.T) {
+	t.Parallel()
 	x, y := MustParse("1234567890"), MustParse("10000000000000000000")
 	if _, _, err := x.DivToExponentWithBudget(y, 5, TiesToEven, Budget{MaxWork: 5}); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("tiny k<0 below W: %v", err)
@@ -975,6 +991,7 @@ func TestDivTariffMatchesWitnesses(t *testing.T) {
 // explicit target, a positive digit quota below the quotient's known
 // minimum length refuses before the Exact refusal.
 func TestDivDigitQuotaPrecedesExactRefusal(t *testing.T) {
+	t.Parallel()
 	_, _, err := One().DivToExponentWithBudget(MustParse("3"), -50, Exact, Budget{MaxDigits: 49})
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("quota 49: %v, want ErrInsufficientStorage", err)
@@ -995,6 +1012,7 @@ func TestDivDigitQuotaPrecedesExactRefusal(t *testing.T) {
 // zero-only discards (Rounded, no direction), Exact refusals and resource
 // refusals (no value, no direction).
 func TestDivDirectionAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 5))
 	counts := map[Conditions]int{}
 	for i := range 12_000 {
@@ -1099,6 +1117,7 @@ func TestDivDirectionAgainstRationalOracle(t *testing.T) {
 // quotient and no representable value lies strictly between, including a
 // carry into a new decade (19.99/2 = 9.995 to 10.0 at p=3).
 func TestDivDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0xdec045, 6))
 	checked, inexact := 0, 0
 	type sample struct {
@@ -1179,6 +1198,7 @@ func TestDivDirectedEnclosure(t *testing.T) {
 // reports Decreased for a positive and Increased for a negative quotient,
 // with Overflow exactly on substitution; Exact refuses with no direction.
 func TestDivWithContextOverflowDirectionVectors(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -2, Emax: 2}
 	for _, tc := range []struct {
 		dividend, divisor string
@@ -1243,6 +1263,7 @@ func TestDivWithContextOverflowDirectionVectors(t *testing.T) {
 // count, including next to the int64 limit. An exact short R′ (the
 // exact-first rule) publishes at t′ unchanged.
 func TestFinishContextRefusesNegativeDrop(t *testing.T) {
+	t.Parallel()
 	ctx, err := NewContext(5, TiesToEven, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1272,6 +1293,7 @@ func TestFinishContextRefusesNegativeDrop(t *testing.T) {
 // with ErrDivisionByZero (nonzero dividend) or ErrDivisionUndefined (0/0),
 // never a trap-dependent outcome.
 func TestDivByZeroErrorsUnderEveryContextAndTrap(t *testing.T) {
+	t.Parallel()
 	bases := []Context{{}}
 	for mode := TiesToEven; mode <= Exact; mode++ {
 		bases = append(bases, mustContext(t, 5, mode))
@@ -1327,6 +1349,7 @@ func TestDivByZeroErrorsUnderEveryContextAndTrap(t *testing.T) {
 // scale reduction); and 1/3, which no finite scale represents, is refused
 // with Inexact instead of being rounded to an ambient scale.
 func TestDivisionHasNoAmbientEngineScale(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		a, b, op, want string
 		exponent       int32
@@ -1359,6 +1382,7 @@ func TestDivisionHasNoAmbientEngineScale(t *testing.T) {
 // rounding 9.9 to one significant digit yields 1E+1, not coefficient 1
 // at the old exponent. Negative direction is reversed independently.
 func TestDivContextCarryBoundary(t *testing.T) {
+	t.Parallel()
 	for _, sign := range []int64{-1, 1} {
 		ctx := mustContext(t, 1, TiesToEven)
 		got, c, err := New(99*sign, 0).DivWithContext(New(10, 0), ctx)
@@ -1378,69 +1402,75 @@ func TestDivContextCarryBoundary(t *testing.T) {
 // cohorts, conditions and errors, and a failed probe plus the fallback
 // stays within the precharge B.
 func TestDivExactProbeMatchesGeneral(t *testing.T) {
-	var exact, fallback, guarded int
+	t.Parallel()
+	var exact, fallback, guarded atomic.Int64
+	t.Cleanup(func() {
+		if exact.Load() < 100 || fallback.Load() < 100 || guarded.Load() < 100 {
+			t.Fatalf("vacuous probe coverage: exact%d fallback%d guarded%d", exact.Load(), fallback.Load(), guarded.Load())
+		}
+	})
 	for _, text := range []string{"2", "3", "5", "7", "11", "13", "17", "1.25", "1024", "0.0002", "9999999999999999997"} {
-		for _, neg := range []bool{false, true} {
-			x, y := New(7, -2), MustParse(text)
-			if neg {
-				x = x.Neg()
-			}
-			for _, precision := range []uint32{256, 4096} {
-				for _, guards := range []*ExponentGuards{nil, {Emin: -2, Emax: 2}} {
-					for mode := TiesToEven; mode <= Exact; mode++ {
-						ctx := contextTestContext(t, precision, mode, guards, 0)
-						s := newDivSource(x, y)
-						target, etiny := divContextTarget(s.dx, s.dy, s.ideal, ctx)
-						plan := s.plan(target)
-						trial, tt, eligible := s.exactProbe(plan, target)
-						if !eligible {
-							continue
-						}
-						count := &divCount{}
-						got, c, err := s.contextQuotient(plan, target, etiny, &ctx, plan.charge, limits{}, "Div", count, 0, true)
-						want, wc, we := s.contextQuotient(plan, target, etiny, &ctx, plan.charge, limits{}, "Div", nil, 0, false)
-						label := fmt.Sprintf("%s/%s p%d mode%d guards%v", x, y, precision, mode, guards)
-						if got.Exponent() != want.Exponent() || !got.Equal(want) || c != wc || fmt.Sprint(err) != fmt.Sprint(we) {
-							t.Fatalf("%s fast/general: %v %v %v / %v %v %v", label, got, c, err, want, wc, we)
-						}
-						if count.units > plan.charge {
-							t.Fatalf("%s counted work %d > original B %d", label, count.units, plan.charge)
-						}
-						q := new(big.Rat).Quo(divRat(t, x), divRat(t, y))
-						oracle := oracleContext(q, s.ideal, int64(precision), mode)
-						if guards != nil {
-							oracle = oracleGuarded(q, s.ideal, int64(precision), int64(guards.Emin), int64(guards.Emax), mode)
-							guarded++
-						}
-						checkDivOutcome(t, label, got, c, err, oracle, neg)
-						_, _, _, done := s.tryExactContext(trial, tt, etiny, &ctx, plan.charge, limits{}, "Div", nil, 0)
-						if done && err == nil {
-							exact++
-						} else if !done {
-							fallback++
-						}
-						// The work precharge B is checked first, even on Exact's
-						// nontermination refusal; a successful result still pays 2N+1.
-						_, _, lowErr := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: plan.charge - 1}))
-						if !errors.Is(lowErr, ErrInsufficientStorage) {
-							t.Fatalf("%s lost precharge: %v", label, lowErr)
-						}
-						if err == nil {
-							w := plan.charge + 2*got.CoefficientDigits() + 1
-							for _, cap := range []uint64{w - 1, w} {
-								_, _, e := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: cap}))
-								if cap == w && e != nil || cap < w && !errors.Is(e, ErrInsufficientStorage) {
-									t.Fatalf("%s cap%d/W%d: %v", label, cap, w, e)
+		t.Run(text, func(t *testing.T) {
+			t.Parallel()
+			for _, neg := range []bool{false, true} {
+				x, y := New(7, -2), MustParse(text)
+				if neg {
+					x = x.Neg()
+				}
+				for _, precision := range []uint32{256, 4096} {
+					for _, guards := range []*ExponentGuards{nil, {Emin: -2, Emax: 2}} {
+						for mode := TiesToEven; mode <= Exact; mode++ {
+							ctx := contextTestContext(t, precision, mode, guards, 0)
+							s := newDivSource(x, y)
+							target, etiny := divContextTarget(s.dx, s.dy, s.ideal, ctx)
+							plan := s.plan(target)
+							trial, tt, eligible := s.exactProbe(plan, target)
+							if !eligible {
+								continue
+							}
+							count := &divCount{}
+							got, c, err := s.contextQuotient(plan, target, etiny, &ctx, plan.charge, limits{}, "Div", count, 0, true)
+							want, wc, we := s.contextQuotient(plan, target, etiny, &ctx, plan.charge, limits{}, "Div", nil, 0, false)
+							label := fmt.Sprintf("%s/%s p%d mode%d guards%v", x, y, precision, mode, guards)
+							if got.Exponent() != want.Exponent() || !got.Equal(want) || c != wc || fmt.Sprint(err) != fmt.Sprint(we) {
+								t.Fatalf("%s fast/general: %v %v %v / %v %v %v", label, got, c, err, want, wc, we)
+							}
+							if count.units > plan.charge {
+								t.Fatalf("%s counted work %d > original B %d", label, count.units, plan.charge)
+							}
+							q := new(big.Rat).Quo(divRat(t, x), divRat(t, y))
+							oracle := oracleContext(q, s.ideal, int64(precision), mode)
+							if guards != nil {
+								oracle = oracleGuarded(q, s.ideal, int64(precision), int64(guards.Emin), int64(guards.Emax), mode)
+								guarded.Add(1)
+							}
+							checkDivOutcome(t, label, got, c, err, oracle, neg)
+							_, _, _, done := s.tryExactContext(trial, tt, etiny, &ctx, plan.charge, limits{}, "Div", nil, 0)
+							if done && err == nil {
+								exact.Add(1)
+							} else if !done {
+								fallback.Add(1)
+							}
+							// The work precharge B is checked first, even on Exact's
+							// nontermination refusal; a successful result still pays 2N+1.
+							_, _, lowErr := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: plan.charge - 1}))
+							if !errors.Is(lowErr, ErrInsufficientStorage) {
+								t.Fatalf("%s lost precharge: %v", label, lowErr)
+							}
+							if err == nil {
+								w := plan.charge + 2*got.CoefficientDigits() + 1
+								for _, cap := range []uint64{w - 1, w} {
+									_, _, e := x.DivWithContext(y, ctx.WithBudget(Budget{MaxWork: cap}))
+									if cap == w && e != nil || cap < w && !errors.Is(e, ErrInsufficientStorage) {
+										t.Fatalf("%s cap%d/W%d: %v", label, cap, w, e)
+									}
 								}
 							}
 						}
 					}
 				}
 			}
-		}
-	}
-	if exact < 100 || fallback < 100 || guarded < 100 {
-		t.Fatalf("vacuous probe coverage: exact%d fallback%d guarded%d", exact, fallback, guarded)
+		})
 	}
 }
 
@@ -1448,6 +1478,7 @@ func TestDivExactProbeMatchesGeneral(t *testing.T) {
 // checked target arithmetic. These synthetic live-byte limits refuse without
 // trying to allocate near the runtime limit.
 func TestDivProbePhysicalEnvelope(t *testing.T) {
+	t.Parallel()
 	x, y := One(), New(2, 0)
 	s := newDivSource(x, y)
 	ctx := contextTestContext(t, 1<<18, TiesToEven, nil, 0)
@@ -1493,6 +1524,7 @@ func TestDivProbePhysicalEnvelope(t *testing.T) {
 // general denominators and guarded results; the path without the probe owns
 // the semantics.
 func TestDivExactProbeRandomAndTraps(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(72, 1))
 	var compared, trapped int
 	for i := range 240 {
@@ -1652,7 +1684,11 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 		return true
 	}
 	var cases, servedExact, servedTo, servedContext, oracled int
-	for i := range 40000 {
+	nCases := 40000
+	if testing.Short() {
+		nCases = 4000
+	}
+	for i := range nCases {
 		var x, y Decimal
 		switch {
 		case i%50 == 0:
@@ -1771,6 +1807,7 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 // inlineDivExact across 2^0..2^63, 1-word and 2-word dividends, odd/even
 // factors, overflow to slow limbs and MinInt32 exponent boundaries.
 func TestInlineDivExactPowerOfTwoMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261206, 8))
 	var served, deferred int
 	for k := range uint(64) {

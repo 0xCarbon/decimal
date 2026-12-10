@@ -37,7 +37,7 @@ decimal rounding:
 go get github.com/0xCarbon/decimal
 ```
 
-Requires Go 1.27.1 or newer.
+Requires Go 1.27.5 or newer.
 
 ## Quick start
 

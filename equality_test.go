@@ -26,6 +26,7 @@ import (
 )
 
 func TestEqualityNumericCohortsAndOrder(t *testing.T) {
+	t.Parallel()
 	pairs := []struct {
 		a, b string
 		want int
@@ -59,6 +60,7 @@ func TestEqualityNumericCohortsAndOrder(t *testing.T) {
 }
 
 func TestCoefficientViewWordBoundariesAndTotalOrder(t *testing.T) {
+	t.Parallel()
 	values := []string{
 		"-340282366920938463463374607431768211456",
 		"-18446744073709551616",
@@ -121,6 +123,7 @@ func TestCoefficientViewWordBoundariesAndTotalOrder(t *testing.T) {
 }
 
 func TestReduceDomainBoundAndCohortText(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ input, want string }{
 		{"1.2300", "1.23"},
 		{"0.00", "0"},
@@ -145,6 +148,7 @@ func TestReduceDomainBoundAndCohortText(t *testing.T) {
 }
 
 func TestHasherCanonicalEncodingAndBands(t *testing.T) {
+	t.Parallel()
 	seed := maphash.MakeSeed()
 	for _, tc := range []struct {
 		literal  string
@@ -189,6 +193,7 @@ func TestHasherCanonicalEncodingAndBands(t *testing.T) {
 }
 
 func TestHasherLimbCountVarintBoundary(t *testing.T) {
+	t.Parallel()
 	seed := maphash.MakeSeed()
 	for _, tc := range []struct {
 		limbs    int
@@ -237,6 +242,7 @@ func TestHasherLimbCountVarintBoundary(t *testing.T) {
 }
 
 func TestCompareIndependentBoundedRatOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260922))
 	for i := range 500 {
 		ac := strconv.FormatUint(rng.Uint64()%1_000_000_000_000_000_000+1, 10)
@@ -253,6 +259,7 @@ func TestCompareIndependentBoundedRatOracle(t *testing.T) {
 }
 
 func TestCompareEqualAdjustedExponentAcrossLimbBoundary(t *testing.T) {
+	t.Parallel()
 	// Each pair has the same adjusted exponent. The 9/10 and 18/19 digit
 	// transitions force comparison between one and multiple base-10^9 limbs.
 	for _, tc := range []struct {
@@ -298,6 +305,7 @@ func TestCompareEqualAdjustedExponentAcrossLimbBoundary(t *testing.T) {
 }
 
 func TestSaturatedZeroLimbCount(t *testing.T) {
+	t.Parallel()
 	for _, exp := range []int32{math.MinInt32, math.MaxInt32} {
 		distance := uint64(int64(math.MaxInt32) - int64(exp))
 		if got := saturatedZeroLimbDigits(uint64(math.MaxInt), distance); got != distance {
@@ -313,6 +321,7 @@ func TestSaturatedZeroLimbCount(t *testing.T) {
 }
 
 func TestReduceAndHashIndependentMultiLimbOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923))
 	seed := maphash.MakeSeed()
 	for i := range 700 {
@@ -368,6 +377,7 @@ func TestReduceAndHashIndependentMultiLimbOracle(t *testing.T) {
 }
 
 func TestDecimalCannotBeBuiltinMapKey(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" || runtime.GOARCH == "wasm" {
 		t.Skip("compile-negative consumer subprocess runs on native targets")
 	}
@@ -542,6 +552,7 @@ func absInt(x int) int {
 // every power of two, over random limbs and across the full uint32 range
 // edges.
 func TestLimbDigitsMatchesDivisionLoop(t *testing.T) {
+	t.Parallel()
 	reference := func(limb uint32) uint32 {
 		n := uint32(1)
 		for limb >= 10 {
@@ -684,6 +695,7 @@ func cohortViolations(groups [][]Decimal, equal func(a, b Decimal) bool, compare
 // hashes identically, and distinct values stay distinct. The groups are
 // hand-derived numeric identities.
 func TestCohortMatrixEquality(t *testing.T) {
+	t.Parallel()
 	groups := cohortGroups(t)
 	pairs := 0
 	for _, g := range groups {
@@ -705,6 +717,7 @@ func TestCohortMatrixEquality(t *testing.T) {
 // Decimal) bool, Equal agrees with Decimal.Equal on hand cohort pairs, and
 // no Cmp, unseeded digest or Decimal.Hash alias exists.
 func TestHasherMethodSet(t *testing.T) {
+	t.Parallel()
 	var _ maphash.Hasher[Decimal] = Hasher{}
 	typ := reflect.TypeFor[Hasher]()
 	if typ.Kind() != reflect.Struct || typ.NumField() != 0 || typ.Size() != 0 {
@@ -752,6 +765,7 @@ func TestHasherMethodSet(t *testing.T) {
 // break a single leg (within-group Equal, Compare and hash, and the
 // cross-group distinctness leg), so every leg is proven necessary.
 func TestCohortMatrixNegativeControl(t *testing.T) {
+	t.Parallel()
 	groups := cohortGroups(t)
 	structural := func(a, b Decimal) bool { return reflect.DeepEqual(a, b) }
 	structuralCompare := func(a, b Decimal) int {
@@ -796,6 +810,7 @@ func TestCohortMatrixNegativeControl(t *testing.T) {
 // -1) and 0.00 to 0 at exponent 0, the hand-derived GDA reduce results, in
 // both storage bands, leaving the source cohort unchanged.
 func TestReduceExamples(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in, want string
 		exponent int32
@@ -914,6 +929,7 @@ func runMapKeysRecipe(entries map[string]int, values []textSeamValue) (err error
 // control keys the cohort 1.2300/1.23 and a 45-digit slow value by their
 // hand-derived reduced texts, equal to the public Reduce().Text(0).
 func TestTextKeyRefusesBeforeMapUse(t *testing.T) {
+	t.Parallel()
 	requireTextDelegation(t)
 	example, err := os.ReadFile("example_test.go")
 	if err != nil {
@@ -1016,6 +1032,7 @@ func uint128Big(w uint128) *big.Int {
 // two-word coefficients. Equal and Hasher must agree with the slow-band
 // carrier of the same value. Path counters guard against vacuous passes.
 func TestInlineReduceMatchesGeneralPath(t *testing.T) {
+	t.Parallel()
 	seed := maphash.MakeSeed()
 	digest := func(d Decimal) uint64 {
 		var h maphash.Hash
@@ -1135,6 +1152,7 @@ func wordLimbsReference(hi, lo uint64) ([5]uint32, int) {
 // 128-bit maximum) and random values of every bit length, with a vacuity
 // guard that the one-word and both two-word branches served.
 func TestWordLimbsMatchesReferenceAndBigOracle(t *testing.T) {
+	t.Parallel()
 	var cases [][2]uint64
 	for _, v := range []uint64{0, 1, 9, 10, 999_999_999, 1_000_000_000, 1_000_000_001,
 		999_999_999_999_999_999, 1_000_000_000_000_000_000, 9_999_999_999_999_999_999,
@@ -1248,6 +1266,7 @@ func hashReference(h *maphash.Hash, value Decimal) {
 // hash equally. The guard requires the batched path to serve two-word and
 // multi-chunk slow values.
 func TestHasherBatchedWritesMatchPerLimbReference(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261031))
 	seed := maphash.MakeSeed()
 	sum := func(f func(*maphash.Hash, Decimal), d Decimal) uint64 {
@@ -1333,6 +1352,7 @@ func TestHasherBatchedWritesMatchPerLimbReference(t *testing.T) {
 // exponent bands. A vacuity guard requires the fast path to serve a
 // substantial share of the pairs and the general path the rest.
 func TestCompareEqualMetaMatchesGeneralPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261031))
 	var fast, general int
 	const trials = 100_000
@@ -1372,6 +1392,7 @@ func TestCompareEqualMetaMatchesGeneralPath(t *testing.T) {
 // reduceEven's 0-zero and 1-zero one-word shortcuts, and inlineReduce's
 // tz>=4 gating to reduceGeneral and checks Hasher.Hash agreement.
 func TestReduceFastPathsMatchGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261207))
 	seed := maphash.MakeSeed()
 	var oddHit, zeroHit, evenNoZero, oneZeroOdd, oneZeroEven, shortTrailingZeros, longTrailingZeros, wideHit int

@@ -12,6 +12,7 @@ import (
 
 // TestSIMDEnvironment records the portable vector width and emulation.
 func TestSIMDEnvironment(t *testing.T) {
+	t.Parallel()
 	var x simd.Uint8s
 	if x.Len() != 16 && x.Len() != 32 && x.Len() != 64 {
 		t.Fatalf("unexpected portable SIMD width: %d byte lanes", x.Len())
@@ -23,6 +24,7 @@ func TestSIMDEnvironment(t *testing.T) {
 // emulation and length dispatch) with every byte value at every position
 // through the chunk loop and the SWAR remainder.
 func TestSIMDDigitKernel(t *testing.T) {
+	t.Parallel()
 	n := simd.BroadcastUint8s(0).Len()
 	for _, length := range []int{n, n + 1, 2*n - 1, 8 * n, 8*n + n + 3, 17 * n} {
 		data := []byte(strings.Repeat("7", length))

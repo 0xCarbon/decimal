@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package benchmarks holds the F1–F8 benchmark portfolio for
+// Package benchmarks holds the F1–F12 benchmark portfolio for
 // github.com/0xCarbon/decimal and its supplemental families (value
 // operations, display extras, the Catalogue and Conversion families, the
-// multiply family and others). It uses only the public API; every timed
-// variant first checks its results against an independent oracle
-// (math/big, strconv, encoding/json or the input text itself), so a fast but
-// wrong implementation fails before it is measured.
+// multiply family and others). Shared datasets, fixtures, math/big oracles
+// and decimal runners live in github.com/0xCarbon/decimal/benchmarks/workloads
+// so both this package and benchmarks/incumbents execute identical workloads.
 //
 // Inputs derive from the committed seed 20260918 and sub-benchmark names are
 // stable (Family/library/variant), so runs on two commits compare directly:

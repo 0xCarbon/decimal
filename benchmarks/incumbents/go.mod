@@ -1,6 +1,6 @@
 module github.com/0xCarbon/decimal/benchmarks/incumbents
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/0xCarbon/decimal v0.0.0

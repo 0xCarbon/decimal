@@ -20,6 +20,7 @@ var _ json.Marshaler = Decimal{}
 var _ json.Unmarshaler = (*Decimal)(nil)
 
 func TestInteropJSONMarshalRoundTripCohort(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input, digits, canonical string
 		exponent                 int32
@@ -57,6 +58,7 @@ func TestInteropJSONMarshalRoundTripCohort(t *testing.T) {
 }
 
 func TestInteropJSONFramingAndBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, raw, canonical, digits string
 		exponent                     int32
@@ -135,6 +137,7 @@ func checkJSONParseError(t *testing.T, raw []byte, budget Budget, op string, cod
 }
 
 func TestInteropJSONReceiverAtomicityAndPointerSlot(t *testing.T) {
+	t.Parallel()
 	previous := MustParse(strings.Repeat("9", 70) + ".00")
 	before := previous.slow
 	for _, tc := range []struct {
@@ -181,6 +184,7 @@ func TestInteropJSONReceiverAtomicityAndPointerSlot(t *testing.T) {
 }
 
 func TestJSONDecodeEnvelopeBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw, decoded, maxObject uint64
 		ok                      bool
@@ -197,6 +201,7 @@ func TestJSONDecodeEnvelopeBoundaries(t *testing.T) {
 }
 
 func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
+	t.Parallel()
 	atoms := []string{"0", "1", ".", "e", "-", "+", `\u0031`, `\uD800`, `\uD834\uDD1E`, `\n`, "é", `/`, `\/`}
 	count := 0
 	for _, a := range atoms {
@@ -246,6 +251,7 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 // TestJSONNullIntoPointerField decodes JSON null into a pointer
 // slot directly.
 func TestJSONNullIntoPointerField(t *testing.T) {
+	t.Parallel()
 	preloaded := MustParse(strings.Repeat("9", 70) + ".00")
 	holder := preloaded.slow
 	err := preloaded.UnmarshalJSON([]byte(`null`))
@@ -271,6 +277,7 @@ func TestJSONNullIntoPointerField(t *testing.T) {
 
 // TestInteropJSONQuotedInputAccepted accepts quoted JSON input.
 func TestInteropJSONQuotedInputAccepted(t *testing.T) {
+	t.Parallel()
 	var got Decimal
 	if err := got.UnmarshalJSON([]byte(`"2.50"`)); err != nil {
 		t.Fatal(err)
@@ -283,6 +290,7 @@ func TestInteropJSONQuotedInputAccepted(t *testing.T) {
 // TestInteropJSONQuotedLiberalBeforeParser applies the quoted-literal
 // syntax before the parser.
 func TestInteropJSONQuotedLiberalBeforeParser(t *testing.T) {
+	t.Parallel()
 	scaled, err := ParseJSONWithBudget([]byte(`"1.10"`), Budget{})
 	if err != nil || scaled.coefficientDigits() != "110" || scaled.exponent() != -2 {
 		t.Fatalf("quoted 1.10 scale changed: digits=%q exponent=%d error=%v", scaled.coefficientDigits(), scaled.exponent(), err)
@@ -301,6 +309,7 @@ func TestInteropJSONQuotedLiberalBeforeParser(t *testing.T) {
 // TestInteropJSONRawPrechargeAndDecodedDigitCap covers the raw-byte
 // precharge and the decoded digit cap.
 func TestInteropJSONRawPrechargeAndDecodedDigitCap(t *testing.T) {
+	t.Parallel()
 	raw := []byte(` "\u0031.10" `)
 	R := uint64(len(raw))
 	value, err := ParseJSONWithBudget(raw, Budget{MaxInputBytes: R - 1})
@@ -338,6 +347,7 @@ func TestInteropJSONRawPrechargeAndDecodedDigitCap(t *testing.T) {
 // to encoding/json on random strings over the number alphabet: a string is a
 // number token exactly when json.Valid accepts it and it starts like one.
 func TestJSONNumberAgainstEncodingJSON(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261005))
 	const alphabet = "-+0123456789.eE"
 	accepted := 0
@@ -376,6 +386,7 @@ func TestJSONNumberAgainstEncodingJSON(t *testing.T) {
 //   - after each receiver failure a preexisting slow-band Decimal keeps its
 //     holder, exponent, sign and text.
 func TestInteropJSONInboundCarriersAndReceiverOwnership(t *testing.T) {
+	t.Parallel()
 	syntax := []byte("\"\\u0031_0\"")
 	rangeToken := []byte("\"\\u0031e2147483648\"")
 	digits := []byte("\"\\u0031234\"")
@@ -565,6 +576,14 @@ func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFast
 // identity. Fast-path counts for bare and quoted tokens and for deferrals
 // must exceed floors, and the fast path allocates nothing.
 func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
+	for _, raw := range []string{"123456.78", `"123456.78"`, "-0.000", `"1.5e-3"`} {
+		b := []byte(raw)
+		var d Decimal
+		if n := testing.AllocsPerRun(100, func() { _ = d.UnmarshalJSON(b) }); n != 0 {
+			t.Errorf("UnmarshalJSON(%s) allocates %v", raw, n)
+		}
+	}
+	t.Parallel()
 	var pins jsonFastPins
 	alphabet := []byte("019.+-eE\"\\ u")
 	var exhaustive func(prefix []byte)
@@ -658,14 +677,6 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 			}
 		}
 	}
-
-	for _, raw := range []string{"123456.78", `"123456.78"`, "-0.000", `"1.5e-3"`} {
-		b := []byte(raw)
-		var d Decimal
-		if n := testing.AllocsPerRun(100, func() { _ = d.UnmarshalJSON(b) }); n != 0 {
-			t.Errorf("UnmarshalJSON(%s) allocates %v", raw, n)
-		}
-	}
 }
 
 // TestNullDecimalJSON checks that NullDecimal round-trips JSON
@@ -673,6 +684,7 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 // a populated value, invalid input leaves both fields unchanged, and a bare
 // Decimal still refuses null.
 func TestNullDecimalJSON(t *testing.T) {
+	t.Parallel()
 	type row struct {
 		Price NullDecimal `json:"price"`
 	}
@@ -709,6 +721,7 @@ func TestNullDecimalJSON(t *testing.T) {
 // (*Decimal).UnmarshalJSON and (*NullDecimal).UnmarshalJSON to their fallback
 // paths across bare, quoted, whitespace-framed, null and malformed inputs.
 func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261207))
 	tokens := [][]byte{
 		[]byte(`0`), []byte(`-0`), []byte(`-0.00`), []byte(`"0"`), []byte(`"-0.00"`),

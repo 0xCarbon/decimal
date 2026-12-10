@@ -203,6 +203,7 @@ func mustDecimalFromRat(r *big.Rat) Decimal {
 // signal and its direction, overflow and underflow rules: every mode, against
 // the independent oracle.
 func TestFloat64AgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(47, 1))
 	for range 12000 {
 		d := randomFloat64Decimal(rng)
@@ -235,6 +236,7 @@ func TestFloat64AgainstRationalOracle(t *testing.T) {
 // TowardPositiveInfinity with adjacent doubles (or MaxFloat64 and +Inf),
 // and each result matches the oracle.
 func TestFloat64EnclosureEveryExponentField(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(47, 2))
 	for field := uint64(0); field <= 2046; field++ {
 		for range 3 {
@@ -269,6 +271,7 @@ func TestFloat64EnclosureEveryExponentField(t *testing.T) {
 // vectors, basic
 // conversion vectors, and overflow and tie cases.
 func TestFloat64BoundaryVectors(t *testing.T) {
+	t.Parallel()
 	pow2 := func(k int) Decimal { // exact 2^k
 		return mustDecimalFromRat(new(big.Rat).SetFloat64(math.Ldexp(1, k)))
 	}
@@ -340,6 +343,7 @@ func addExact(a, b Decimal) Decimal {
 // coefficient whose only deciding digit is its last one rounds by that
 // digit, in both directions from a midpoint.
 func TestFloat64LongCoefficientSticky(t *testing.T) {
+	t.Parallel()
 	for _, f := range []float64{1, 0.1, 1e300, 5e-324, math.MaxFloat64 / 3} {
 		next := math.Nextafter(f, math.Inf(1))
 		mid := new(big.Rat).Add(float64Rat(f), float64Rat(next))
@@ -363,6 +367,7 @@ func TestFloat64LongCoefficientSticky(t *testing.T) {
 // TestFloat64LongExactValue pins the prefix length: the longest binary64
 // value (767 digits) padded with 1,000 zeros is still exact.
 func TestFloat64LongExactValue(t *testing.T) {
+	t.Parallel()
 	longest, _ := FromFloat64Exact(math.Float64frombits(1<<52 - 1))
 	padded, _, err := longest.Quantize(longest.Exponent()-1000, Exact)
 	if err != nil || padded.CoefficientDigits() <= 90*9 {
@@ -400,6 +405,7 @@ func TestFloat64LongExactValue(t *testing.T) {
 // on: the longest binary64 value has 767 significant digits and the
 // longest midpoint 768, both within 86 limbs.
 func TestBinary64ExpansionDigitMaxima(t *testing.T) {
+	t.Parallel()
 	var buf [binary64Limbs]uint32
 	limbs, _ := expandDyadic(&buf, 1<<53-1, -1074)
 	if got := limbsDigits(limbs); got != 767 {
@@ -427,6 +433,7 @@ func TestBinary64ExpansionDigitMaxima(t *testing.T) {
 // the sign of CompareFloat64 equals big.Rat's, across magnitudes, long
 // coefficients and zeros, with the ±Inf order and the NaN error.
 func TestCompareFloat64AgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(47, 3))
 	for range 20000 {
 		d := randomFloat64Decimal(rng)
@@ -492,6 +499,7 @@ func TestCompareFloat64AgainstRationalOracle(t *testing.T) {
 // TestFromFloat64Regimes covers the two named regimes, their cohorts, signed
 // zero and non-finite input.
 func TestFromFloat64Regimes(t *testing.T) {
+	t.Parallel()
 	exact, err := FromFloat64Exact(0.1)
 	if err != nil || exact.String() != "0.1000000000000000055511151231257827021181583404541015625" {
 		t.Fatalf("FromFloat64Exact(0.1) = (%v, %v)", exact, err)
@@ -576,8 +584,13 @@ func TestFromFloat64Regimes(t *testing.T) {
 // the differential with FromRat under a zero budget, in every mode,
 // guarded and unguarded.
 func TestFromFloat64RoundedAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(47, 5))
-	for range 12000 {
+	trials := 12000
+	if testing.Short() {
+		trials = 1500
+	}
+	for range trials {
 		f := math.Float64frombits(rng.Uint64())
 		if math.IsNaN(f) || math.IsInf(f, 0) || f == 0 {
 			continue
@@ -784,6 +797,7 @@ func BenchmarkBinary64(b *testing.B) {
 // division oracle, the expansion converts back exactly, and the midpoint
 // with the next double converts by the egress oracle in every mode.
 func TestBinary64AnchorBoundaryCorpus(t *testing.T) {
+	t.Parallel()
 	for field := uint64(0); field <= 2046; field++ {
 		for _, fraction := range []uint64{0, 1, 1 << 51, 1<<52 - 1} {
 			f := math.Float64frombits(field<<52 | fraction)
@@ -857,6 +871,7 @@ func float64BoundaryGap(r *big.Rat) (gap float64, ok bool) {
 // tabulated expansion's bound, never a pass per power. The gaps come from
 // math/big.
 func TestFloat64WorkBoundedAcrossExponents(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(61, 1))
 	var floatCovered, compareCovered int
 	checkWork := func(label string, work dyadicWork, gap float64, far bool) {
@@ -917,6 +932,7 @@ func TestFloat64WorkBoundedAcrossExponents(t *testing.T) {
 // the decimal's own text over random decimals across and beyond the
 // binary64 range, a second independent oracle for the bounded path.
 func TestFloat64MatchesStrconv(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(61, 5))
 	for range 20000 {
 		d := randomFloat64Decimal(rng)
@@ -973,6 +989,7 @@ func binary64BoundaryCorpus(rng *rand.Rand) []Decimal {
 // always answers. The guard requires every branch — the enclosure alone,
 // one exact comparison, an exact product — to be exercised.
 func TestBinary64PlaceBoundedMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(61, 2))
 	inputs := binary64BoundaryCorpus(rng)
 	for range 20000 {
@@ -1020,6 +1037,7 @@ func TestBinary64PlaceBoundedMatchesGeneral(t *testing.T) {
 // against their nearest doubles and those doubles' neighbours, with a
 // guard that both the enclosure and the exact fallback decide cases.
 func TestCompareBinary64MatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(61, 3))
 	inputs := binary64BoundaryCorpus(rng)
 	for range 5000 {
@@ -1058,6 +1076,7 @@ func TestCompareBinary64MatchesGeneral(t *testing.T) {
 // meets, with the smallest, largest and random significands, and checks
 // the 5^(13j) and 2^(29j) limb tables against math/big.
 func TestExpandDyadicPointMatchesExpansion(t *testing.T) {
+	t.Parallel()
 	billion := big.NewInt(1_000_000_000)
 	check := func(name string, first, count int, base, step int64) {
 		for j := range count {
@@ -1142,6 +1161,7 @@ func multiplyLimbsSmall(buf *[binary64Limbs]uint32, n int, factor uint64) int {
 // the bounded and general placements, Float64 to strconv, and CompareFloat64
 // to the enclosure comparison, over random and boundary money-shaped values.
 func TestBinary64PlaceSmallMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(13, 17))
 	classes := map[divHalf]int{}
 	for i := range 200000 {
@@ -1257,6 +1277,7 @@ func ingressFloat(rng *rand.Rand) float64 {
 // the shortest-text path and FromFloat64ToExponent's shift path to the limb
 // expansion, with the conditions and every refusal.
 func TestFromFloat64InlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(47, 53))
 	integers, taken, inexact, ties := 0, 0, 0, 0
 	for range 200000 {
@@ -1306,6 +1327,7 @@ func TestFromFloat64InlineMatchesGeneral(t *testing.T) {
 // parser and inlineScale path in FromFloat64 across powers of ten spanning
 // subnormal, fractional, 1..38-digit inline scale, and >38-digit slow pad.
 func TestFromFloat64DirectMatchesUnmarshal(t *testing.T) {
+	t.Parallel()
 	var scaledInline, scaledSlow int
 	for exp := -323; exp <= 308; exp++ {
 		for _, mant := range []string{"1", "1.5", "1.2345678901234567", "9.999999999999998"} {

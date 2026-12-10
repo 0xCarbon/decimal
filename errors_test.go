@@ -149,6 +149,7 @@ func checkDirectedEnclosure(t *testing.T, label string, exact *big.Rat, quantum 
 // without a direction and for a caller-built set with both bits, which no
 // operation emits.
 func TestConditionsDirectionAccessor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		conditions Conditions
 		want       int
@@ -174,6 +175,7 @@ func TestConditionsDirectionAccessor(t *testing.T) {
 // value, and String names them in ascending bit order; bits beyond them are
 // still undeclared.
 func TestConditionsStringNamesDirection(t *testing.T) {
+	t.Parallel()
 	if Increased != Underflow<<1 || Decreased != Underflow<<2 || Clamped != 1 || Underflow != 1<<12 {
 		t.Fatalf("condition bit values moved: Clamped %#x Underflow %#x Increased %#x Decreased %#x", uint32(Clamped), uint32(Underflow), uint32(Increased), uint32(Decreased))
 	}

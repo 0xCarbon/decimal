@@ -18,6 +18,7 @@ import (
 )
 
 func TestParseCohortAndEffectiveExponent(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		input    string
 		digits   string
@@ -47,6 +48,7 @@ func TestParseCohortAndEffectiveExponent(t *testing.T) {
 }
 
 func TestParsePromotionAndIndependentMagnitudeOracle(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"340282366920938463463374607431768211455", // 2^128-1
 		"340282366920938463463374607431768211456", // 2^128
@@ -72,6 +74,7 @@ func TestParsePromotionAndIndependentMagnitudeOracle(t *testing.T) {
 }
 
 func TestParseErrorsAndPrecedence(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		input     string
@@ -112,6 +115,7 @@ func TestParseErrorsAndPrecedence(t *testing.T) {
 }
 
 func TestParseAndMustParseShareOnePath(t *testing.T) {
+	t.Parallel()
 	if _, err := Parse("bad"); err != nil {
 		var pe *Error
 		if !errors.As(err, &pe) || pe.Op != "Parse" || pe.Input != "bad" || pe.Condition != ConversionSyntax || !errors.Is(err, ErrConversionSyntax) {
@@ -137,6 +141,7 @@ func TestParseAndMustParseShareOnePath(t *testing.T) {
 }
 
 func TestParseGrammarAndDeepExponent(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"", " ", " 1", "1 ", "1_0", "1_000", "1,0", "1,5", "0x10", "e5", "1e", "1e+", "1.2.3", ".", "+.", "1ee2", "Infinity", "-Infinity", "-sNaN5", ".nan", ".inf"} {
 		_, err := Parse(input)
 		if !errors.Is(err, ErrConversionSyntax) {
@@ -184,6 +189,7 @@ func TestParseHostileExponentBoundedWork(t *testing.T) {
 }
 
 func TestParseCoefficientAgainstIndependentBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260922, 16))
 	for trial := range 500 {
 		length := 1 + rng.IntN(150)
@@ -215,6 +221,7 @@ func TestParseCoefficientAgainstIndependentBigInt(t *testing.T) {
 }
 
 func TestParseErrorZeroValueTotal(t *testing.T) {
+	t.Parallel()
 	var zero Error
 	if text := zero.Error(); text == "" {
 		t.Fatal("zero Error has no diagnostic")
@@ -290,6 +297,7 @@ func randomRoundingLiteral(rng *rand.Rand) string {
 // []byte carriers, ParseToExponent equals Parse followed by Quantize in
 // value, cohort, Conditions and error identity.
 func TestParseToExponentMatchesParseQuantize(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(48, 1))
 	for range 30000 {
 		s := randomRoundingLiteral(rng)
@@ -333,6 +341,7 @@ func TestParseToExponentMatchesParseQuantize(t *testing.T) {
 // the context oracles on the literal's exact rational (literals
 // with |E| ≤ 10^6), unguarded and guarded, in every mode.
 func TestParseWithContextAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(48, 2))
 	for range 12000 {
 		s := randomRoundingLiteral(rng)
@@ -413,6 +422,7 @@ func TestParseRoundingMagnitudeVectors(t *testing.T) {
 // gives zero at the target for any E; the context target keeps E unclamped
 // and refuses an E outside int32, as Div and Mul do.
 func TestParseRoundingZeros(t *testing.T) {
+	t.Parallel()
 	ctx := Decimal64Context()
 	if got, c, err := ParseWithContext("0E-500", ctx); err != nil || c != 0 || got.exponent() != -500 || !got.isZero() {
 		t.Fatalf("0E-500: (%v, %v, %v)", got, c, err)
@@ -428,6 +438,7 @@ func TestParseRoundingZeros(t *testing.T) {
 // TestParseRoundingFarTies covers a tie decided by a digit 10^6 places to
 // the right, in both spans, and the exact tie.
 func TestParseRoundingFarTies(t *testing.T) {
+	t.Parallel()
 	zeros := strings.Repeat("0", 1000000)
 	for _, tc := range []struct{ s, want string }{
 		{"0.125" + zeros + "1", "0.13"},
@@ -451,6 +462,7 @@ func TestParseRoundingFarTies(t *testing.T) {
 // exact-first below Etiny, a raised t′ with digits kept, a carry at p
 // digits, a carry into Overflow, and traps.
 func TestParseRoundingContextVectors(t *testing.T) {
+	t.Parallel()
 	guarded := func(p uint32, emin, emax int32, mode RoundingMode, traps Conditions) Context {
 		ctx, err := NewContext(p, mode, &ExponentGuards{Emin: emin, Emax: emax}, traps)
 		if err != nil {
@@ -579,6 +591,7 @@ func TestParseResourceBoundGrowthRefusesBeforeAllocation(t *testing.T) {
 // positive budget only ever adds a checked resource refusal, never a
 // different numeric result.
 func TestParseGenericCarriersShareOnePath(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(48, 3))
 	inputs := []string{"", "1_000", "NaN", "1e2147483648", "0001.2300", "-0.000"}
 	for range 2000 {
@@ -620,6 +633,7 @@ func TestParseGenericCarriersShareOnePath(t *testing.T) {
 // publishes the exact literal at its written exponent through the Parse
 // path, and an exponent outside int32 is ErrExponentRange.
 func TestParseWithContextUnlimitedPrecision(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"1.10", "-123456789012345678901234567890.000", "7E+5", "0.000"} {
 		want, _ := Parse(s)
 		got, c, err := ParseWithContext(s, Context{})
@@ -708,6 +722,7 @@ func sameCohort(a, b Decimal) bool { return a.Compare(b) == 0 && a.exponent() ==
 // than 432 digits), the adapted refusal's condition, the precision-0 digit
 // budget, and the order of unknown mode, input budget and syntax.
 func TestParseRoundingCarryAndPrecedence(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{424, 432, 500} {
 		got, c, err := ParseToExponent(strings.Repeat("9", n)+".9", 0, TiesToEven)
 		if err != nil || got.String() != "1"+strings.Repeat("0", n) || c != Inexact|Rounded|Increased {
@@ -738,6 +753,7 @@ func TestParseRoundingCarryAndPrecedence(t *testing.T) {
 // are exactly the oracle's conditions within the trap set, reported as an
 // *Error beside the finite result and the remaining conditions.
 func TestParseWithContextTraps(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(48, 4))
 	trapSets := []Conditions{Inexact, Underflow, Overflow | Subnormal, Rounded, Inexact | Rounded | Subnormal}
 	for range 6000 {
@@ -843,6 +859,7 @@ func TestParseRefusalsDoNotCopy(t *testing.T) {
 // more than 2^61 digits on 64-bit targets, which no test can allocate;
 // MustParse reaches it through the same Parse call.
 func TestMustParsePanicsWithParseError(t *testing.T) {
+	t.Parallel()
 	panicOf := func(f func()) (recovered any) {
 		defer func() { recovered = recover() }()
 		f()
@@ -881,6 +898,7 @@ func TestMustParsePanicsWithParseError(t *testing.T) {
 // Coefficients and exponents are hand-derived; values are checked against
 // math/big.Rat.
 func TestParseKeepsWrittenScale(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input    string
 		digits   string
@@ -927,6 +945,7 @@ func TestParseKeepsWrittenScale(t *testing.T) {
 // the public entry points: empty input, a missing exponent, whitespace in
 // the exponent and the uppercase E.
 func TestParseStrictGrammar(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, input, want string }{
 		{"empty", "", ""}, {"space exponent", "1e 2", ""}, {"tab exponent", "1e\t2", ""}, {"exponent", "12e3", "1.2E+4"}, {"uppercase", "12E3", "1.2E+4"},
 	} {
@@ -952,6 +971,7 @@ func TestParseStrictGrammar(t *testing.T) {
 // named case asserting ErrConversionSyntax through errors.Is and a
 // *Error carrying the input.
 func TestParseAcceptedAndRejectedForms(t *testing.T) {
+	t.Parallel()
 	accepted := []struct {
 		carrier, form, input, digits string
 		exponent                     int32
@@ -1359,19 +1379,33 @@ func sameParseFailure(a, b error) bool {
 // sig-1, sig, sig+1 and input budgets len-1, len. Fast-path and deferral
 // counts must exceed floors, and the fast path allocates nothing.
 func TestParseInlineMatchesGeneralPath(t *testing.T) {
+	for _, s := range []string{"1234.56", "-9999999999999999999", "1.2345E+5", "-0.000"} {
+		b := []byte(s)
+		if n := testing.AllocsPerRun(100, func() { _, _ = Parse(s) }); n != 0 {
+			t.Errorf("Parse(%q) allocates %v", s, n)
+		}
+		if n := testing.AllocsPerRun(100, func() { _, _ = Parse(b) }); n != 0 {
+			t.Errorf("Parse([]byte(%q)) allocates %v", s, n)
+		}
+	}
+	t.Parallel()
 	var pins parseInlinePins
 	alphabet := []byte("019.+-eEx\"\\ ")
+	maxExhaustive := 6
+	if testing.Short() {
+		maxExhaustive = 5
+	}
 	var exhaustive func(prefix []byte)
 	exhaustive = func(prefix []byte) {
 		checkParseInline(t, string(prefix), Budget{}, &pins)
-		if len(prefix) == 6 {
+		if len(prefix) == maxExhaustive {
 			return
 		}
 		for _, c := range alphabet {
 			exhaustive(append(prefix, c))
 		}
 	}
-	exhaustive(make([]byte, 0, 6))
+	exhaustive(make([]byte, 0, maxExhaustive))
 	exhaustiveFast, exhaustiveDeferred := pins.fast, pins.deferred
 
 	directed := []string{
@@ -1409,10 +1443,14 @@ func TestParseInlineMatchesGeneralPath(t *testing.T) {
 		}
 		return string(b)
 	}
-	for range 40000 {
+	randA, randB := 40000, 20000
+	if testing.Short() {
+		randA, randB = 3000, 2000
+	}
+	for range randA {
 		directed = append(directed, literal())
 	}
-	for range 20000 {
+	for range randB {
 		// Well-formed literals with 1-21 digits, a point and an exponent.
 		digits := randDigitString(rng, 1+rng.IntN(21))
 		point := rng.IntN(len(digits) + 1)
@@ -1438,19 +1476,14 @@ func TestParseInlineMatchesGeneralPath(t *testing.T) {
 		}
 	}
 	t.Logf("exhaustive fast %d deferred %d; total %+v", exhaustiveFast, exhaustiveDeferred, pins)
-	if exhaustiveFast < 10000 || exhaustiveDeferred < 3_000_000 || pins.fast < 60000 || pins.deferred < 3_200_000 ||
+	if testing.Short() {
+		if exhaustiveFast < 1000 || exhaustiveDeferred < 200_000 || pins.fast < 4000 || pins.deferred < 200_000 ||
+			pins.fastZero < 150 || pins.fastSigned < 1000 || pins.fastExponent < 1500 || pins.digitBudgetDeferred < 1500 || pins.deferredValid < 1500 {
+			t.Fatalf("vacuous coverage: %+v", pins)
+		}
+	} else if exhaustiveFast < 10000 || exhaustiveDeferred < 3_000_000 || pins.fast < 60000 || pins.deferred < 3_200_000 ||
 		pins.fastZero < 2000 || pins.fastSigned < 15000 || pins.fastExponent < 20000 || pins.digitBudgetDeferred < 20000 || pins.deferredValid < 20000 {
 		t.Fatalf("vacuous coverage: %+v", pins)
-	}
-
-	for _, s := range []string{"1234.56", "-9999999999999999999", "1.2345E+5", "-0.000"} {
-		b := []byte(s)
-		if n := testing.AllocsPerRun(100, func() { _, _ = Parse(s) }); n != 0 {
-			t.Errorf("Parse(%q) allocates %v", s, n)
-		}
-		if n := testing.AllocsPerRun(100, func() { _, _ = Parse(b) }); n != 0 {
-			t.Errorf("Parse([]byte(%q)) allocates %v", s, n)
-		}
 	}
 }
 
@@ -1471,6 +1504,7 @@ func parseEither[T Literal](s T) (Decimal, error) { return Parse(s) }
 // the parse constraint in their own generic code, and both carriers parse
 // to the same cohort (strconv-independent hand-derived vector).
 func TestLiteralConstraintIsNameable(t *testing.T) {
+	t.Parallel()
 	type label string
 	a, errA := parseEither("1.50")
 	b, errB := parseEither([]byte("1.50"))
@@ -1486,6 +1520,7 @@ func TestLiteralConstraintIsNameable(t *testing.T) {
 // both carriers, the value, cohort, error code, condition and input match;
 // a vacuity guard requires every outcome class.
 func TestParseWithContextZeroPrecisionMatchesParse(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(87, 1))
 	inputs := []string{"0", "-0.00", "1.50", "1e2147483647", "1e2147483648", "0e99999999999", "1e-99999999999",
 		"", "x", "1_0", "NaN", "+.5", "12345678901234567890123456789012345678901234567890", "9E-2147483648"}
@@ -1596,6 +1631,7 @@ func longLiteralDigits(rng *rand.Rand, n int) string {
 // and ParseToExponent over them must equal Parse then Quantize in every
 // mode. Vacuity guards count straddles, slow results and refusals.
 func TestFillCoefficientLimbsMatchesStraddleSwitch(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(88, 1))
 	billion := big.NewInt(1_000_000_000)
 	var spans, straddles, fullGroups int
@@ -1767,6 +1803,7 @@ func shortLiteral(rng *rand.Rand) string {
 // ParseToExponent and ParseWithContext to the rounding-source path and to
 // Parse followed by Quantize, with the conditions and every refusal.
 func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(23, 29))
 	contexts := []Context{Decimal32Context(), Decimal64Context(), Decimal128Context()}
 	for _, mode := range []RoundingMode{TiesAwayFromZero, TowardZero, Exact} {
@@ -1823,6 +1860,7 @@ func TestParseRoundingInlineMatchesGeneral(t *testing.T) {
 // general retainedDigits + finishContext path for literals longer than 38
 // digits rounded to inline context precisions 1..38.
 func TestParseRoundedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261206, 4))
 	modes := []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, TowardZero, AwayFromZero, TowardPositiveInfinity, TowardNegativeInfinity, Exact}
 	var hits, deferred, carries int

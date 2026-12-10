@@ -1206,6 +1206,7 @@ var engineCrasherName = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // test names a committed crasher. Every fuzz target of the package is also
 // in the Makefile's FUZZ_TARGETS, so make fuzz-smoke fuzzes it.
 func TestFuzzCorpusPromotion(t *testing.T) {
+	t.Parallel()
 	targets, regressions := fuzzInventory(t)
 	if len(targets) < 10 {
 		t.Fatalf("found only %d fuzz targets", len(targets))
@@ -1298,6 +1299,7 @@ func fuzzCorpusViolations(t *testing.T, root string, targets map[string]bool, re
 // regression test, a non-corpus file and a directory for no target is
 // refused on each count, and a promoted crasher with its test is accepted.
 func TestFuzzCorpusPromotionControl(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	write := func(path, content string) {
 		t.Helper()
@@ -1333,6 +1335,7 @@ func TestFuzzCorpusPromotionControl(t *testing.T) {
 // fractional seeds: independent grammar witnesses include every fractional arithmetic and
 // quantize seed, and explicit half-way values must reach the oracle.
 func TestFuzzShapeAcceptsFractionalSeeds(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"2.5", "-2.5", "1.2345", "-0.005", "123", "9.995", "0.000", "1.25", "2.50", "-0.001", "0.001", "-7.5", "+1.20e-10000", "1E+10000"} {
 		if !scanDecimalShape(s) {
 			t.Errorf("valid grammar/seed %q rejected", s)

@@ -392,9 +392,13 @@ func trigRandomInput(rng *rand.Rand, kind evalKind) Decimal {
 // TestTrigonometricMatchesOracleInEveryMode checks that all rounding modes
 // certify the thirteen functions against the independent oracle.
 func TestTrigonometricMatchesOracleInEveryMode(t *testing.T) {
-	rng := rand.New(rand.NewPCG(67, 1))
-	for _, kind := range trigKinds {
-		t.Run(fmt.Sprint(kind), func(t *testing.T) { trigDifferential(t, rng, kind) })
+	t.Parallel()
+	for idx, kind := range trigKinds {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(67, uint64(idx+1)))
+			trigDifferential(t, rng, kind)
+		})
 	}
 }
 
@@ -429,6 +433,7 @@ func trigDifferential(t *testing.T, rng *rand.Rand, kind evalKind) {
 
 // TestTrigonometricOracleSelfChecks pins the oracle on published values.
 func TestTrigonometricOracleSelfChecks(t *testing.T) {
+	t.Parallel()
 	check := func(name string, lo, hi *big.Rat, want string) {
 		t.Helper()
 		r, ok := enclosureRound(lo, hi, 20, TowardZero)
@@ -450,6 +455,7 @@ func TestTrigonometricOracleSelfChecks(t *testing.T) {
 // TestTrigonometricExactCasesAndDomains covers exact cases, domains
 // and exact-context refusals.
 func TestTrigonometricExactCasesAndDomains(t *testing.T) {
+	t.Parallel()
 	zero, one := Zero(), One()
 	for _, tc := range []struct {
 		kind evalKind
@@ -528,6 +534,7 @@ func TestTrigonometricExactCasesAndDomains(t *testing.T) {
 // function and Cos/Cosh settle a tiny operand in one stage through the
 // one-sided filters, with the displacement's direction.
 func TestTrigonometricTinyArguments(t *testing.T) {
+	t.Parallel()
 	ctx := mustContext(t, 16, TowardZero)
 	for _, s := range []string{"1E-1000000", "-3E-2147483000", "1.25E-400"} {
 		x, _ := Parse(s)
@@ -713,6 +720,7 @@ func TestTrigonometricSharedLedgerAndInventory(t *testing.T) {
 // only the tail brings the lower bound under it. The exact partial sums
 // S_5 ≤ value ≤ S_6 are the oracle.
 func TestAlternatingSeriesEnclosesAcrossLimbBoundary(t *testing.T) {
+	t.Parallel()
 	ev := newEvaluator(Budget{})
 	size := 32
 	st := evalStage{ar: ev.arena(uint64(size * 32)), L: 2, size: size}
@@ -786,6 +794,7 @@ func TestAlternatingSeriesEnclosesAcrossLimbBoundary(t *testing.T) {
 // encloses cos(1/2) instead, which certifies a wrong result for k = 331 and 686
 // (r ≈ +0.002) and an inverted enclosure for k = 57464 and 57819 (r ≈ −0.002).
 func TestCosineEnclosesWideReducedIntervals(t *testing.T) {
+	t.Parallel()
 	for _, k := range []int64{331, 686, 57464, 57819} {
 		x := MustParse(fmt.Sprintf("1%045d.5", k))
 		xr := oracleRat(x)
@@ -828,63 +837,68 @@ func TestCosineEnclosesWideReducedIntervals(t *testing.T) {
 // containment alone. At least 200 sin, 200 cos and 2000 atan cases run or
 // the test is vacuous.
 func TestTrigonometricKernelsEncloseOracle(t *testing.T) {
-	rng := rand.New(rand.NewPCG(67, 9))
-	ev := newEvaluator(Budget{})
-	size := 64
-	st := evalStage{ar: ev.arena(uint64(size * 64)), L: 4, size: size}
-	checked := [3]int{}
-	worst := [3]*big.Rat{new(big.Rat), new(big.Rat), new(big.Rat)}
-	for i := range 3000 {
-		L := 1 + i%4
-		k := 1 + rng.IntN(12)
-		n := 1 + rng.Int64N(int64(30*decimalPowers[min(k, 8)]))
-		if rng.IntN(2) == 0 {
-			n = -n
-		}
-		a := New(n, -int32(k))
-		av := coefficientViewOf(a)
-		ad, _ := arithmeticDigits(&av)
-		mark := st.scope()
-		x := ev.load(st.buf(&ev), &av, ad, int64(a.exponent()), a.negative(), 8, false)
-		xr := enclosureRat(x)
-		check := func(name string, j int, units int64, lo, hi evalNum, olo, ohi *big.Rat) {
-			t.Helper()
-			if olo == nil || enclosureRat(lo).Cmp(olo) > 0 || enclosureRat(hi).Cmp(ohi) < 0 {
-				t.Fatalf("%s(%s) at L=%d: [%s, %s] excludes the oracle", name, xr.FloatString(20), L,
-					enclosureRat(lo).FloatString(40), enclosureRat(hi).FloatString(40))
+	t.Parallel()
+	for L := 1; L <= 4; L++ {
+		t.Run(fmt.Sprintf("L=%d", L), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(67, uint64(8+L)))
+			ev := newEvaluator(Budget{})
+			size := 64
+			st := evalStage{ar: ev.arena(uint64(size * 64)), L: 4, size: size}
+			checked := [3]int{}
+			worst := [3]*big.Rat{new(big.Rat), new(big.Rat), new(big.Rat)}
+			for range 750 {
+				k := 1 + rng.IntN(12)
+				n := 1 + rng.Int64N(int64(30*decimalPowers[min(k, 8)]))
+				if rng.IntN(2) == 0 {
+					n = -n
+				}
+				a := New(n, -int32(k))
+				av := coefficientViewOf(a)
+				ad, _ := arithmeticDigits(&av)
+				mark := st.scope()
+				x := ev.load(st.buf(&ev), &av, ad, int64(a.exponent()), a.negative(), 8, false)
+				xr := enclosureRat(x)
+				check := func(name string, j int, units int64, lo, hi evalNum, olo, ohi *big.Rat) {
+					t.Helper()
+					if olo == nil || enclosureRat(lo).Cmp(olo) > 0 || enclosureRat(hi).Cmp(ohi) < 0 {
+						t.Fatalf("%s(%s) at L=%d: [%s, %s] excludes the oracle", name, xr.FloatString(20), L,
+							enclosureRat(lo).FloatString(40), enclosureRat(hi).FloatString(40))
+					}
+					width := new(big.Rat).Quo(new(big.Rat).Sub(enclosureRat(hi), enclosureRat(lo)), enclosureUnit(hi, L))
+					if width.Cmp(worst[j]) > 0 {
+						worst[j] = width
+					}
+					if width.Cmp(big.NewRat(units, 1)) > 0 {
+						t.Fatalf("%s(%s) at L=%d: [%s, %s] is wider than %d units of the L-th limb", name, xr.FloatString(20), L,
+							enclosureRat(lo).FloatString(40), enclosureRat(hi).FloatString(40), units)
+					}
+					checked[j]++
+				}
+				if new(big.Rat).Abs(xr).Cmp(big.NewRat(4, 5)) <= 0 {
+					for j, kind := range []evalKind{evalSin, evalCos} {
+						olo, ohi := trigOracle(kind, xr, nil, 200)
+						kernel := []func(*evalStage, []uint32, evalNum, int, bool) evalNum{ev.sinDirected, ev.cosDirected}[j]
+						lo := kernel(&st, st.buf(&ev), x, L, false)
+						hi := kernel(&st, st.buf(&ev), x, L, true)
+						check([]string{"sin", "cos"}[j], j, 2, lo, hi, olo, ohi)
+					}
+				}
+				olo, ohi := trigOracle(evalAtan, xr, nil, 200)
+				lo := ev.atanDirected(&st, st.buf(&ev), x, L, false)
+				hi := ev.atanDirected(&st, st.buf(&ev), x, L, true)
+				check("atan", 2, 4, lo, hi, olo, ohi)
+				st.restore(mark)
 			}
-			width := new(big.Rat).Quo(new(big.Rat).Sub(enclosureRat(hi), enclosureRat(lo)), enclosureUnit(hi, L))
-			if width.Cmp(worst[j]) > 0 {
-				worst[j] = width
+			if !ev.ok() {
+				t.Fatalf("status %+v", ev.status)
 			}
-			if width.Cmp(big.NewRat(units, 1)) > 0 {
-				t.Fatalf("%s(%s) at L=%d: [%s, %s] is wider than %d units of the L-th limb", name, xr.FloatString(20), L,
-					enclosureRat(lo).FloatString(40), enclosureRat(hi).FloatString(40), units)
+			t.Logf("L=%d checked sin %d, cos %d, atan %d; widest %s, %s, %s units", L, checked[0], checked[1], checked[2],
+				worst[0].FloatString(3), worst[1].FloatString(3), worst[2].FloatString(3))
+			if checked[0] < 50 || checked[1] < 50 || checked[2] < 500 {
+				t.Fatalf("L=%d checked sin %d, cos %d, atan %d cases: the check is vacuous", L, checked[0], checked[1], checked[2])
 			}
-			checked[j]++
-		}
-		if new(big.Rat).Abs(xr).Cmp(big.NewRat(4, 5)) <= 0 {
-			for j, kind := range []evalKind{evalSin, evalCos} {
-				olo, ohi := trigOracle(kind, xr, nil, 200)
-				kernel := []func(*evalStage, []uint32, evalNum, int, bool) evalNum{ev.sinDirected, ev.cosDirected}[j]
-				lo := kernel(&st, st.buf(&ev), x, L, false)
-				hi := kernel(&st, st.buf(&ev), x, L, true)
-				check([]string{"sin", "cos"}[j], j, 2, lo, hi, olo, ohi)
-			}
-		}
-		olo, ohi := trigOracle(evalAtan, xr, nil, 200)
-		lo := ev.atanDirected(&st, st.buf(&ev), x, L, false)
-		hi := ev.atanDirected(&st, st.buf(&ev), x, L, true)
-		check("atan", 2, 4, lo, hi, olo, ohi)
-		st.restore(mark)
-	}
-	if !ev.ok() {
-		t.Fatalf("status %+v", ev.status)
-	}
-	t.Logf("checked sin %d, cos %d, atan %d; widest %s, %s, %s units", checked[0], checked[1], checked[2],
-		worst[0].FloatString(3), worst[1].FloatString(3), worst[2].FloatString(3))
-	if checked[0] < 200 || checked[1] < 200 || checked[2] < 2000 {
-		t.Fatalf("checked sin %d, cos %d, atan %d cases: the check is vacuous", checked[0], checked[1], checked[2])
+		})
 	}
 }
 
@@ -902,102 +916,106 @@ func TestTrigonometricKernelsEncloseOracle(t *testing.T) {
 // the widths of TestTrigonometricKernelsEncloseOracle, so a guard-limb
 // rounding in the wrong direction, which only such a value exposes, fails.
 func TestTrigonometricKernelsEncloseBesideLimbBoundaries(t *testing.T) {
-	ev := newEvaluator(Budget{})
-	size := 64
-	st := evalStage{ar: ev.arena(uint64(size * 64)), L: 4, size: size}
-	kernels := []struct {
-		name    string
-		kind    evalKind
-		f       func(*evalStage, []uint32, evalNum, int, bool) evalNum
-		seed    func(float64) float64 // approximate inverse
-		rising  bool
-		units   int64
-		targets []float64
-	}{
-		{"sin", evalSin, ev.sinDirected, math.Asin, true, 2, []float64{0.0731, 0.6953}},
-		{"cos", evalCos, ev.cosDirected, math.Acos, false, 2, []float64{0.7288, 0.9819}},
-		{"atan", evalAtan, ev.atanDirected, math.Tan, true, 4, []float64{0.1437, 0.3162, 0.7071, 1.2345}},
-	}
-	witnesses := 0
+	t.Parallel()
 	for L := 1; L <= 4; L++ {
-		prec := uint(30*(L+2) + 64)
-		for _, k := range kernels {
-			for _, target := range k.targets {
-				mark := st.scope()
-				// g on the L-limb grid below the target; unit is one unit of
-				// g's (L+1)-th limb and the grid of a.
-				top := int64(0) // g's top limb: 10^(9(top−1)) ≤ g < 10^(9·top)
-				if target >= 1 {
-					top = 1
-				}
-				e := top - int64(L) - 1 // a = n·10^(9e)
-				unit := new(big.Rat).SetFrac(big.NewInt(1), enclosurePow10(-e))
-				unitL := new(big.Rat).Mul(unit, new(big.Rat).SetInt(enclosurePow10(1)))
-				tr := new(big.Rat).Quo(new(big.Rat).SetFloat64(target), unitL)
-				g := new(big.Rat).Mul(new(big.Rat).SetInt(new(big.Int).Quo(tr.Num(), tr.Denom())), unitL)
-				gf, _ := g.Float64()
-				// side reports +1 when f(n·unit) lies above g, −1 below.
-				side := func(n *big.Int) int {
-					lo, hi := trigOracle(k.kind, new(big.Rat).Mul(new(big.Rat).SetInt(n), unit), nil, prec)
-					switch {
-					case lo.Cmp(g) > 0:
-						return 1
-					case hi.Cmp(g) < 0:
-						return -1
-					}
-					t.Fatalf("%s at L=%d: the oracle cannot place f(%s·unit) against %s", k.name, L, n, g.FloatString(9*(L+1)))
-					return 0
-				}
-				n0, _ := new(big.Rat).Quo(new(big.Rat).SetFloat64(k.seed(gf)), unit).Float64()
-				// Search n0 ± (10^−12/unit + 2), far beyond the seed's error.
-				sr := new(big.Rat).Quo(big.NewRat(1, 1e12), unit)
-				span := new(big.Int).Add(new(big.Int).Quo(sr.Num(), sr.Denom()), big.NewInt(2))
-				nb, _ := new(big.Float).SetFloat64(n0).Int(nil)
-				lo, hi := new(big.Int).Sub(nb, span), new(big.Int).Add(nb, span)
-				dir := 1
-				if !k.rising {
-					dir = -1
-				}
-				if side(lo) != -dir || side(hi) != dir {
-					t.Fatalf("%s at L=%d: the seed does not bracket %s", k.name, L, g.FloatString(9*(L+1)))
-				}
-				for new(big.Int).Sub(hi, lo).Cmp(big.NewInt(1)) > 0 {
-					mid := new(big.Int).Rsh(new(big.Int).Add(lo, hi), 1)
-					if side(mid) == dir {
-						hi = mid
-					} else {
-						lo = mid
-					}
-				}
-				for _, n := range []*big.Int{lo, hi} {
-					xr := new(big.Rat).Mul(new(big.Rat).SetInt(n), unit)
-					olo, ohi := trigOracle(k.kind, xr, nil, prec)
-					gap := new(big.Rat).Sub(olo, g)
-					if gap.Sign() < 0 {
-						gap = new(big.Rat).Sub(g, ohi)
-					}
-					if gap.Sign() <= 0 || gap.Cmp(unit) >= 0 {
-						t.Fatalf("%s(%s) at L=%d: not within one unit of the (L+1)-th limb beside %s", k.name,
-							xr.FloatString(9*(L+2)), L, g.FloatString(9*(L+1)))
-					}
-					x := enclosureNum(st.buf(&ev), n, e)
-					if enclosureRat(x).Cmp(xr) != 0 {
-						t.Fatalf("argument %s loads as %s", xr.FloatString(9*(L+2)), enclosureRat(x).FloatString(9*(L+2)))
-					}
-					l, h := k.f(&st, st.buf(&ev), x, L, false), k.f(&st, st.buf(&ev), x, L, true)
-					width := new(big.Rat).Quo(new(big.Rat).Sub(enclosureRat(h), enclosureRat(l)), enclosureUnit(h, L))
-					if !ev.ok() || enclosureRat(l).Cmp(olo) > 0 || enclosureRat(h).Cmp(ohi) < 0 || width.Cmp(big.NewRat(k.units, 1)) > 0 {
-						t.Fatalf("%s(%s) at L=%d beside %s: [%s, %s] excludes the oracle or is wider than %d units (%+v)", k.name,
-							xr.FloatString(9*(L+2)), L, g.FloatString(9*(L+1)), enclosureRat(l).FloatString(9*(L+2)),
-							enclosureRat(h).FloatString(9*(L+2)), k.units, ev.status)
-					}
-					witnesses++
-				}
-				st.restore(mark)
+		t.Run(fmt.Sprintf("L=%d", L), func(t *testing.T) {
+			t.Parallel()
+			ev := newEvaluator(Budget{})
+			size := 64
+			st := evalStage{ar: ev.arena(uint64(size * 64)), L: 4, size: size}
+			kernels := []struct {
+				name    string
+				kind    evalKind
+				f       func(*evalStage, []uint32, evalNum, int, bool) evalNum
+				seed    func(float64) float64 // approximate inverse
+				rising  bool
+				units   int64
+				targets []float64
+			}{
+				{"sin", evalSin, ev.sinDirected, math.Asin, true, 2, []float64{0.0731, 0.6953}},
+				{"cos", evalCos, ev.cosDirected, math.Acos, false, 2, []float64{0.7288, 0.9819}},
+				{"atan", evalAtan, ev.atanDirected, math.Tan, true, 4, []float64{0.1437, 0.3162, 0.7071, 1.2345}},
 			}
-		}
-	}
-	if witnesses != 2*4*8 {
-		t.Fatalf("%d witnesses, want %d", witnesses, 2*4*8)
+			witnesses := 0
+			prec := uint(30*(L+2) + 64)
+			for _, k := range kernels {
+				for _, target := range k.targets {
+					mark := st.scope()
+					// g on the L-limb grid below the target; unit is one unit of
+					// g's (L+1)-th limb and the grid of a.
+					top := int64(0) // g's top limb: 10^(9(top−1)) ≤ g < 10^(9·top)
+					if target >= 1 {
+						top = 1
+					}
+					e := top - int64(L) - 1 // a = n·10^(9e)
+					unit := new(big.Rat).SetFrac(big.NewInt(1), enclosurePow10(-e))
+					unitL := new(big.Rat).Mul(unit, new(big.Rat).SetInt(enclosurePow10(1)))
+					tr := new(big.Rat).Quo(new(big.Rat).SetFloat64(target), unitL)
+					g := new(big.Rat).Mul(new(big.Rat).SetInt(new(big.Int).Quo(tr.Num(), tr.Denom())), unitL)
+					gf, _ := g.Float64()
+					// side reports +1 when f(n·unit) lies above g, −1 below.
+					side := func(n *big.Int) int {
+						lo, hi := trigOracle(k.kind, new(big.Rat).Mul(new(big.Rat).SetInt(n), unit), nil, prec)
+						switch {
+						case lo.Cmp(g) > 0:
+							return 1
+						case hi.Cmp(g) < 0:
+							return -1
+						}
+						t.Fatalf("%s at L=%d: the oracle cannot place f(%s·unit) against %s", k.name, L, n, g.FloatString(9*(L+1)))
+						return 0
+					}
+					n0, _ := new(big.Rat).Quo(new(big.Rat).SetFloat64(k.seed(gf)), unit).Float64()
+					// Search n0 ± (10^−12/unit + 2), far beyond the seed's error.
+					sr := new(big.Rat).Quo(big.NewRat(1, 1e12), unit)
+					span := new(big.Int).Add(new(big.Int).Quo(sr.Num(), sr.Denom()), big.NewInt(2))
+					nb, _ := new(big.Float).SetFloat64(n0).Int(nil)
+					lo, hi := new(big.Int).Sub(nb, span), new(big.Int).Add(nb, span)
+					dir := 1
+					if !k.rising {
+						dir = -1
+					}
+					if side(lo) != -dir || side(hi) != dir {
+						t.Fatalf("%s at L=%d: the seed does not bracket %s", k.name, L, g.FloatString(9*(L+1)))
+					}
+					for new(big.Int).Sub(hi, lo).Cmp(big.NewInt(1)) > 0 {
+						mid := new(big.Int).Rsh(new(big.Int).Add(lo, hi), 1)
+						if side(mid) == dir {
+							hi = mid
+						} else {
+							lo = mid
+						}
+					}
+					for _, n := range []*big.Int{lo, hi} {
+						xr := new(big.Rat).Mul(new(big.Rat).SetInt(n), unit)
+						olo, ohi := trigOracle(k.kind, xr, nil, prec)
+						gap := new(big.Rat).Sub(olo, g)
+						if gap.Sign() < 0 {
+							gap = new(big.Rat).Sub(g, ohi)
+						}
+						if gap.Sign() <= 0 || gap.Cmp(unit) >= 0 {
+							t.Fatalf("%s(%s) at L=%d: not within one unit of the (L+1)-th limb beside %s", k.name,
+								xr.FloatString(9*(L+2)), L, g.FloatString(9*(L+1)))
+						}
+						x := enclosureNum(st.buf(&ev), n, e)
+						if enclosureRat(x).Cmp(xr) != 0 {
+							t.Fatalf("argument %s loads as %s", xr.FloatString(9*(L+2)), enclosureRat(x).FloatString(9*(L+2)))
+						}
+						l, h := k.f(&st, st.buf(&ev), x, L, false), k.f(&st, st.buf(&ev), x, L, true)
+						width := new(big.Rat).Quo(new(big.Rat).Sub(enclosureRat(h), enclosureRat(l)), enclosureUnit(h, L))
+						if !ev.ok() || enclosureRat(l).Cmp(olo) > 0 || enclosureRat(h).Cmp(ohi) < 0 || width.Cmp(big.NewRat(k.units, 1)) > 0 {
+							t.Fatalf("%s(%s) at L=%d beside %s: [%s, %s] excludes the oracle or is wider than %d units (%+v)", k.name,
+								xr.FloatString(9*(L+2)), L, g.FloatString(9*(L+1)), enclosureRat(l).FloatString(9*(L+2)),
+								enclosureRat(h).FloatString(9*(L+2)), k.units, ev.status)
+						}
+						witnesses++
+					}
+					st.restore(mark)
+				}
+			}
+			if witnesses != 2*8 {
+				t.Fatalf("L=%d: %d witnesses, want %d", L, witnesses, 2*8)
+			}
+		})
 	}
 }

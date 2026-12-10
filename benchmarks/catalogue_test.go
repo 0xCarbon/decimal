@@ -9,10 +9,10 @@ import (
 	"math/rand"
 	"regexp"
 	"strconv"
-	"strings"
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
 // oracleRow is one supplemental portfolio row: a 256-entry
@@ -75,80 +75,23 @@ func testOracleRows(t *testing.T, rows []oracleRow, want []string) {
 	}
 }
 
-// decimalParts splits decimal text (optional sign, digits with an optional
-// point, optional E exponent) into sign, coefficient and exponent, without
-// the library: the cohort oracle for every row.
 func decimalParts(s string) (negative bool, coefficient *big.Int, exponent int64, err error) {
-	if s != "" && (s[0] == '-' || s[0] == '+') {
-		negative = s[0] == '-'
-		s = s[1:]
-	}
-	if at := strings.IndexAny(s, "Ee"); at >= 0 {
-		exponent, err = strconv.ParseInt(s[at+1:], 10, 64)
-		if err != nil {
-			return false, nil, 0, err
-		}
-		s = s[:at]
-	}
-	integer, fraction, _ := strings.Cut(s, ".")
-	exponent -= int64(len(fraction))
-	coefficient, ok := new(big.Int).SetString(integer+fraction, 10)
-	if !ok || integer+fraction == "" {
-		return false, nil, 0, fmt.Errorf("not decimal text: %q", s)
-	}
-	return negative, coefficient, exponent, nil
+	return workloads.DecimalParts(s)
 }
 
-// cohortOf is decimalParts applied to the library's canonical String.
-func cohortOf(d decimal.Decimal) (bool, *big.Int, int64, error) { return decimalParts(d.String()) }
+func cohortOf(d decimal.Decimal) (bool, *big.Int, int64, error) { return workloads.CohortOf(d) }
 
-// sameCohort compares a result's sign, coefficient and exponent with the
-// oracle's.
 func sameCohort(got decimal.Decimal, negative bool, coefficient *big.Int, exponent int64) error {
-	gn, gc, ge, err := cohortOf(got)
-	if err != nil {
-		return err
-	}
-	if gn != negative && gc.Sign() != 0 || gc.Cmp(coefficient) != 0 || ge != exponent {
-		sign := ""
-		if negative {
-			sign = "-"
-		}
-		return fmt.Errorf("got %s, oracle %s%sE%d", got, sign, coefficient, exponent)
-	}
-	return nil
+	return workloads.SameCohort(got, negative, coefficient, exponent)
 }
 
-var bigTen = big.NewInt(10)
+var bigTen = workloads.BigTen
 
-func pow10(n int) *big.Int { return new(big.Int).Exp(bigTen, big.NewInt(int64(n)), nil) }
+func pow10(n int) *big.Int      { return workloads.Pow10(n) }
+func digitCount(x *big.Int) int { return workloads.DigitCount(x) }
 
-func digitCount(x *big.Int) int {
-	if x.Sign() == 0 {
-		return 1
-	}
-	return len(new(big.Int).Abs(x).String())
-}
-
-// roundDigits rounds the magnitude c to at most p digits, ties to even or
-// away from zero, and returns the kept digits, the number of digits cut and
-// whether a nonzero digit was discarded.
 func roundDigits(c *big.Int, p int, tiesAway bool) (*big.Int, int, bool) {
-	cut := digitCount(c) - p
-	if cut <= 0 {
-		return new(big.Int).Set(c), 0, false
-	}
-	unit := pow10(cut)
-	q, r := new(big.Int).QuoRem(c, unit, new(big.Int))
-	half := new(big.Int).Lsh(r, 1).Cmp(unit)
-	if half > 0 || half == 0 && (tiesAway || q.Bit(0) == 1) {
-		q.Add(q, big.NewInt(1))
-	}
-	if digitCount(q) > p {
-		q.Quo(q, bigTen)
-		cut++
-	}
-	return q, cut, r.Sign() != 0
+	return workloads.RoundDigits(c, p, tiesAway)
 }
 
 // checkInexact requires the Inexact condition exactly when the oracle

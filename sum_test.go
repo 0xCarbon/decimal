@@ -63,6 +63,7 @@ func sumOracle(t *testing.T, values []Decimal) (*big.Rat, int32) {
 // to the math/big sum and to the left fold of Add in value, exponent and
 // sign, over inline, limb-held, zero, cancelling and far-apart operands.
 func TestSumAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 11))
 	for range 4000 {
 		values := sumOperands(r, r.IntN(40), []int{0, 6, 19, 40, 200}[r.IntN(5)])
@@ -94,6 +95,7 @@ func TestSumAgainstRationalOracle(t *testing.T) {
 // random inline operands within 19 exponent places, with a guard that
 // results past 2^128 and exact cancellation are exercised.
 func TestSumInlineMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 12))
 	var wide, cancelled int
 	for range 20000 {
@@ -161,6 +163,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 // give zero at the smallest exponent, exact cancellation gives unsigned
 // zero at that exponent, and the result keeps the largest scale.
 func TestSumEdges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		values []string
 		want   string
@@ -269,6 +272,7 @@ func TestSumAllocations(t *testing.T) {
 // limbs for an envelope of four billion digits exceed the addressable
 // window, both refuse; on 64-bit targets the plan is admitted by both.
 func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
+	t.Parallel()
 	values := []Decimal{New(1, 2_000_000_000), New(1, -2_000_000_000)}
 	p, _ := sumScan(values)
 	_, _, planErr := sumScratch(p.envelope, "Sum")
@@ -291,6 +295,7 @@ func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
 // running accumulators, rescaling under negative accumulators, exact
 // cancellation, >128-bit sums and the 19-digit exponent window boundary.
 func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(20261206, 5))
 	var served, deferred, rescaledNeg, wide, cancelled int
 	for i := range 8000 {

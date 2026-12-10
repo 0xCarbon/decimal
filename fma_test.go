@@ -220,6 +220,7 @@ func fmaTriple(r *rand.Rand, maxDigits int, lo, hi int32) (Decimal, Decimal, Dec
 // and the product-term path under it (the logical full-span path) agree;
 // and the directed pair encloses the exact sum on its p-digit grid.
 func TestFMAAgainstBigOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 60))
 	cases := 4000
 	if testing.Short() {
@@ -297,6 +298,7 @@ func towardZeroOutOfRange(exact *big.Int, ideal, p int64, g fmaGuards) bool {
 // min(ex+ey, ez). An exponent sum outside int32 is Mul's ErrExponentRange
 // under FMA's own Op, for a zero operand too.
 func TestFMAEqualsMulThenAdd(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 61))
 	slow := 0
 	for i := range 6000 {
@@ -413,6 +415,7 @@ func (d Decimal) fmaGeneral(y, z Decimal, ctx Context) (Decimal, Conditions, err
 // representation, Conditions and error. A vacuity guard requires both
 // fast-path hits and products beyond 2^128.
 func TestFMAInlineMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 62))
 	unlimited := Budget{MaxWork: math.MaxUint64, MaxDigits: math.MaxUint64}
 	var fast, wide int
@@ -477,6 +480,7 @@ func TestFMAInlineMatchesLimbs(t *testing.T) {
 // gives 1.38435735E+12. The exact value 1384357356777.83920 is checked
 // with math/big, and the result is Increased over it.
 func TestFMAOneRoundingGDA(t *testing.T) {
+	t.Parallel()
 	x, y, z := MustParse("888565290"), MustParse("1557.96930"), MustParse("-86087.7578")
 	exact := new(big.Rat).Add(new(big.Rat).Mul(divRat(t, x), divRat(t, y)), divRat(t, z))
 	if exact.FloatString(5) != "1384357356777.83920" {
@@ -508,6 +512,7 @@ func TestFMAOneRoundingGDA(t *testing.T) {
 // units: the context reduction, over int64 exponents, makes a gap of
 // billions of digits cost O(p) there too.
 func TestFMAInt32Edges(t *testing.T) {
+	t.Parallel()
 	tiny := MustParse("1E-2000000000")
 	huge := MustParse("1E+2000000000")
 	guarded := Decimal128Context()
@@ -706,6 +711,7 @@ func TestFMAFarAddendIsSticky(t *testing.T) {
 // reports Subnormal and Underflow; a trapped condition returns the finite
 // result, the untrapped Conditions and an *Error naming the trap.
 func TestFMAGuardsExactAndTraps(t *testing.T) {
+	t.Parallel()
 	exactCtx := mustContext(t, 3, Exact)
 	if got, conditions, err := MustParse("1.1").FMAWithContext(MustParse("1.1"), MustParse("0.001"), exactCtx); !isInexactRefusal(err) || conditions != 0 || !sameRepresentation(got, Decimal{}) {
 		t.Fatalf("Exact inexact: %v %v %v", got, conditions, err)
@@ -748,6 +754,7 @@ func isInexactRefusal(err error) bool {
 // unsigned zero at the preferred exponent, bare and in context; every sign
 // arrangement of a nonzero sum is the sign of the exact value.
 func TestFMAZerosAndSigns(t *testing.T) {
+	t.Parallel()
 	negZero := inlineDecimal(uint128{}, -3, true)
 	ctx := mustContext(t, 5, TiesToEven)
 	for _, tc := range []struct {
@@ -898,6 +905,7 @@ func fmaContextCharge(x, y, z Decimal, ctx Context, cancel bool) uint64 {
 // context; one unit or digit less refuses. The context base is over the
 // operands as the context planner reduces them (fmaContextCharge).
 func TestFMABudgetCharges(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 63))
 	counted := 0
 	for i := range 1500 {
@@ -1058,6 +1066,7 @@ func TestFMAAllocations(t *testing.T) {
 // contextAddSub with reduction off, in representation, Conditions and
 // error. A vacuity guard requires every reduction kind to fire.
 func TestFMAReductionMatchesUnreduced(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 65))
 	unlimited := Budget{MaxWork: math.MaxUint64}
 	fired := map[string]int{}
@@ -1134,6 +1143,7 @@ func TestFMAReductionMatchesUnreduced(t *testing.T) {
 // Hand-derived: x*y is positive and far below Etiny, so ties-to-even keeps
 // z=1E-MinInt32, with a downward inexact subnormal result and bounded work.
 func TestFMAReductionBelowInt32(t *testing.T) {
+	t.Parallel()
 	ctx := contextTestContext(t, 34, TiesToEven, &ExponentGuards{Emin: math.MinInt32 + 33, Emax: 0}, 0)
 	x, y, z := New(1, -2000000000), New(1, -2000000000), New(1, math.MinInt32)
 	got, conditions, err := x.FMAWithContext(y, z, ctx.WithBudget(Budget{MaxWork: 1000, MaxDigits: 34}))
@@ -1148,6 +1158,7 @@ func TestFMAReductionBelowInt32(t *testing.T) {
 // exponents, 1-word and 2-word products, overflow to slow limbs, and extreme
 // exponents.
 func TestFMAExactFastMatchesTerms(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261206, 6))
 	exps := []int32{0, -2, -6, 3, -19, 19, math.MinInt32 + 5, math.MaxInt32 - 5}
 	randWord := func() uint64 {

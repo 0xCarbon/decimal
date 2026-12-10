@@ -105,7 +105,7 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 	next := func(n int) int {
 		switch {
 		case testing.Short():
-			return n + 97
+			return n + 257
 		case n < 2048:
 			return n + 1
 		}
@@ -146,9 +146,17 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 // subtraction).
 func TestEstimateAddSubBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 1))
-	for _, dx := range sweepDigits() {
-		for _, dy := range []uint64{1, 9, 38, 81, 200} {
-			for _, gap := range []int32{0, 1, 5, 40, 1000} {
+	dxs := sweepDigits()
+	dys := []uint64{1, 9, 38, 81, 200}
+	gaps := []int32{0, 1, 5, 40, 1000}
+	if testing.Short() {
+		dxs = []uint64{1, 9, 19, 38, 39, 81, 200}
+		dys = []uint64{1, 9, 38, 81}
+		gaps = []int32{0, 1, 40}
+	}
+	for _, dx := range dxs {
+		for _, dy := range dys {
+			for _, gap := range gaps {
 				for _, subtract := range []bool{false, true} {
 					for _, signs := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
 						same := signs[0] == (signs[1] != subtract)
@@ -270,10 +278,16 @@ func TestEstimateContextBound(t *testing.T) {
 	}
 	contexts := []Context{unguarded(1), unguarded(16), unguarded(34), unguarded(60), unguarded(100), Decimal128Context()}
 	sizes := []uint64{1, 9, 19, 38, 40, 81, 120}
+	dys := []uint64{1, 5, 38, 90}
+	if testing.Short() {
+		contexts = []Context{unguarded(1), unguarded(16), Decimal128Context()}
+		sizes = []uint64{1, 19, 38, 81}
+		dys = []uint64{1, 38}
+	}
 	for _, ctx := range contexts {
 		p := uint64(ctx.precision)
 		for _, dx := range sizes {
-			for _, dy := range []uint64{1, 5, 38, 90} {
+			for _, dy := range dys {
 				gap := int32(r.IntN(6))
 				x := shapedDecimal(r, dx, gap, false, '9')
 				ySame := shapedDecimal(r, dy, 0, false, '9')
@@ -362,7 +376,11 @@ func TestEstimateContextBound(t *testing.T) {
 	}
 	// Random operands under guarded contexts reaching subnormal and overflow
 	// results: soundness only.
-	for i := range 3000 {
+	randomTrials := 3000
+	if testing.Short() {
+		randomTrials = 100
+	}
+	for i := range randomTrials {
 		pr := uint32(1 + r.IntN(60))
 		emax := int32(r.IntN(120))
 		gctx, err := NewContext(pr, RoundingMode(r.IntN(7)), &ExponentGuards{Emin: -emax, Emax: emax}, 0)
@@ -437,16 +455,26 @@ func reducedAddForm(dx uint64, ex int64, dy uint64, ey int64, p uint64, same boo
 // exponent, between pos and it, at pos−1, and far below pos.
 func checkZeroShapeEstimates(t *testing.T) {
 	t.Helper()
-	for _, p := range []uint32{1, 7, 16, 34} {
+	precisions := []uint32{1, 7, 16, 34}
+	digitsList := []uint64{1, 5, 16, 40}
+	if testing.Short() {
+		precisions = []uint32{1, 16, 34}
+		digitsList = []uint64{1, 16, 40}
+	}
+	for _, p := range precisions {
 		ctx, err := NewContext(p, TiesToEven, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, d := range []uint64{1, 5, 16, 40} {
+		for _, d := range digitsList {
 			const e = 10
 			pos := e + int64(d) - int64(p)
 			nonzero := shapedDecimal(nil, d, e, d%2 == 0, '9')
-			for _, ez := range []int64{100_000_000, e + 3, e, e - 1, pos + 1, pos, pos - 1, pos - 2, -100_000_000} {
+			ezs := []int64{100_000_000, e + 3, e, e - 1, pos + 1, pos, pos - 1, pos - 2, -100_000_000}
+			if testing.Short() {
+				ezs = []int64{100_000_000, e, pos, pos - 1, -100_000_000}
+			}
+			for _, ez := range ezs {
 				if ez < math.MinInt32 || ez > math.MaxInt32 {
 					continue
 				}
@@ -526,12 +554,26 @@ func boolDigit(b bool) uint64 {
 // ErrInvalidOperation.
 func TestEstimateQuantizeBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 4))
-	for _, d := range []uint64{1, 2, 9, 38, 39, 60, 81, 82, 200} {
-		for _, k := range []int64{0, 1, 5, 21, 60, -1, -3, -int64(d) + 1, -int64(d), -int64(d) - 4} {
+	ds := []uint64{1, 2, 9, 38, 39, 60, 81, 82, 200}
+	var modes []RoundingMode
+	if testing.Short() {
+		ds = []uint64{1, 9, 38, 39, 81, 200}
+		modes = []RoundingMode{TiesToEven, TowardZero, TowardPositiveInfinity, TowardNegativeInfinity}
+	} else {
+		for m := TiesToEven; m <= TowardNegativeInfinity; m++ {
+			modes = append(modes, m)
+		}
+	}
+	for _, d := range ds {
+		ks := []int64{0, 1, 5, 21, 60, -1, -3, -int64(d) + 1, -int64(d), -int64(d) - 4}
+		if testing.Short() {
+			ks = []int64{0, 1, 21, -1, -int64(d) + 1, -int64(d), -int64(d) - 4}
+		}
+		for _, k := range ks {
 			if k < 0 && -k > int64(d)+10 || k == 0 && d == 0 {
 				continue
 			}
-			for mode := TiesToEven; mode <= TowardNegativeInfinity; mode++ {
+			for _, mode := range modes {
 				for _, negative := range []bool{false, true} {
 					x := shapedDecimal(r, d, 0, negative, '9')
 					target := int32(-k) // x.exponent is 0, so e − t = k
@@ -600,7 +642,11 @@ func TestEstimateQuantizeBound(t *testing.T) {
 func TestEstimateDivBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 5))
 	ctx := Decimal128Context()
-	for i := range 2000 {
+	divTrials := 2000
+	if testing.Short() {
+		divTrials = 80
+	}
+	for i := range divTrials {
 		dx, dy := uint64(1+r.IntN(120)), uint64(1+r.IntN(80))
 		if i%50 == 0 && !testing.Short() {
 			dx, dy = uint64(300+r.IntN(900)), uint64(1+r.IntN(400)) // scratch above 48 limbs
@@ -697,10 +743,18 @@ func TestEstimateFromRatBound(t *testing.T) {
 		}
 		return v
 	}
-	for _, total := range []int{16, 64, 200, 1000} {
+	totals := []int{16, 64, 200, 1000}
+	if testing.Short() {
+		totals = []int{16, 64, 200}
+	}
+	for _, total := range totals {
 		bestWork, bestDigits := 1e18, uint64(1<<62)
 		var bn, bd uint64
-		for a := range total {
+		step := 1
+		if testing.Short() && total > 32 {
+			step = total / 16
+		}
+		for a := 0; a < total; a += step {
 			five := new(big.Int).Exp(big.NewInt(5), big.NewInt(int64((total-a)*43/100)), nil)
 			d := new(big.Int).Lsh(five, uint(a))
 			n := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(total)), big.NewInt(1))
@@ -719,7 +773,11 @@ func TestEstimateFromRatBound(t *testing.T) {
 		}
 	}
 	ctx := Decimal128Context()
-	for range 1500 {
+	ratTrials := 1500
+	if testing.Short() {
+		ratTrials = 60
+	}
+	for range ratTrials {
 		n, d := randomInt(1+r.IntN(300)), randomInt(1+r.IntN(300))
 		if r.IntN(2) == 0 {
 			n.Neg(n)
@@ -763,7 +821,11 @@ func TestEstimateFromRatBound(t *testing.T) {
 // padding.
 func TestEstimateFromFloat64ToExponentBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 8))
-	for i := range 4000 {
+	f64Trials := 4000
+	if testing.Short() {
+		f64Trials = 160
+	}
+	for i := range f64Trials {
 		f := math.Float64frombits(r.Uint64())
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			continue
@@ -821,7 +883,11 @@ func checkIntegerEstimate(t *testing.T, label string, c Cost, run func(Budget) e
 // within its z = 0 / z = 1 maximum.
 func TestEstimateIntegerConversionBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 9))
-	for _, d := range sweepDigits() {
+	ds := sweepDigits()
+	if testing.Short() {
+		ds = []uint64{1, 9, 19, 38, 39, 81, 200}
+	}
+	for _, d := range ds {
 		x := shapedDecimal(r, d, 0, r.IntN(2) == 0, 0)
 		v, _ := x.BigInt(nil)
 		c, err := EstimateFromBigInt(uint64(v.BitLen()))
@@ -907,10 +973,20 @@ func TestEstimateDisplayBound(t *testing.T) {
 		}
 		return work, output
 	}
-	for _, d := range []uint64{1, 3, 9, 19, 38, 39, 81, 200} {
-		for _, e := range []int32{-250, -40, -5, -1, 0, 2, 30} {
-			for _, places := range []uint64{0, 1, 2, 7, 40} {
-				for _, mode := range []RoundingMode{TiesToEven, TowardZero, AwayFromZero} {
+	ds := []uint64{1, 3, 9, 19, 38, 39, 81, 200}
+	es := []int32{-250, -40, -5, -1, 0, 2, 30}
+	placesList := []uint64{0, 1, 2, 7, 40}
+	modes := []RoundingMode{TiesToEven, TowardZero, AwayFromZero}
+	if testing.Short() {
+		ds = []uint64{1, 19, 38, 81}
+		es = []int32{-40, -1, 0, 30}
+		placesList = []uint64{0, 2, 40}
+		modes = []RoundingMode{TiesToEven, AwayFromZero}
+	}
+	for _, d := range ds {
+		for _, e := range es {
+			for _, places := range placesList {
+				for _, mode := range modes {
 					for _, negative := range []bool{false, true} {
 						x := shapedDecimal(r, d, e, negative, '9')
 						opts := DisplayOptions{Mode: mode}
@@ -953,7 +1029,11 @@ func TestEstimateDisplayBound(t *testing.T) {
 		}
 	}
 	// Random digits, where a carry may shorten the exponent: soundness only.
-	for range 5000 {
+	displayTrials := 5000
+	if testing.Short() {
+		displayTrials = 400
+	}
+	for range displayTrials {
 		x := shapedDecimal(r, uint64(1+r.IntN(40)), int32(r.IntN(260)-130), r.IntN(2) == 0, 0)
 		places := uint64(1 + r.IntN(12))
 		mode := RoundingMode(r.IntN(7))
@@ -1032,7 +1112,11 @@ func TestEstimateTextBound(t *testing.T) {
 			t.Fatalf("%s: allocated %d > HeapBytes %d", label, heap, c.HeapBytes)
 		}
 	}
-	for range 3000 {
+	textTrials := 3000
+	if testing.Short() {
+		textTrials = 25
+	}
+	for range textTrials {
 		s := literal()
 		b := []byte(s)
 		c, err := EstimateParse(uint64(len(s)), Context{})
@@ -1094,7 +1178,11 @@ func TestEstimateTextBound(t *testing.T) {
 	}
 	// A guarded overflow publishes p nines.
 	guarded, _ := NewContext(34, TiesToEven, &ExponentGuards{Emin: -100, Emax: 100}, 0)
-	for range 1500 {
+	guardedTrials := 1500
+	if testing.Short() {
+		guardedTrials = 25
+	}
+	for range guardedTrials {
 		text := shapedDecimal(r, uint64(1+r.IntN(8)), int32(r.IntN(400)-200), r.IntN(2) == 0, 0).String()
 		c, err := EstimateParse(uint64(len(text)), guarded.WithBudget(Budget{}))
 		if err != nil {
@@ -1402,6 +1490,7 @@ func TestEstimateErrorsMatchOperation(t *testing.T) {
 // work and digits equal the tariff transcribed here (Div, FromRat, binary64
 // conversion and radix conversion), without calling any planner.
 func TestEstimatesMatchClosedForms(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 12))
 	limbs := func(d uint64) uint64 { return 1 + (d-1)/9 }
 	words := func(b uint64) uint64 { return (b + 63) / 64 }
@@ -1578,6 +1667,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 // publication heap bound. Each formula is transcribed from the documented
 // tariffs, calling no planner; allocBound's envelope is restated here too.
 func TestEstimatesMatchMoreClosedForms(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 14))
 	limbs := func(d uint64) uint64 { return 1 + (d-1)/9 }
 	words := func(b uint64) uint64 { return (b + 63) / 64 }
@@ -1783,6 +1873,7 @@ func TestEstimateHeapSlack(t *testing.T) {
 // all-nines value carries past p, which the shape cannot decide), and the
 // estimate admits the values that do not carry.
 func TestEstimateQuantizeCarryAtPrecision(t *testing.T) {
+	t.Parallel()
 	ctx, _ := NewContext(4, TiesToEven, nil, 0)
 	x := MustParse("12345")
 	c, err := EstimateQuantize(x.Shape(), 1, ctx)
@@ -1933,12 +2024,20 @@ func TestEstimateSumBound(t *testing.T) {
 // and a charge that leaves uint64 is refused.
 func TestEstimateSqrtBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 14))
-	for _, digits := range sweepDigits() {
+	bareDigits := sweepDigits()
+	if testing.Short() {
+		bareDigits = []uint64{1, 9, 19, 38, 39, 81, 200}
+	}
+	for _, digits := range bareDigits {
 		if digits > 2000 {
 			continue
 		}
 		root := randomDigits(r, int(1+digits/2))
-		for _, e := range []int32{-12, -7, 0, 3, 40} {
+		bareExps := []int32{-12, -7, 0, 3, 40}
+		if testing.Short() {
+			bareExps = []int32{-7, 0, 40}
+		}
+		for _, e := range bareExps {
 			c := new(big.Int).Mul(root, root)
 			if e%2 != 0 {
 				c.Mul(c, big.NewInt(10))
@@ -1963,9 +2062,19 @@ func TestEstimateSqrtBound(t *testing.T) {
 	}
 	guards := &ExponentGuards{Emin: -30, Emax: 30}
 	attained := 0
-	for _, p := range []uint32{1, 2, 8, 9, 16, 34, 38, 80, 81, 82, 200} {
-		for _, digits := range []uint64{1, 5, 38, 81, 300} {
-			for _, e := range []int32{-70, -9, 0, 1, 25} {
+	ps := []uint32{1, 2, 8, 9, 16, 34, 38, 80, 81, 82, 200}
+	ctxDigits := []uint64{1, 5, 38, 81, 300}
+	ctxExps := []int32{-70, -9, 0, 1, 25}
+	minAttained := 300
+	if testing.Short() {
+		ps = []uint32{1, 16, 34, 38, 81, 200}
+		ctxDigits = []uint64{1, 38, 81}
+		ctxExps = []int32{-70, 0, 25}
+		minAttained = 50
+	}
+	for _, p := range ps {
+		for _, digits := range ctxDigits {
+			for _, e := range ctxExps {
 				v := shapedDecimal(r, digits, e, false, 0)
 				for _, g := range []*ExponentGuards{nil, guards} {
 					ctx, err := NewContext(p, TowardZero, g, 0)
@@ -1992,7 +2101,7 @@ func TestEstimateSqrtBound(t *testing.T) {
 			}
 		}
 	}
-	if attained < 300 {
+	if attained < minAttained {
 		t.Fatalf("vacuous attainment: %d inexact context roots", attained)
 	}
 	for _, tc := range []struct {
@@ -2131,8 +2240,16 @@ func powTestReciprocalEstimate(d, m uint64) (work, digits uint64) {
 func TestEstimatePowBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 49))
 	attained := 0
-	for _, digits := range []uint64{1, 2, 5, 9, 10, 19, 20, 38, 81, 200} {
-		for _, n := range []int32{2, 3, 7, 16, 37} {
+	powDigits := []uint64{1, 2, 5, 9, 10, 19, 20, 38, 81, 200}
+	powNs := []int32{2, 3, 7, 16, 37}
+	minAttained := 20
+	if testing.Short() {
+		powDigits = []uint64{1, 9, 19, 38, 81}
+		powNs = []int32{2, 7, 16}
+		minAttained = 10
+	}
+	for _, digits := range powDigits {
+		for _, n := range powNs {
 			m := uint64(n)
 			for _, kind := range []string{"nines", "random", "zeros"} {
 				v := shapedDecimal(r, digits, -2, false, 0)
@@ -2168,7 +2285,7 @@ func TestEstimatePowBound(t *testing.T) {
 			}
 		}
 	}
-	if attained < 20 {
+	if attained < minAttained {
 		t.Fatalf("vacuous bare attainment: %d", attained)
 	}
 	for _, in := range []string{"8", "64", "512", "8192", "0.08", "-6.4E+5"} {
@@ -2190,9 +2307,19 @@ func TestEstimatePowBound(t *testing.T) {
 	}
 	guards := &ExponentGuards{Emin: -400, Emax: 400}
 	contextAttained := 0
-	for _, p := range []uint32{1, 7, 16, 34} {
-		for _, digits := range []uint64{1, 3, 5, 20} {
-			for _, n := range []int32{2, 3, 13, 100, -3, -17} {
+	ctxPs := []uint32{1, 7, 16, 34}
+	ctxDigits := []uint64{1, 3, 5, 20}
+	ctxNs := []int32{2, 3, 13, 100, -3, -17}
+	minCtxAttained := 40
+	if testing.Short() {
+		ctxPs = []uint32{1, 16, 34}
+		ctxDigits = []uint64{1, 5, 20}
+		ctxNs = []int32{2, 13, -3, -17}
+		minCtxAttained = 12
+	}
+	for _, p := range ctxPs {
+		for _, digits := range ctxDigits {
+			for _, n := range ctxNs {
 				m := powMagnitude(n)
 				for _, g := range []*ExponentGuards{nil, guards} {
 					ctx, err := NewContext(p, TowardZero, g, 0)
@@ -2233,7 +2360,7 @@ func TestEstimatePowBound(t *testing.T) {
 			}
 		}
 	}
-	if contextAttained < 40 {
+	if contextAttained < minCtxAttained {
 		t.Fatalf("vacuous context attainment: %d", contextAttained)
 	}
 	// Heap beyond the 160-limb stack scratch: pinned to restated closed
@@ -2650,6 +2777,7 @@ func quoRemDigitsNoPower(rng *rand.Rand, n int) string {
 // min(5, 1+3) = 4, RemNear 99 by 100 (δ = −1, near) is 6 + 20 + 7 = 33 with
 // Nenv = L = 3, and Rem 1E−40 by 1E+40 is 3 + 0 + 3 = 6.
 func TestQuoRemEstimatesMatchClosedForms(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		x, y string
 		op   intDivOp
@@ -2828,10 +2956,20 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 func TestEstimateFMABound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 64))
 	var attainedDigits, contextAttained int
-	for _, dx := range []uint64{1, 9, 10, 38, 39, 81, 82, 200, 1000} {
-		for _, dy := range []uint64{1, 38, 300} {
-			for _, dz := range []uint64{0, 1, 20, 90} {
-				for _, gap := range []int32{-50, 0, 60} {
+	dxs := []uint64{1, 9, 10, 38, 39, 81, 82, 200, 1000}
+	dys := []uint64{1, 38, 300}
+	dzs := []uint64{0, 1, 20, 90}
+	gaps := []int32{-50, 0, 60}
+	if testing.Short() {
+		dxs = []uint64{1, 38, 200}
+		dys = []uint64{1, 38}
+		dzs = []uint64{0, 1, 90}
+		gaps = []int32{-50, 60}
+	}
+	for _, dx := range dxs {
+		for _, dy := range dys {
+			for _, dz := range dzs {
+				for _, gap := range gaps {
 					for _, negative := range []bool{false, true} {
 						x := shapedDecimal(r, dx, -7, false, '9')
 						y := shapedDecimal(r, dy, 3, negative, '9')
@@ -2888,7 +3026,11 @@ func TestEstimateFMABound(t *testing.T) {
 			}
 		}
 	}
-	if attainedDigits < 300 || contextAttained < 800 {
+	minAttained, minContext := 300, 800
+	if testing.Short() {
+		minAttained, minContext = 20, 50
+	}
+	if attainedDigits < minAttained || contextAttained < minContext {
 		t.Fatalf("vacuous attainment: %d bare digit caps, %d context estimates", attainedDigits, contextAttained)
 	}
 	// Overflow reachable through the product alone: 81E40 + 1E38 has five
@@ -2990,6 +3132,7 @@ func TestEstimateFMABound(t *testing.T) {
 // the span planner's reduction equals estimateContextAddSub, value and error,
 // including refusals. A vacuity guard requires refusals and each reduction.
 func TestSpanTariffsMatchShapeTariffs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 68))
 	var refused, reduced int
 	for range 100000 {
@@ -3043,7 +3186,11 @@ func TestSpanTariffsMatchShapeTariffs(t *testing.T) {
 // division fit the estimator, as do the separate live power/division arenas.
 func TestEstimateExactProbeHeap(t *testing.T) {
 	var exact, fallback int
-	for _, exponent := range []uint{200, 900} {
+	exponents := []uint{200, 900}
+	if testing.Short() {
+		exponents = []uint{200}
+	}
+	for _, exponent := range exponents {
 		den := new(big.Int).Lsh(big.NewInt(1), exponent)
 		for _, offset := range []int64{0, 1} {
 			y := MustParse(new(big.Int).Add(den, big.NewInt(offset)).String())
@@ -3076,7 +3223,7 @@ func TestEstimateExactProbeHeap(t *testing.T) {
 			}
 		}
 	}
-	if exact != 2 || fallback != 2 {
+	if exact != len(exponents) || fallback != len(exponents) {
 		t.Fatalf("vacuous heap routes exact%d fallback%d", exact, fallback)
 	}
 }
@@ -3085,6 +3232,7 @@ func TestEstimateExactProbeHeap(t *testing.T) {
 // power arena being unaddressable does not imply all values refuse. Decimal
 // trailing zeros can leave a one-digit exact power.
 func TestEstimateNegativePowStrippedPhysicalPlan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x Decimal
 		n int32
@@ -3205,6 +3353,7 @@ func TestEstimateFromFloat64WithContextBound(t *testing.T) {
 // zero as the zero it renders, at any exponent: the estimate equals the
 // output of every form, and no exponent makes it refuse.
 func TestEstimateDisplayZeroShape(t *testing.T) {
+	t.Parallel()
 	for _, exponent := range []int32{math.MinInt32, -1000, -1, 0, 1, 1000, math.MaxInt32} {
 		zero := New(0, exponent)
 		for _, places := range []uint64{0, 2, 40} {

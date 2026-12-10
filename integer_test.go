@@ -22,6 +22,7 @@ import (
 )
 
 func TestFromInt64ExactExponentZero(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		input int64
@@ -43,6 +44,7 @@ func TestFromInt64ExactExponentZero(t *testing.T) {
 }
 
 func TestFromUint64ExactExponentZero(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		input uint64
@@ -65,6 +67,7 @@ func TestFromUint64ExactExponentZero(t *testing.T) {
 // TestFromUint64CanonicalPublication pins the unsigned factory to
 // independent uint64 text, including its zero metadata and inline carrier.
 func TestFromUint64CanonicalPublication(t *testing.T) {
+	t.Parallel()
 	values := []uint64{0, 1, math.MaxInt64, uint64(math.MaxInt64) + 1, math.MaxUint64}
 	r := rand.New(rand.NewSource(20261001))
 	for range 4096 {
@@ -105,6 +108,7 @@ func TestFromUint64PublicationAllocation(t *testing.T) {
 }
 
 func TestFixedWidthConstructorCopyAndConcurrentRead(t *testing.T) {
+	t.Parallel()
 	values := []struct {
 		value Decimal
 		want  string
@@ -158,6 +162,7 @@ func checkFixedIntegerConstructor(t *testing.T, got Decimal, want string) {
 }
 
 func TestInt64ReturnsExactNumericValue(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		text string
 		want int64
@@ -177,6 +182,7 @@ func TestInt64ReturnsExactNumericValue(t *testing.T) {
 }
 
 func TestInt64RejectsFractionBeforeRange(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"1.1", "9223372036854775808.1", "1E-2147483648", "-999E-2"} {
 		got, err := MustParse(input).Int64()
 		var operation *Error
@@ -187,6 +193,7 @@ func TestInt64RejectsFractionBeforeRange(t *testing.T) {
 }
 
 func TestInt64RejectsIntegralOverflow(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"9223372036854775808", "-9223372036854775809", "1E2147483647"} {
 		got, err := MustParse(input).Int64()
 		var operation *Error
@@ -197,6 +204,7 @@ func TestInt64RejectsIntegralOverflow(t *testing.T) {
 }
 
 func TestUint64ReturnsExactNumericValue(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		text string
 		want uint64
@@ -216,6 +224,7 @@ func TestUint64ReturnsExactNumericValue(t *testing.T) {
 }
 
 func TestUint64RejectsFractionBeforeRange(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"-0.1", "-18446744073709551616.1", "1E-2147483648"} {
 		got, err := MustParse(input).Uint64()
 		var operation *Error
@@ -226,6 +235,7 @@ func TestUint64RejectsFractionBeforeRange(t *testing.T) {
 }
 
 func TestUint64RejectsIntegralOverflow(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"-1", "18446744073709551616", "1E2147483647"} {
 		got, err := MustParse(input).Uint64()
 		var operation *Error
@@ -236,6 +246,7 @@ func TestUint64RejectsIntegralOverflow(t *testing.T) {
 }
 
 func TestFixedIntegerEgressAgainstBigIntegerOracle(t *testing.T) {
+	t.Parallel()
 	coefficients := []string{
 		"0", "1", "-1", "9", "-9", "100000000000000000000000000000",
 		"9223372036854775807", "9223372036854775808", "-9223372036854775808",
@@ -382,6 +393,7 @@ var bigIntIngressCalls = []bigIntIngressCall{
 // Bits slice cannot reach the result; zero is canonical and nil is
 // ConversionSyntax.
 func TestFromBigIntOwnsExactScaleZeroResult(t *testing.T) {
+	t.Parallel()
 	literal := "-" + strings.Repeat("123456789", 12)
 	for _, call := range []bigIntIngressCall{
 		{"FromBigInt", FromBigInt},
@@ -419,6 +431,7 @@ func TestFromBigIntOwnsExactScaleZeroResult(t *testing.T) {
 }
 
 func TestFromBigIntExactCohortAndOwnedSource(t *testing.T) {
+	t.Parallel()
 	fixtures := []string{
 		"0", "1", "-1", "4294967295", "4294967296", "-4294967297",
 		"18446744073709551615", "18446744073709551616", "340282366920938463463374607431768211455",
@@ -447,6 +460,7 @@ func TestFromBigIntExactCohortAndOwnedSource(t *testing.T) {
 }
 
 func TestFromBigIntSeededIndependentOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(0xdec018))
 	for i := range 512 {
 		width := 1 + r.Intn(1030)
@@ -606,6 +620,7 @@ func TestFromBigIntRejectsMalformedSourceBeforeQuota(t *testing.T) {
 }
 
 func TestFromBigIntSetBitsNormalizationAndInteriorZero(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		words []big.Word
@@ -635,6 +650,7 @@ func TestFromBigIntSetBitsNormalizationAndInteriorZero(t *testing.T) {
 // 386 a 134,217,729-word source has 2^32+1 bits while big.Int.BitLen wraps to
 // one, and the checked metadata length refuses it at input cap one.
 func TestFromBigIntSourceBitLength386Wrap(t *testing.T) {
+	t.Parallel()
 	wordCount := uint64(134217729)
 	n, ok := bigIntIngressSafeBitLength(wordCount, 1, 32)
 	if !ok || n != 1<<32+1 || int32((wordCount-1)*32+1) != 1 {
@@ -650,6 +666,7 @@ func TestFromBigIntSourceBitLength386Wrap(t *testing.T) {
 }
 
 func TestFromBigIntSourceBitLengthCheckedMetadata(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ words, top, width, want uint64 }{
 		{1, 1, 32, 1}, {2, 1, 32, 33}, {134217729, 1, 32, 1<<32 + 1},
 		{1, 1, 64, 1}, {2, 1, 64, 65},
@@ -669,6 +686,7 @@ func TestFromBigIntSourceBitLengthCheckedMetadata(t *testing.T) {
 }
 
 func TestFromBigIntPhysicalPlanBoundaries(t *testing.T) {
+	t.Parallel()
 	target := bigIntIngressRuntimeTarget()
 	x := bigIntFixture(t, "18446744073709551617")
 	n := uint64(x.BitLen())
@@ -756,6 +774,7 @@ func TestFromBigIntRefusesBeforeAllocating(t *testing.T) {
 // mutation reaches neither the source nor its shallow copies, and a
 // fractional value returns nil with NonIntegral.
 func TestBigIntEgressIsNumericAndFresh(t *testing.T) {
+	t.Parallel()
 	large := "-" + strings.Repeat("9", 120)
 	for _, tc := range []struct {
 		name string
@@ -800,6 +819,7 @@ func TestBigIntEgressIsNumericAndFresh(t *testing.T) {
 }
 
 func TestBigIntExactOracleAndFreshOwnership(t *testing.T) {
+	t.Parallel()
 	coefficients := []string{"0", "1", "-1", "100", "-100", "1000000000", "1000000001", "-1000000001", "18446744073709551616", "-" + strings.Repeat("9", 160)}
 	exponents := []int{-25, -20, -9, -2, -1, 0, 1, 2, 9, 20, 25}
 	for _, coefficient := range coefficients {
@@ -830,6 +850,7 @@ func TestBigIntExactOracleAndFreshOwnership(t *testing.T) {
 }
 
 func TestBigIntZeroExponentEndpoints(t *testing.T) {
+	t.Parallel()
 	for _, exponent := range []int32{math.MinInt32, math.MaxInt32} {
 		d := New(0, exponent)
 		got, err := d.BigIntWithBudget(nil, Budget{MaxInputDigits: 1, MaxDigits: 1, MaxWork: 1})
@@ -844,6 +865,7 @@ func TestBigIntZeroExponentEndpoints(t *testing.T) {
 }
 
 func TestBigIntQuotaPriorityAndExactCaps(t *testing.T) {
+	t.Parallel()
 	integral := MustParse("12000E-2") // d=5, L=3, W=(1+1)^2+2=6
 	for _, budget := range []Budget{{MaxInputDigits: 4}, {MaxWork: 5}, {MaxDigits: 2}} {
 		got, err := integral.BigIntWithBudget(nil, budget)
@@ -866,6 +888,7 @@ func TestBigIntQuotaPriorityAndExactCaps(t *testing.T) {
 }
 
 func TestBigIntPositiveExponentQuotaCaps(t *testing.T) {
+	t.Parallel()
 	d := New(12, 2) // d=2, L=4, W=(1+1)^2+2=6
 	for _, budget := range []Budget{{MaxInputDigits: 1}, {MaxDigits: 3}, {MaxWork: 5}} {
 		got, err := d.BigIntWithBudget(nil, budget)
@@ -903,6 +926,7 @@ func TestBigIntRefusesBeforeAllocatingResult(t *testing.T) {
 }
 
 func TestBigIntCrossLimbOracle(t *testing.T) {
+	t.Parallel()
 	for drop := 1; drop <= 27; drop++ {
 		for _, sign := range []string{"", "-"} {
 			coefficient := sign + "17" + strings.Repeat("0", drop)
@@ -936,6 +960,7 @@ func TestBigIntCrossLimbOracle(t *testing.T) {
 }
 
 func TestBigIntPhysicalPlanBoundaries(t *testing.T) {
+	t.Parallel()
 	if size := reflect.TypeFor[big.Int]().Size(); uint64(size) > bigIntObjectBytes {
 		t.Fatalf("Go big.Int object size %d exceeds planned constant", size)
 	}
@@ -968,6 +993,7 @@ func hostBigIntTarget(maxObject, maxAddress uint64) bigIntTarget {
 // TestBigIntRuntimeLimitsMatchGoMalloc pins the Go 1.27.1 heapAddrBits and
 // maxAlloc map shared by both conversion directions.
 func TestBigIntRuntimeLimitsMatchGoMalloc(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		goos, goarch          string
 		wordBits              uint64
@@ -1011,6 +1037,7 @@ func TestBigIntRuntimeLimitsMatchGoMalloc(t *testing.T) {
 // scale zero; nil and zero-top big.Int sources are ConversionSyntax and a
 // checked refusal is InsufficientStorage with no result.
 func TestExactIntegerIngressAcrossCarriers(t *testing.T) {
+	t.Parallel()
 	for _, v := range []int64{math.MinInt64, -1, 0, 1, math.MaxInt64} {
 		if got := FromInt64(v); got.exponent() != 0 || got.String() != strconv.FormatInt(v, 10) {
 			t.Fatalf("FromInt64(%d) = %s exponent %d", v, got, got.exponent())
@@ -1043,6 +1070,7 @@ func TestExactIntegerIngressAcrossCarriers(t *testing.T) {
 // the caller may mutate the returned value, without changing the other side
 // or its shallow copies.
 func TestBigIntegerBoundaryOwnsData(t *testing.T) {
+	t.Parallel()
 	literal := "-" + strings.Repeat("31415926535", 10)
 	source := bigIntFixture(t, literal)
 	d, err := FromBigInt(source)
@@ -1116,6 +1144,7 @@ func TestFromBigIntHugeSourceRefusedBelowEnvelope(t *testing.T) {
 // with zero conditions. Every failure pairs a zero or nil result with an
 // *Error; cohorts of integral values convert.
 func TestIntegerConversionTypedCauses(t *testing.T) {
+	t.Parallel()
 	zeroTopWords := []big.Word{1, 1}
 	zeroTop := new(big.Int).SetBits(zeroTopWords)
 	zeroTopWords[1] = 0 // raw mutation leaves a nonempty zero-top Bits view
@@ -1177,6 +1206,7 @@ func TestIntegerConversionTypedCauses(t *testing.T) {
 // give identical results and causes through the bare form and the
 // zero-budget form.
 func TestIntegerConversionSignatures(t *testing.T) {
+	t.Parallel()
 	var (
 		fromBig       func(*big.Int) (Decimal, error)                   = FromBigInt
 		fromBigBudget func(*big.Int, Budget) (Decimal, error)           = FromBigIntWithBudget
@@ -1632,6 +1662,7 @@ func TestBigIntRatReuseDestination(t *testing.T) {
 // around the word and inline boundaries, both signs, scaled and exactly
 // divisible exponents, the fractional refusal and a reused destination.
 func TestBigIntInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(0x626967))
 	general := Budget{MaxWork: math.MaxUint64}
 	var ingress, egress, fractional int
@@ -1697,6 +1728,7 @@ func TestBigIntInlineMatchesGeneral(t *testing.T) {
 // bigIntGeneral egress (odd/even limbs and positive exponents mod 18) against
 // math/big.
 func TestBigIntFillPairedAndGeneralPairedMatchBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261206))
 	one := big.NewInt(1)
 	// Bit widths spanning inline (<=128), tier-1 <=16 limbs (~470 bits),

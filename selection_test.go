@@ -12,6 +12,7 @@ import (
 )
 
 func TestSelectionSignaturesAndSignCohorts(t *testing.T) {
+	t.Parallel()
 	var _ func(Decimal) Decimal = Decimal.Neg
 	var _ func(Decimal) Decimal = Decimal.Abs
 	var _ func(Decimal) int = Decimal.Sign
@@ -54,6 +55,7 @@ func TestSelectionSignaturesAndSignCohorts(t *testing.T) {
 }
 
 func TestSelectionMinMaxCohortTies(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		a, b, min, max string
 		tie            bool
@@ -102,6 +104,7 @@ func selectionAbs32(v int32) uint32 {
 }
 
 func TestSelectionIndependentRatOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260924))
 	for i := range 256 {
 		ac, bc := rng.Int63n(2_000_001)-1_000_000, rng.Int63n(2_000_001)-1_000_000
@@ -125,6 +128,7 @@ func TestSelectionIndependentRatOracle(t *testing.T) {
 }
 
 func TestSelectionExponentEdgesAndSlowOwnership(t *testing.T) {
+	t.Parallel()
 	checkPair := func(name string, a, b, wantMin, wantMax Decimal) {
 		t.Helper()
 		for _, pair := range [][2]Decimal{{a, b}, {b, a}} {
@@ -189,6 +193,7 @@ func TestSelectionExponentEdgesAndSlowOwnership(t *testing.T) {
 }
 
 func TestSelectionConcurrentSharedSlowReads(t *testing.T) {
+	t.Parallel()
 	shared := MustParse(strings.Repeat("7", 500) + "E-200")
 	if shared.slow == nil {
 		t.Fatal("expected slow storage")

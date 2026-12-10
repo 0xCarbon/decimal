@@ -71,18 +71,20 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - name: gofmt
         if: env.SKIP != 'true'
         run: make fmt-check
-      - name: go vet (both profiles)
+      - name: go vet (simd, scalar and purego profiles)
         if: env.SKIP != 'true'
         run: make vet
       - name: go vet (incumbent harness)
         if: env.SKIP != 'true'
         working-directory: benchmarks/incumbents
-        run: go vet ./...
+        run: |
+          GOEXPERIMENT=simd go vet ./...
+          GOEXPERIMENT= go vet ./...
       - name: checkdeps
         if: env.SKIP != 'true'
         run: make checkdeps
@@ -118,7 +120,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - name: go test
         if: env.SKIP != 'true'
@@ -126,6 +128,35 @@ jobs:
         run: |
           if [ "${{ matrix.profile }}" = simd ]; then export GOEXPERIMENT=simd; else export GOEXPERIMENT=; fi
           go test -count=1 -timeout 25m ./...
+      - name: go test (purego)
+        if: env.SKIP != 'true' && matrix.os == 'ubuntu-latest' && matrix.profile == 'scalar'
+        shell: bash
+        run: GOEXPERIMENT= go test -tags purego -short -count=1 -timeout 15m ./...
+
+  test-race:
+    name: test (linux/amd64, race)
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SKIP: ${{ needs.changes.outputs.docs_only == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SKIP != 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: env.SKIP != 'true'
+        with:
+          go-version: "^1.27.5"
+          check-latest: true
+      - name: go test -race -short
+        if: env.SKIP != 'true'
+        env:
+          CGO_ENABLED: "1"
+          GOEXPERIMENT: simd
+        run: go test -race -short -count=1 -timeout 15m ./...
 
   test-386:
     name: test (linux/386, ${{ matrix.profile }})
@@ -147,7 +178,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - name: go test
         if: env.SKIP != 'true'
@@ -177,7 +208,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.SKIP != 'true'
@@ -202,7 +233,7 @@ jobs:
           env -i PATH="$(go env GOROOT)/lib/wasm:$PATH" HOME="$HOME" \
             GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" \
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=js GOARCH=wasm GOEXPERIMENT="$profile" \
-            go test -count=1 -timeout 40m . ./benchmarks ./tools/oracle
+            go test -count=1 -timeout 40m . ./benchmarks/... ./tools/oracle
 
   conformance:
     name: decTest conformance (${{ matrix.profile }})
@@ -224,7 +255,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - name: cache the decTest corpus
         if: env.SKIP != 'true'
@@ -254,7 +285,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       - name: fuzz every target for 20 s
         if: env.SKIP != 'true'
@@ -279,7 +310,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
       # The fixed-seed differential runs in every go test; this job searches
       # a fresh seed per run. Reproduce a failure with the printed seed.
@@ -303,10 +334,17 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: env.SKIP != 'true'
         with:
-          go-version: "1.27.x"
+          go-version: "^1.27.5"
           check-latest: true
           cache-dependency-path: benchmarks/incumbents/go.sum
+      - name: verify benchmarks/workloads compilation and tests
+        if: env.SKIP != 'true'
+        env:
+          GOEXPERIMENT: simd
+        run: go test -count=1 ./benchmarks/workloads/...
       - name: accuracy preconditions and one iteration of every row
         if: env.SKIP != 'true'
         working-directory: benchmarks/incumbents
+        env:
+          GOEXPERIMENT: simd
         run: go test -count=1 -run . -bench . -benchtime 1x ./...

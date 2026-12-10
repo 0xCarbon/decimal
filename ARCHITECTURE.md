@@ -7,7 +7,7 @@ states what it promises.
 
 ## Layout
 
-One Go module, `github.com/0xCarbon/decimal`, pure Go 1.27.1,
+One Go module, `github.com/0xCarbon/decimal`, pure Go 1.27.5,
 `CGO_ENABLED=0` everywhere. The single public package `decimal` lives at
 the module root. The Makefile and CI build with `GOEXPERIMENT=simd` by
 default; a plain `go build` selects the scalar files, and the scalar
