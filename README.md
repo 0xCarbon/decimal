@@ -241,54 +241,100 @@ first checks its results against a `math/big` oracle; a library that
 cannot produce the oracle's result for a workload is excluded from that
 row rather than timed.
 
-The table gives medians of interleaved rounds (AMD Ryzen 9 5900XT,
-Go 1.27.5 `linux/amd64`, built with `GOEXPERIMENT=simd`, 2026-12-10).
-Speedup is the fastest incumbent's time divided by `decimal`'s time,
-using the medians shown (above `1.00x` is faster).
+The table gives medians of 10 interleaved quiet rounds on **AMD EPYC 9354
+Genoa** (`linux/amd64`, Go 1.27.5, `GOEXPERIMENT=simd`, active tier `avx512`,
+2026-12-11). Speedup is the fastest incumbent's median divided by `decimal`'s
+median (above `1.00x` is faster); across all 102 F1–F12 variants (306 metric
+rows), `decimal` records 270 dominates, 15 matches, 8 unseparated, and 13
+structural shortfalls (with Mann–Whitney `p < 0.001` on every dominant row).
 
 | family | workload | fastest incumbent | `decimal` time | incumbent time | speedup |
 | --- | --- | --- | ---: | ---: | ---: |
-| F1 parse | `"1234.56"` | govalues | 10.6 ns | 21.9 ns | 2.07x |
-|  | 19-digit integer | govalues | 10.2 ns | 50.1 ns | 4.91x |
-|  | 40 digits | shopspring | 77.5 ns | 343 ns | 4.43x |
-|  | exponent form | shopspring | 12.4 ns | 53.9 ns | 4.35x |
-| F2 aggregate | 1000 exact mixed-scale additions | govalues | 5.10 µs | 7.95 µs | 1.56x |
-| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 2.59 µs | 13.0 µs | 5.02x |
-| F4 format | plain | govalues | 16.6 ns | 21.3 ns | 1.28x |
-|  | fixed, 2 places | govalues | 20.0 ns | 26.4 ns | 1.32x |
-|  | scientific | apd | 26.2 ns | 122 ns | 4.66x |
-| F5 map key | 1024 string keys | govalues | 118 µs | 158 µs | 1.34x |
-| F6 tight arithmetic | add, 19 digits | ericlagergren | 3.35 ns | 22.4 ns | 6.69x |
-|  | multiply, 19 digits | ericlagergren | 3.46 ns | 23.6 ns | 6.82x |
-|  | divide to 2 places | shopspring | 16.0 ns | 149 ns | 9.31x |
-|  | divide by 4 | shopspring | 10.6 ns | 101 ns | 9.53x |
-|  | compare | shopspring | 2.21 ns | 6.53 ns | 2.95x |
-| F7 JSON | encode + decode, bare number | govalues | 37.1 ns | 60.8 ns | 1.64x |
-|  | encode + decode, quoted number | govalues | 34.5 ns | 65.8 ns | 1.91x |
-| F8 `database/sql` | Valuer + Scan | govalues | 754 ns | 756 ns | 1.00x |
-|  | `SQLDecimal` compose | apd | 611 ns | 576 ns | 0.94x |
-|  | `NullDecimal` round trip | govalues | 685 ns | 724 ns | 1.06x |
-| F9 transcendentals | `Exp` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 214 ns / 770 ns | 6.50 µs / 18.3 µs | **30.4x / 23.8x** |
-|  | `Ln` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 344 ns / 825 ns | 26.2 µs / 49.3 µs | **76.0x / 59.8x** |
-|  | `Sin` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 312 ns / 968 ns | 55.4 µs / 70.6 µs | **177x / 73.0x** |
-|  | `Atan` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 328 ns / 943 ns | 26.8 µs / 47.8 µs | **81.8x / 50.7x** |
-|  | `PowDecimal` (`p=16` / `p=34`, 0 allocs) | govalues / ericlagergren | 490 ns / 1.29 µs | 53.6 µs / 81.5 µs | **109x / 63.2x** |
-| F10 wide arithmetic | `Context.Mul` 1500 digits | ericlagergren | 192 ns | 3.59 µs | **18.7x** |
-|  | `FromRat` (`Decimal128`) | ericlagergren | 20.9 ns | 155 ns | **7.42x** |
-| F11 I/O & SIMD | `Parse` 22d / 34d (0 allocs) | shopspring | 9.89 ns / 17.7 ns | 258 ns / 311 ns | **26.1x / 17.6x** |
-|  | `UnmarshalJSON` 22d / 34d (0 allocs) | shopspring | 11.5 ns / 16.7 ns | 267 ns / 336 ns | **23.2x / 20.1x** |
-|  | `AppendText` `$1M+` / `e=-4` / `e=-8` (0 allocs) | govalues | 9.32 ns / 9.39 ns / 9.72 ns | 14.4 ns / 14.4 ns / 17.3 ns | **1.55x–1.78x** |
-| F12 GC & batch | `Sum` 1000 same-scale values (SIMD) | govalues | 371 ns | 1.17 µs | **3.15x** |
+| F1 parse | `"1234.56"` | govalues | 15.0 ns | 30.8 ns | 2.05x |
+|  | 19-digit integer | govalues | 15.2 ns | 71.5 ns | 4.70x |
+|  | 40 digits | shopspring | 160 ns | 946 ns | 5.91x |
+|  | exponent form | ericlagergren | 19.3 ns | 152 ns | 7.88x |
+| F2 aggregate | 1000 exact mixed-scale additions | govalues | 7.39 µs | 9.55 µs | 1.29x |
+| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.47 µs | 17.4 µs | 5.00x |
+| F4 format | plain | govalues | 40.8 ns | 44.2 ns | 1.08x |
+|  | fixed, 2 places | govalues | 50.1 ns | 53.8 ns | 1.07x |
+|  | scientific | apd | 51.2 ns | 140 ns | 2.73x |
+| F5 map key | 1024 string keys | govalues | 215 µs | 239 µs | 1.11x |
+| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.43 ns | 31.9 ns | 7.20x |
+|  | multiply, 19 digits | ericlagergren | 4.98 ns | 31.0 ns | 6.22x |
+|  | divide to 2 places | shopspring | 20.4 ns | 406 ns | 19.9x |
+|  | divide by 4 | shopspring | 11.8 ns | 270 ns | 22.9x |
+|  | compare | shopspring | 3.15 ns | 7.70 ns | 2.44x |
+| F7 JSON | encode + decode, bare number | govalues | 79.3 ns | 144 ns | 1.82x |
+|  | encode + decode, quoted number | govalues | 80.3 ns | 140 ns | 1.74x |
+| F8 `database/sql` | Valuer + Scan | govalues | 1.87 µs | 1.90 µs | 1.02x |
+|  | `SQLDecimal` compose | apd | 1.40 µs | 1.49 µs | 1.06x |
+|  | `NullDecimal` round trip | govalues | 1.85 µs | 1.87 µs | 1.01x |
+| F9 transcendentals | `Exp` (`p=16` / `p=34`, 0 allocs) | apd / ericlagergren | 285 ns / 1.30 µs | 11.3 µs / 39.6 µs | **39.7x / 30.6x** |
+|  | `Ln` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 538 ns / 1.33 µs | 62.0 µs / 121 µs | **115x / 90.5x** |
+|  | `Sin` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 499 ns / 1.57 µs | 115 µs / 157 µs | **231x / 99.9x** |
+|  | `Atan` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 514 ns / 1.55 µs | 58.1 µs / 114 µs | **113x / 73.7x** |
+|  | `PowDecimal` (`p=16` / `p=34`, 0 allocs) | govalues / ericlagergren | 758 ns / 2.07 µs | 99.6 µs / 200 µs | **131x / 96.5x** |
+| F10 wide arithmetic | `QuoRem` wide | ericlagergren | 528 ns | 1.22 µs | **2.32x** |
+|  | `Context.Mul` 1500 digits | ericlagergren | 289 ns | 8.34 µs | **28.8x** |
+|  | `FromRat` (`Decimal128`) | ericlagergren | 23.6 ns | 381 ns | **16.1x** |
+| F11 I/O & SIMD | `Parse` 22d / 34d (0 allocs) | shopspring | 14.4 ns / 20.9 ns | 661 ns / 865 ns | **45.9x / 41.4x** |
+|  | `UnmarshalJSON` 22d / 34d (0 allocs) | shopspring | 14.7 ns / 20.9 ns | 734 ns / 915 ns | **49.9x / 43.8x** |
+|  | `AppendText` `$1M+` / `e=-4` / `e=-8` (0 allocs) | govalues | 14.5 ns / 15.1 ns / 14.8 ns | 20.3 ns / 22.2 ns / 25.0 ns | **1.40x–1.69x** |
+| F12 GC & batch | `Sum` 1000 same-scale values (AVX-512) | govalues | 445 ns | 1.64 µs | **3.68x** |
+|  | `Sum` 1000 mixed-scale values (AVX-512) | govalues | 879 ns | 3.65 µs | **4.16x** |
 
 Across F1–F7 and F9–F12, `decimal` leads the fastest incumbent while
 allocating zero bytes on inline paths (including all 19 transcendental
-functions at `p ≤ 34`, 22d–38d parsing/JSON, wide-scale `AppendText`,
-Dragonbox `FromFloat64` at ~8 ns, and 3–5 byte `AppendBinary` round-trips
-at ~8 ns). In F8 (`database/sql`) and F12 `gc-slice-1m`, arbitrary-precision
-`Decimal` (32 bytes with one `noscan` slow pointer) ties fixed-19-digit
-`govalues` on throughput; workloads that need pointer-free 16-byte
-storage for zero GC scanning and SQL/columnar density can use
-`core/fixed.Dec64` and `core/fixed.NullDec64`.
+functions at `p ≤ 34`—and winning all 48 F9 `p=16..300` variants on both time
+and memory—22d–38d parsing/JSON, wide-scale `AppendText`, Dragonbox
+`FromFloat64`, and 3–5 byte `AppendBinary` round-trips). Remaining shortfalls
+are architectural trade-offs: 500d/5000d `FromBigInt`/`BigInt` (base-10^18
+radix conversion vs `math/big`-backed wrappers) and F8 `database/sql` / F12
+`gc-slice-1m` (32-byte arbitrary-precision `Decimal` with one `noscan` slow
+pointer vs fixed-19-digit 16-byte `govalues`); workloads that need
+pointer-free 16-byte storage for zero GC scanning and SQL/columnar density
+can use `core/fixed.Dec64` and `core/fixed.NullDec64`.
+
+### `arm64` NEON summary, SIMD scaling, and portability verification
+
+- **NVIDIA GB10 (`linux/arm64`, 10× ARM Cortex-X925 @ 3.90 GHz, Go 1.27.5,
+  `GOEXPERIMENT=simd`, active tier `neon`, 10 quiet interleaved rounds):**
+  271 dominates, 15 matches, 6 unseparated, and 14 shortfalls across 306
+  F1–F12 rows (91/102 `ns/op` wins, `p < 0.001`). Representative medians vs
+  the fastest incumbent: F1 `Parse` `"1234.56"` `9.46 ns` (`1.85x`) and
+  19-digit `9.99 ns` (`4.04x`); F3 money loop `2.39 µs` (`4.92x`); F6 tight
+  arithmetic `2.12–14.8 ns` (`2.17x–14.0x`, 0 allocs); F7 JSON `35.9 ns`
+  (`1.24x`); F9 transcendentals `184–382 ns` at `p=16` (`31.2x–199x`, 0
+  allocs) and `684 ns–1.11 µs` at `p=34` (`25.3x–81.5x`, 0 allocs); F10
+  `QuoRem` wide `244 ns` (`2.09x`) and `Mul` 1500d `208 ns` (`19.9x`); F11
+  `Parse` 22d/34d `7.53 ns / 12.8 ns` (`37.6x / 28.9x`, 0 allocs); F12
+  1000-element `Sum` `570 ns` same-scale (`1.75x`) and `1.37 µs` mixed-scale
+  (`1.19x`).
+- **SIMD tier scaling (`make bench-simd-tiers BENCH_COUNT=10`, `GOEXPERIMENT=simd` vs scalar/SWAR, `p < 0.001`):**
+  - **AMD EPYC 9354 (`avx512`):** 0% regression on short 6B–34B inputs;
+    `F11` `scan-bytes` `-53.4%` at 1 KB (`1255 MB/s`) and `-61.2%` at 64 KB
+    (`1654 MB/s`, `+157.4%` throughput); `scan-string` `-18.9%` at 34 B and
+    `-57.7%` at 64 KB (`1458 MB/s`); `F12` 1000-element batch `Sum`
+    `-72.5%` (`3.64x`, `1596 → 438 ns`) same-scale `Decimal`, `-79.6%`
+    (`4.91x`, `1322 → 269 ns`) same-scale `fixed.Dec64`, `-77.6%` (`4.48x`,
+    `3214 → 718 ns`) mixed-scale `Decimal`, and `-86.4%` (`7.36x`,
+    `2832 → 385 ns`) mixed-scale `fixed.Dec64`.
+  - **NVIDIA GB10 (`neon`):** `F11` `scan-bytes` `-16.5%` at 34 B, `-33.1%`
+    at 1 KB (`2600 MB/s`), and `-42.7%` at 64 KB (`3579 MB/s`, `+74.5%`
+    throughput); `scan-string` `-18.5%` at 34 B and `-40.9%` at 64 KB
+    (`3430 MB/s`); `F12` 1000-element batch `Sum` `-44.4%` (`1.80x`,
+    `1022 → 568 ns`) same-scale `Decimal`, `-32.3%` (`1.48x`) same-scale
+    `fixed.Dec64`, `-26.6%` (`1.36x`) mixed-scale `Decimal`, and `-29.4%`
+    (`1.42x`) mixed-scale `fixed.Dec64`.
+- **Live portability verification ([testdata/portable-results.sha256](testdata/portable-results.sha256)):**
+  `TestPortableResultDigest` (56,195 operations, SHA-256
+  `1d01804d5f62564fa15c61bfecdbbd06fd03f8d7abb677108a84767f22cbaaa6`) passes
+  bit-for-bit across `GOEXPERIMENT=simd`, scalar (`GOEXPERIMENT=`), and
+  `-tags purego` in live runs on `linux/amd64` (AVX-512 on EPYC 9354 and
+  AVX2), `linux/arm64` (NEON on GB10), `linux/386`, and `js/wasm`, alongside
+  clean cross-target verification for `darwin/arm64` and `windows/amd64`
+  (covering all 6 target platforms).
 
 To reproduce a quick run:
 

@@ -87,6 +87,7 @@ func hasPointerFields(t reflect.Type) bool {
 
 func TestLayoutSizesAndNoScan(t *testing.T) {
 	t.Parallel()
+	nullAlign := uintptr(reflect.TypeFor[fixed.Dec64]().Align())
 	cases := []struct {
 		name     string
 		typ      reflect.Type
@@ -95,8 +96,8 @@ func TestLayoutSizesAndNoScan(t *testing.T) {
 	}{
 		{"Dec64", reflect.TypeFor[fixed.Dec64](), unsafeutil.Sizeof[fixed.Dec64](), 16},
 		{"Dec128", reflect.TypeFor[fixed.Dec128](), unsafeutil.Sizeof[fixed.Dec128](), 24},
-		{"NullDec64", reflect.TypeFor[fixed.NullDec64](), unsafeutil.Sizeof[fixed.NullDec64](), 24},
-		{"NullDec128", reflect.TypeFor[fixed.NullDec128](), unsafeutil.Sizeof[fixed.NullDec128](), 32},
+		{"NullDec64", reflect.TypeFor[fixed.NullDec64](), unsafeutil.Sizeof[fixed.NullDec64](), 16 + nullAlign},
+		{"NullDec128", reflect.TypeFor[fixed.NullDec128](), unsafeutil.Sizeof[fixed.NullDec128](), 24 + nullAlign},
 	}
 	for _, tc := range cases {
 		if tc.typ.Size() != tc.wantSize || tc.unsafeSz != tc.wantSize {

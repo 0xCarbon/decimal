@@ -1508,7 +1508,7 @@ func bigIntIngressPlanOracle(n uint64, target bigIntTarget) (outputBytes, source
 	words.Quo(words, wb)
 	source := new(big.Int).Mul(words, new(big.Int).Quo(wb, big.NewInt(8)))
 	maxInt, maxObject := new(big.Int).SetUint64(target.maxInt), new(big.Int).SetUint64(target.maxObjectBytes)
-	maxLimbs := new(big.Int).SetUint64(maxPhysicalLimbs)
+	maxLimbs := new(big.Int).SetUint64(decimalSlowLenMax)
 	total := new(big.Int).Add(bigIntPlanRound(output), bigIntPlanRound(holder))
 	total.Add(total, bigIntPlanRound(source))
 	fits = limbs.Cmp(maxInt) <= 0 && limbs.Cmp(maxLimbs) <= 0 && output.Cmp(maxInt) <= 0 && words.Cmp(maxInt) <= 0 && source.Cmp(maxInt) <= 0 &&

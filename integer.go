@@ -291,7 +291,7 @@ func bigIntIngressPreflight(n uint64, budget Budget, target bigIntTarget) (bigIn
 		}
 	}
 	plan.outputBytes, ok = arithmeticMul(plan.limbs, 8)
-	if !ok || plan.limbs > target.maxInt || plan.limbs > maxPhysicalLimbs || plan.outputBytes > target.maxInt || plan.holderBytes > target.maxInt {
+	if !ok || plan.limbs > target.maxInt || plan.limbs > decimalSlowLenMax || plan.outputBytes > target.maxInt || plan.holderBytes > target.maxInt {
 		return bigIntIngressPlan{}, false
 	}
 	sourceWords := 1 + (n-1)/target.wordBits

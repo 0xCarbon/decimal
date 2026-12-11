@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // echoDriver is a stdlib-only database/sql driver whose single query
@@ -926,11 +927,11 @@ func TestScanMathBigExponentPrecharge(t *testing.T) {
 			if !errors.Is(estErr, ErrExponentRange) {
 				t.Errorf("exponent estimator: %v", estErr)
 			}
-		} else if runtime.GOARCH == "wasm" {
-			// Go's wasm int is 64-bit, but its linear-memory address window
-			// cannot admit this in-domain result plan.
+		} else if tariff.RuntimeTarget().MaxAddressBytes <= 1<<32 {
+			// A target whose address window is at most 4 GiB cannot admit this
+			// in-domain result plan.
 			if !errors.Is(estErr, ErrInsufficientStorage) {
-				t.Errorf("wasm physical-plan estimator: %v", estErr)
+				t.Errorf("narrow-address physical-plan estimator: %v", estErr)
 			}
 		} else if estErr != nil {
 			t.Errorf("in-domain exponent estimator: %v", estErr)

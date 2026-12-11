@@ -588,7 +588,7 @@ func bigIntIngressPreflight(n uint64, budget Budget, target targetLimits) (bigIn
 		}
 	}
 	outputBytes, ok := checkedMul(plan.limbs, 8)
-	if !ok || plan.limbs > target.maxInt || plan.limbs > maxPhysicalLimbs || outputBytes > target.maxInt || slowHolderBytes > target.maxInt {
+	if !ok || plan.limbs > target.maxInt || plan.limbs > (uint64(1)<<29)-1 || outputBytes > target.maxInt || slowHolderBytes > target.maxInt {
 		return bigIntIngressPlan{}, false
 	}
 	sourceWords := 1 + (n-1)/target.wordBits

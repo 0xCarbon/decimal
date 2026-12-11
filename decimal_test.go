@@ -793,10 +793,10 @@ func TestDecimalRepresentationRejectsInvalidBands(t *testing.T) {
 // >81-digit slow values under the default (!purego) build.
 func TestDecimalLayout(t *testing.T) {
 	dt := reflect.TypeFor[Decimal]()
-	if dt.Size() != 32 {
-		t.Fatalf("sizeof(Decimal) = %d, want 32", dt.Size())
-	}
 	if bits.UintSize == 64 {
+		if dt.Size() != 32 {
+			t.Fatalf("sizeof(Decimal) = %d, want 32", dt.Size())
+		}
 		slowField, ok := dt.FieldByName("slow")
 		if !ok || slowField.Offset != 0 || slowField.Type.Size() != 8 {
 			t.Fatalf("Decimal.slow field = %+v, want offset 0 size 8", slowField)
@@ -813,6 +813,15 @@ func TestDecimalLayout(t *testing.T) {
 		st := reflect.TypeFor[SumShape]()
 		if st.Size() != 32 {
 			t.Fatalf("sizeof(SumShape) = %d, want 32", st.Size())
+		}
+	} else {
+		want := uintptr(24) + uintptr(dt.Align())
+		if dt.Size() != want {
+			t.Fatalf("sizeof(Decimal) = %d, want %d", dt.Size(), want)
+		}
+		slowField, ok := dt.FieldByName("slow")
+		if !ok || slowField.Offset != 0 || slowField.Type.Size() != 4 {
+			t.Fatalf("Decimal.slow field = %+v, want offset 0 size 4", slowField)
 		}
 	}
 	if slowHolderBytes == 0 {
