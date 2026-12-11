@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"math/rand"
 	randv2 "math/rand/v2"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -916,8 +918,8 @@ func TestFixedAllocatesExactBytes(t *testing.T) {
 
 // plannedFixed is the general Fixed path: planDisplay plus render.
 func plannedFixed(d Decimal, places uint64) (string, error) {
-	p, err := d.planDisplay(displayFixed, places, displayOptions{}, "Fixed")
-	if err != nil {
+	var p displayPlan
+	if err := d.planDisplay(&p, displayFixed, places, displayOptions{}, "Fixed"); err != nil {
 		return "", err
 	}
 	return p.render(), nil
@@ -1505,5 +1507,133 @@ func TestDisplayPackedFastPathsMatchPlanner(t *testing.T) {
 	if expOneDigit < 100 || expTwoDigits < 100 || expThreePlusDigits < 100 || zeroShortPlaces < 50 || widePlaces < 100 {
 		t.Fatalf("vacuous Scientific coverage: expOne=%d expTwo=%d expThreePlus=%d zeroShort=%d widePlaces=%d",
 			expOneDigit, expTwoDigits, expThreePlusDigits, zeroShortPlaces, widePlaces)
+	}
+}
+
+// TestFormatInlineZeroAlloc verifies that Decimal.Format performs zero heap
+// allocations across all inline verbs (%v, %+v, %#v, %s, %f, %e, width/padding)
+// when the caller passes &d (avoiding caller-side value boxing into any).
+func TestFormatInlineZeroAlloc(t *testing.T) {
+	values := []Decimal{
+		{},
+		MustParse("0.00"),
+		MustParse("12345.67"),
+		MustParse("-987654.32"),
+		MustParse("12345678.90123456"),
+		MustParse("-123456789012345678901234567890.123456"),
+		MustParse("1.23E-10"),
+	}
+	verbs := []string{
+		"%v", "%+v", "%#v", "%s", "%f", "%.2f", "%12.2f", "%-12.2f",
+		"%.6f", "%e", "%.4e", "%14.4e", "%-14.4e", "%20v", "%40#v",
+	}
+	// Under -race, Go's sync.Pool randomly drops fmt's internal *pp printer
+	// and race instrumentation alters escape behavior, so skip the strict
+	// 0-alloc check when built with -race (still verified on simd/scalar/purego).
+	raceBuild := false
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if s.Key == "-race" && s.Value == "true" {
+				raceBuild = true
+				break
+			}
+		}
+	}
+	for _, val := range values {
+		d := val
+		for _, format := range verbs {
+			// Verify correctness first.
+			got := fmt.Sprintf(format, &d)
+			want := fmt.Sprintf(format, d)
+			if got != want {
+				t.Fatalf("Sprintf(%q, &%v) = %q, want %q", format, d, got, want)
+			}
+			if !raceBuild {
+				allocs := testing.AllocsPerRun(200, func() {
+					_, _ = fmt.Fprintf(io.Discard, format, &d)
+				})
+				if allocs != 0 {
+					t.Fatalf("Fprintf(%q, &%v) allocated %.1f times/op, want 0", format, d, allocs)
+				}
+			}
+		}
+	}
+}
+
+// TestDisplaySlowLimbWiseEdgeCases pins limb-wise slow rounding, multi-limb
+// carry propagation, dot placement on every limb boundary, and rendering across
+// the 128-byte stack and 512-byte chunk boundaries against big.Rat oracles.
+func TestDisplaySlowLimbWiseEdgeCases(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		input string
+		fixed []int32
+		sci   []uint32
+	}{
+		// 1-digit top limb + 9s carry chain across 3 base-10^18 limbs (55 digits).
+		{
+			input: "5." + strings.Repeat("9", 54),
+			fixed: []int32{0, 1, 2, 17, 18, 19, 35, 36, 37, 54, 60, 140},
+			sci:   []uint32{1, 2, 18, 19, 36, 37, 54, 55, 60, 150},
+		},
+		// Full all-9s carry across multiple limbs (60 digits -> 61 digits on carry).
+		{
+			input: "-" + strings.Repeat("9", 20) + "." + strings.Repeat("9", 40),
+			fixed: []int32{0, 1, 17, 18, 19, 35, 36, 39, 40, 130},
+			sci:   []uint32{1, 2, 18, 19, 20, 38, 59, 60, 140},
+		},
+		// Non-9 interior digit inside a lower limb preceded by 9s across limb boundary.
+		{
+			input: "123456" + "8" + strings.Repeat("9", 35) + "." + strings.Repeat("9", 20) + "5",
+			fixed: []int32{0, 1, 17, 18, 19, 20, 21},
+			sci:   []uint32{1, 6, 7, 8, 24, 25, 42, 43, 62},
+		},
+		// Very small slow value with leading zeros after decimal point.
+		{
+			input: "0.00000" + strings.Repeat("1234567890", 5),
+			fixed: []int32{0, 4, 5, 6, 20, 55, 140},
+			sci:   []uint32{1, 2, 18, 19, 50, 140},
+		},
+		// >128-byte and >512-byte slow output crossing renderLarge chunk flushes.
+		{
+			input: strings.Repeat("7", 600) + "." + strings.Repeat("8", 20),
+			fixed: []int32{0, 5, 19, 20, 25},
+			sci:   []uint32{1, 50, 200, 620},
+		},
+	}
+	for _, tc := range cases {
+		d := MustParse(tc.input)
+		if d.slow == nil {
+			t.Fatalf("test prerequisite: %q must use slow storage", tc.input)
+		}
+		for _, places := range tc.fixed {
+			want := fixedRatOracle(t, tc.input, int(places))
+			got, err := d.Fixed(places, TiesToEven)
+			if err != nil || got != want {
+				t.Fatalf("Fixed(%d) of %q = %q, %v; want %q", places, tc.input, got, err, want)
+			}
+			app, err := (Context{rounding: TiesToEven}).AppendFixed([]byte("p:"), d, places)
+			if err != nil || string(app) != "p:"+want {
+				t.Fatalf("AppendFixed(%d) of %q = %q, %v; want %q", places, tc.input, app, err, "p:"+want)
+			}
+		}
+		for _, digits := range tc.sci {
+			got, err := d.Scientific(digits, TiesToEven)
+			if err != nil {
+				t.Fatalf("Scientific(%d) of %q: %v", digits, tc.input, err)
+			}
+			app, err := (Context{rounding: TiesToEven}).AppendScientific([]byte("s:"), d, digits)
+			if err != nil || string(app) != "s:"+got {
+				t.Fatalf("AppendScientific(%d) of %q = %q, %v; want %q", digits, tc.input, app, err, "s:"+got)
+			}
+		}
+		eng, err := d.Engineering()
+		if err != nil {
+			t.Fatalf("Engineering() of %q: %v", tc.input, err)
+		}
+		appEng, err := (Context{}).AppendEngineering([]byte("e:"), d)
+		if err != nil || string(appEng) != "e:"+eng {
+			t.Fatalf("AppendEngineering() of %q = %q, %v; want %q", tc.input, appEng, err, "e:"+eng)
+		}
 	}
 }

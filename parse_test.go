@@ -1270,8 +1270,12 @@ type parseInlinePins struct {
 func checkParseInline(t *testing.T, s string, budget Budget, pins *parseInlinePins) {
 	want := parseOracle(s, budget)
 	pins.cases++
-	c, _, _, inline := parseInline(s)
-	significant := wordDigits(c)
+	w, _, _, st := parseInline128(s, false)
+	if st == inlineSyntax && (want.code == nil || want.code == ErrExponentRange) {
+		t.Fatalf("%q under %+v: parseInline128 returned inlineSyntax, oracle %v", s, budget, want.code)
+	}
+	inline := st == inlineOK
+	significant := int(inlineDigits(w))
 	fast := inline && (budget.MaxInputBytes == 0 || uint64(len(s)) <= budget.MaxInputBytes) &&
 		(budget.MaxDigits == 0 || uint64(significant) <= budget.MaxDigits)
 	switch {
@@ -1394,7 +1398,15 @@ func sameParseFailure(a, b error) bool {
 // sig-1, sig, sig+1 and input budgets len-1, len. Fast-path and deferral
 // counts must exceed floors, and the fast path allocates nothing.
 func TestParseInlineMatchesGeneralPath(t *testing.T) {
-	for _, s := range []string{"1234.56", "-9999999999999999999", "1.2345E+5", "-0.000"} {
+	for _, s := range []string{
+		"1234.56",
+		"-9999999999999999999",
+		"1.2345E+5",
+		"-0.000",
+		"1234567890123456.123456",
+		"-1234567890123456789012345678.123456",
+		"99999999999999999999999999999999999999",
+	} {
 		b := []byte(s)
 		if n := testing.AllocsPerRun(100, func() { _, _ = Parse(s) }); n != 0 {
 			t.Errorf("Parse(%q) allocates %v", s, n)
@@ -1436,7 +1448,7 @@ func TestParseInlineMatchesGeneralPath(t *testing.T) {
 		"1234567890123456789012345678901", "+1234.5678", "-1234.5678", "1_000", "1e5x", "x1", "1..2", "1.2.3",
 		"--1", "+-1", "1e+-5", "1 ", " 1", "١", "1\x00", "0x10", "Inf", "NaN",
 	}
-	for digits := 1; digits <= 21; digits++ {
+	for digits := 1; digits <= 42; digits++ {
 		for _, d := range []string{"1", "9", "0"} {
 			body := "1" + strings.Repeat(d, digits-1)
 			directed = append(directed, body, "-"+body, body[:digits/2]+"."+body[digits/2:], body+"e-7", "0."+body)
@@ -1467,7 +1479,7 @@ func TestParseInlineMatchesGeneralPath(t *testing.T) {
 	}
 	for range randB {
 		// Well-formed literals with 1-21 digits, a point and an exponent.
-		digits := randDigitString(rng, 1+rng.IntN(21))
+		digits := randDigitString(rng, 1+rng.IntN(44))
 		point := rng.IntN(len(digits) + 1)
 		s := []string{"", "-", "+"}[rng.IntN(3)] + digits[:point] + "." + digits[point:]
 		if rng.IntN(2) == 0 {

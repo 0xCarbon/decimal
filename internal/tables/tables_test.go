@@ -57,7 +57,7 @@ func TestFloat64PowersTable(t *testing.T) {
 
 func TestFloat64DyadicLimbsTable(t *testing.T) {
 	t.Parallel()
-	billion := big.NewInt(1_000_000_000)
+	base18 := big.NewInt(1_000_000_000_000_000_000)
 	checkPower := func(powerIdx int, base, exp int64) {
 		start, end := Float64DyadicRange(powerIdx)
 		if start != int(Float64DyadicOffset(powerIdx)) || end != int(Float64DyadicOffset(powerIdx+1)) {
@@ -68,8 +68,8 @@ func TestFloat64DyadicLimbsTable(t *testing.T) {
 		}
 		got := new(big.Int)
 		for i := end - 1; i >= start; i-- {
-			got.Mul(got, billion)
-			got.Add(got, new(big.Int).SetUint64(uint64(Float64DyadicLimb(i))))
+			got.Mul(got, base18)
+			got.Add(got, new(big.Int).SetUint64(Float64DyadicLimb(i)))
 		}
 		want := new(big.Int).Exp(big.NewInt(base), big.NewInt(exp), nil)
 		if got.Cmp(want) != 0 {
@@ -77,9 +77,9 @@ func TestFloat64DyadicLimbsTable(t *testing.T) {
 		}
 	}
 	for j := int64(0); j < Float64TwoPowers; j++ {
-		checkPower(int(j), 5, 13*j)
+		checkPower(int(j), 5, j)
 	}
 	for j := int64(0); j < Float64DyadicOffsetsLen-1-Float64TwoPowers; j++ {
-		checkPower(Float64TwoPowers+int(j), 2, 29*j)
+		checkPower(Float64TwoPowers+int(j), 2, j)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"math/bits"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/0xCarbon/decimal/internal/simd"
 )
 
 // IsJSONSpace reports whether b is RFC 8259 JSON insignificant whitespace
@@ -68,14 +70,16 @@ func JSONHex4(raw []byte) (rune, bool) {
 // quotes) and computes its decoded byte length. When dst is nil it counts
 // without allocating; when dst is non-nil it writes the decoded bytes into dst.
 // Invalid escapes, unescaped control bytes (< 0x20), unescaped quotes, and
-// invalid raw UTF-8 are rejected.
+// invalid raw UTF-8 are rejected. Long runs of unescaped bytes are skipped at
+// SIMD width via internal/simd.JSONQuoteSpan.
 func WalkJSONQuoted(token, dst []byte) (int, bool) {
 	if len(token) < 2 || token[0] != '"' || token[len(token)-1] != '"' {
 		return 0, false
 	}
+	body := token[1 : len(token)-1]
 	n := 0
 	emit := func(src []byte) bool {
-		if len(src) > len(token)-2-n || dst != nil && n+len(src) > len(dst) {
+		if len(src) > len(body)-n || dst != nil && n+len(src) > len(dst) {
 			return false
 		}
 		if dst != nil {
@@ -85,7 +89,7 @@ func WalkJSONQuoted(token, dst []byte) (int, bool) {
 		return true
 	}
 	emitByte := func(b byte) bool {
-		if n >= len(token)-2 || dst != nil && n >= len(dst) {
+		if n >= len(body) || dst != nil && n >= len(dst) {
 			return false
 		}
 		if dst != nil {
@@ -99,68 +103,67 @@ func WalkJSONQuoted(token, dst []byte) (int, bool) {
 		size := utf8.EncodeRune(buf[:], r)
 		return emit(buf[:size])
 	}
-	for i := 1; i < len(token)-1; {
-		c := token[i]
-		switch {
-		case c == '\\':
-			if i+1 >= len(token)-1 {
+	for i := 0; i < len(body); {
+		if span := simd.JSONQuoteSpan(body[i:]); span > 0 {
+			chunk := body[i : i+span]
+			if !utf8.Valid(chunk) || !emit(chunk) {
 				return 0, false
 			}
-			var value byte
-			switch token[i+1] {
-			case '"', '\\', '/':
-				value = token[i+1]
-			case 'b':
-				value = '\b'
-			case 'f':
-				value = '\f'
-			case 'n':
-				value = '\n'
-			case 'r':
-				value = '\r'
-			case 't':
-				value = '\t'
-			case 'u':
-				if len(token)-1-i < 6 {
-					return 0, false
-				}
-				r, ok := JSONHex4(token[i+2 : i+6])
-				if !ok {
-					return 0, false
-				}
-				i += 6
-				if 0xD800 <= r && r <= 0xDBFF && len(token)-1-i >= 6 && token[i] == '\\' && token[i+1] == 'u' {
-					if low, ok := JSONHex4(token[i+2 : i+6]); ok && 0xDC00 <= low && low <= 0xDFFF {
-						r = utf16.DecodeRune(r, low)
-						i += 6
-					}
-				}
-				if 0xD800 <= r && r <= 0xDFFF {
-					r = utf8.RuneError
-				}
-				if !emitRune(r) {
-					return 0, false
-				}
-				continue
-			default:
-				return 0, false
+			i += span
+			if i == len(body) {
+				break
 			}
-			if !emitByte(value) {
-				return 0, false
-			}
-			i += 2
-		case c < utf8.RuneSelf:
-			if c < ' ' || c == '"' || !emit(token[i:i+1]) {
-				return 0, false
-			}
-			i++
-		default:
-			r, size := utf8.DecodeRune(token[i : len(token)-1])
-			if r == utf8.RuneError && size == 1 || !emit(token[i:i+size]) {
-				return 0, false
-			}
-			i += size
 		}
+		if body[i] != '\\' {
+			// JSONQuoteSpan stops only on '\\', '"', or control bytes (< 0x20).
+			return 0, false
+		}
+		if i+1 >= len(body) {
+			return 0, false
+		}
+		var value byte
+		switch body[i+1] {
+		case '"', '\\', '/':
+			value = body[i+1]
+		case 'b':
+			value = '\b'
+		case 'f':
+			value = '\f'
+		case 'n':
+			value = '\n'
+		case 'r':
+			value = '\r'
+		case 't':
+			value = '\t'
+		case 'u':
+			if len(body)-i < 6 {
+				return 0, false
+			}
+			r, ok := JSONHex4(body[i+2 : i+6])
+			if !ok {
+				return 0, false
+			}
+			i += 6
+			if 0xD800 <= r && r <= 0xDBFF && len(body)-i >= 6 && body[i] == '\\' && body[i+1] == 'u' {
+				if low, ok := JSONHex4(body[i+2 : i+6]); ok && 0xDC00 <= low && low <= 0xDFFF {
+					r = utf16.DecodeRune(r, low)
+					i += 6
+				}
+			}
+			if 0xD800 <= r && r <= 0xDFFF {
+				r = utf8.RuneError
+			}
+			if !emitRune(r) {
+				return 0, false
+			}
+			continue
+		default:
+			return 0, false
+		}
+		if !emitByte(value) {
+			return 0, false
+		}
+		i += 2
 	}
 	return n, true
 }

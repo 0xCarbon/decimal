@@ -5,8 +5,9 @@
 //     leading-digit enclosure: each entry holds the leading 128 bits of
 //     5^q, so 5^q = (M + ε)·2^s with 2^127 ≤ M < 2^128 and 0 ≤ ε < 1,
 //     where s = ⌊q·log2 5⌋ − 127;
-//   - 5^(13j) and 2^(29j) as exact base-10^9 limbs, so an exact dyadic
-//     comparison expands its point with one short multiplication.
+//   - 5^k (k = 0…1075) and 2^k (k = 0…1024) as exact uncompressed
+//     base-10^18 uint64 limbs, so an exact dyadic comparison expands any
+//     point with a single-word multiply (or direct copy for m = 1).
 //
 // The backing arrays remain unexported and are exposed through inlineable
 // read-only accessors so tools/checkstate enforces zero exported mutable
@@ -29,12 +30,14 @@ import (
 	"path/filepath"
 )
 
-// The table spans every decimal exponent Float64's bounded path can meet:
-// a coefficient of at most 39 digits whose adjusted exponent lies in
-// (−326, 309).
+// The table spans every decimal exponent met by Float64's bounded path,
+// Dragonbox shortest-round-trip conversion, and inline Context.FromFloat64
+// across all binary64 exponents (including subnormals up to 38 digits).
 const (
-	qMin = -363
-	qMax = 308
+	qMin         = -363
+	qMax         = 363
+	dyadicMaxNeg = 1075
+	dyadicMaxPos = 1024
 )
 
 func main() {
@@ -133,19 +136,19 @@ func generate(pkg string) ([]byte, error) {
 
 	limbs, offsets := buildDyadicTables()
 	fmt.Fprintf(&b, "const (\n\tFloat64TableMin = %d\n\tFloat64TableMax = %d\n\tFloat64TwoPowers = %d\n\tFloat64DyadicOffsetsLen = %d\n)\n\n",
-		qMin, qMax, 1075/13+1, len(offsets))
+		qMin, qMax, dyadicMaxNeg+1, len(offsets))
 
-	b.WriteString("// Float64Power returns {hi, lo} of the leading 128 bits of 5^q for\n// i = q - Float64TableMin.\n")
-	b.WriteString("func Float64Power(i int) [2]uint64 { return float64Powers[i] }\n\n")
-	b.WriteString("// Float64DyadicLimb returns limb i of the concatenated base-10^9 dyadic table.\n")
-	b.WriteString("func Float64DyadicLimb(i int) uint32 { return float64DyadicLimbs[i] }\n\n")
-	b.WriteString("// Float64DyadicOffset returns offset i into the concatenated base-10^9 dyadic table.\n")
+	b.WriteString("// Float64Power returns {hi, lo} of the leading 128 bits of 5^q for\n// i = q - Float64TableMin, using power-of-two masked indexing (zero bounds check).\n")
+	b.WriteString("func Float64Power(i int) [2]uint64 { return float64Powers[i&1023] }\n\n")
+	b.WriteString("// Float64DyadicLimb returns limb i of the concatenated base-10^18 dyadic table.\n")
+	b.WriteString("func Float64DyadicLimb(i int) uint64 { return float64DyadicLimbs[i] }\n\n")
+	b.WriteString("// Float64DyadicOffset returns offset i into the concatenated base-10^18 dyadic table.\n")
 	b.WriteString("func Float64DyadicOffset(i int) uint16 { return float64DyadicOffsets[i] }\n\n")
 	b.WriteString("// Float64DyadicRange returns the [start, end) limb bounds for dyadic power index power.\n")
 	b.WriteString("func Float64DyadicRange(power int) (start, end int) {\n\treturn int(float64DyadicOffsets[power]), int(float64DyadicOffsets[power+1])\n}\n\n")
 
-	b.WriteString("// float64Powers[q-Float64TableMin] is {hi, lo} of the leading 128 bits\n// of 5^q.\n")
-	fmt.Fprintf(&b, "var float64Powers = [%d][2]uint64{\n", qMax-qMin+1)
+	b.WriteString("// float64Powers[q-Float64TableMin] is {hi, lo} of the leading 128 bits\n// of 5^q, padded to 1024 entries for BCE-free &1023 indexing.\n")
+	b.WriteString("var float64Powers = [1024][2]uint64{\n")
 	mask := new(big.Int).SetUint64(^uint64(0))
 	for q := qMin; q <= qMax; q++ {
 		m, _ := truncatedPower(q)
@@ -163,31 +166,38 @@ func generate(pkg string) ([]byte, error) {
 	return formatted, nil
 }
 
-// buildDyadicTables computes 5^(13j) for j = 0…82 and then 2^(29j) for
-// j = 0…35 as little-endian base-10^9 limbs, concatenated, with the start
-// of each power in offsets whose final entry is the total length.
-func buildDyadicTables() (limbs []uint32, offsets []int) {
-	billion := big.NewInt(1_000_000_000)
-	offsets = []int{0}
-	for _, family := range []struct{ base, step, last int64 }{{5, 13, 1075 / 13}, {2, 29, 1024 / 29}} {
+// buildDyadicTables computes 5^k for k = 0…1075 and then 2^k for k = 0…1024
+// as uncompressed little-endian base-10^18 uint64 limbs, concatenated, with
+// the start of each power in offsets whose final entry is the total length.
+func buildDyadicTables() (limbs []uint64, offsets []int) {
+	base18 := big.NewInt(1_000_000_000_000_000_000)
+	offsets = make([]int, 0, dyadicMaxNeg+dyadicMaxPos+3)
+	offsets = append(offsets, 0)
+	for _, family := range []struct{ base, last int64 }{{5, dyadicMaxNeg}, {2, dyadicMaxPos}} {
+		b := big.NewInt(family.base)
+		p := big.NewInt(1)
+		tmp := new(big.Int)
+		var r big.Int
 		for j := int64(0); j <= family.last; j++ {
-			p := new(big.Int).Exp(big.NewInt(family.base), big.NewInt(family.step*j), nil)
-			for p.Sign() > 0 {
-				var r big.Int
-				p.QuoRem(p, billion, &r)
-				limbs = append(limbs, uint32(r.Uint64()))
+			tmp.Set(p)
+			for tmp.Sign() > 0 {
+				tmp.QuoRem(tmp, base18, &r)
+				limbs = append(limbs, r.Uint64())
 			}
 			offsets = append(offsets, len(limbs))
+			if j < family.last {
+				p.Mul(p, b)
+			}
 		}
 	}
 	return limbs, offsets
 }
 
-func writeLimbTable(b *bytes.Buffer, limbs []uint32, offsets []int) {
-	b.WriteString("\n// float64DyadicLimbs holds 5^(13j) for j = 0…82, then 2^(29j) for\n// j = 0…35, as base-10^9 limbs, low limb first. Power i spans\n// [float64DyadicOffsets[i], float64DyadicOffsets[i+1]); the powers of two\n// start at i = Float64TwoPowers.\n")
-	fmt.Fprintf(b, "var float64DyadicLimbs = [%d]uint32{", len(limbs))
+func writeLimbTable(b *bytes.Buffer, limbs []uint64, offsets []int) {
+	b.WriteString("\n// float64DyadicLimbs holds 5^k for k = 0…1075, then 2^k for k = 0…1024,\n// as uncompressed base-10^18 uint64 limbs, low limb first. Power i spans\n// [float64DyadicOffsets[i], float64DyadicOffsets[i+1]); the powers of two\n// start at i = Float64TwoPowers.\n")
+	fmt.Fprintf(b, "var float64DyadicLimbs = [%d]uint64{", len(limbs))
 	for i, limb := range limbs {
-		if i%8 == 0 {
+		if i%4 == 0 {
 			b.WriteString("\n\t")
 		} else {
 			b.WriteString(" ")

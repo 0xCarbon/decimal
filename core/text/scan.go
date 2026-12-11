@@ -181,6 +181,68 @@ func ScanDecimal[T Literal](s T) (ScannedParts[T], ScanStatus) {
 	return p, ScanOK
 }
 
+// ParsePrefix scans the longest valid leading decimal literal prefix from s
+// without allocating, suitable for streaming CSV, FIX, and log parsers.
+//
+// Accepted prefix grammar: [+-]? (D+ ('.' D*)? | '.' D+) ([eE] [+-]? D+)?
+//
+// It returns the scanned parts, the number of bytes consumed, and the status:
+//   - ScanOK: consumed > 0 and effective exponent fits int32.
+//   - ScanRange: consumed > 0 and effective exponent lies outside int32.
+//   - ScanSyntax: no valid decimal prefix at the start of s (consumed == 0).
+//
+// If a trailing 'e' or 'E' is not followed by [+-]? D+, ParsePrefix stops
+// before the 'e'/'E' rather than consuming it (for example, "12e+foo" consumes
+// 2 bytes for "12", while "12.34e+2,next" consumes 8 bytes for "12.34e+2").
+func ParsePrefix[T Literal](s T) (parts ScannedParts[T], consumed int, status ScanStatus) {
+	if len(s) == 0 {
+		return ScannedParts[T]{}, 0, ScanSyntax
+	}
+	i := 0
+	negative := false
+	if s[0] == '+' || s[0] == '-' {
+		negative = s[0] == '-'
+		i = 1
+	}
+	n := DigitSpan(s[i:])
+	integral := s[i : i+n]
+	i += n
+	fraction := s[i:i]
+	if i < len(s) && s[i] == '.' {
+		m := DigitSpan(s[i+1:])
+		if n != 0 || m != 0 {
+			fraction = s[i+1 : i+1+m]
+			i += 1 + m
+		}
+	}
+	if len(integral)+len(fraction) == 0 {
+		return ScannedParts[T]{}, 0, ScanSyntax
+	}
+	exponent := -int64(len(fraction))
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		negativeExp := false
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			negativeExp = s[j] == '-'
+			j++
+		}
+		if expDigits := DigitSpan(s[j:]); expDigits > 0 {
+			exponent = accumulateExponentDigits(s[j:j+expDigits], negativeExp, exponent)
+			i = j + expDigits
+		}
+	}
+	p := ScannedParts[T]{
+		Integral: integral,
+		Fraction: fraction,
+		Exponent: exponent,
+		Negative: negative,
+	}
+	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
+		return p, i, ScanRange
+	}
+	return p, i, ScanOK
+}
+
 func scanExponent[T Literal](s T, base int64) (int64, bool) {
 	if s[0] != 'e' && s[0] != 'E' || len(s) == 1 {
 		return 0, false
@@ -197,6 +259,10 @@ func scanExponent[T Literal](s T, base int64) (int64, bool) {
 	if !ValidDigits(exp) {
 		return 0, false
 	}
+	return accumulateExponentDigits(exp, negativeExp, base), true
+}
+
+func accumulateExponentDigits[T Literal](exp T, negativeExp bool, base int64) int64 {
 	exp = exp[ZeroSpan(exp):]
 	var magnitude int64
 	for i := range len(exp) {
@@ -210,5 +276,5 @@ func scanExponent[T Literal](s T, base int64) (int64, bool) {
 	if negativeExp {
 		magnitude = -magnitude
 	}
-	return min(max(magnitude+base, -ScanSaturation), ScanSaturation), true
+	return min(max(magnitude+base, -ScanSaturation), ScanSaturation)
 }

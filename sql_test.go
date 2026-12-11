@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding"
 	"errors"
 	"fmt"
 	"io"
@@ -1186,8 +1187,10 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 		nil,
 		"0", "-0", "-0.00", "+0.00", "1234.56", "-999999.99", "1e-5", "+42E+3",
 		[]byte("0"), []byte("-0.00"), []byte("123456.78"), []byte("-0.000123"),
-		"12345678901234567890123456789012345",         // > inlineParseMax
-		[]byte("12345678901234567890123456789012345"), // > inlineParseMax
+		"12345678901234567890123456789012345",               // 35d inline
+		[]byte("12345678901234567890123456789012345"),       // 35d inline
+		"12345678901234567890123456789012345678901",         // > 38d slow
+		[]byte("12345678901234567890123456789012345678901"), // > 38d slow
 		"", []byte(""), "not-a-number", []byte("1.2.3"), "1e999999999999",
 		int64(0), int64(-42), int64(math.MinInt64), int64(math.MaxInt64),
 		float64(1.5), SQLDecimal{Decimal: MustParse("7.25")}, SQLDecimal{Decimal: MustParse("-0.000")},
@@ -1227,13 +1230,13 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 		case nil:
 			nullHit++
 		case string:
-			if _, _, _, ok := parseInline(s); ok {
+			if _, _, _, st := parseInline128(s, false); st == inlineOK {
 				stringFast++
 			} else {
 				fallbackHit++
 			}
 		case []byte:
-			if _, _, _, ok := parseInline(s); ok {
+			if _, _, _, st := parseInline128(s, false); st == inlineOK {
 				bytesFast++
 			} else {
 				fallbackHit++
@@ -1326,5 +1329,104 @@ func TestScanWave3HotPaths(t *testing.T) {
 		if allocs := testing.AllocsPerRun(50, func() { _ = nd.Scan(src) }); allocs != 0 {
 			t.Fatalf("NullDecimal.Scan(%T %v) allocs = %v, want 0", src, src, allocs)
 		}
+	}
+}
+
+var (
+	_ encoding.TextAppender    = NullDecimal{}
+	_ encoding.TextMarshaler   = NullDecimal{}
+	_ encoding.TextUnmarshaler = (*NullDecimal)(nil)
+)
+
+func TestNullDecimalTextInterfaces(t *testing.T) {
+	// Verify zero allocations on inline AppendText / UnmarshalText before marking parallel.
+	valid34 := NullOf(MustParse("-1234567890123456789012345678.123456"))
+	nullVal := NullDecimal{}
+	buf := make([]byte, 0, 64)
+	if n := testing.AllocsPerRun(50, func() {
+		out, err := valid34.AppendText(buf[:0])
+		if err != nil || len(out) == 0 {
+			t.Fatalf("AppendText(valid): %q, %v", out, err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal(valid).AppendText allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		out, err := nullVal.AppendText(buf[:0])
+		if err != nil || len(out) != 0 {
+			t.Fatalf("AppendText(null): %q, %v", out, err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal(null).AppendText allocs = %v, want 0", n)
+	}
+	raw := []byte("-1234567890123456789012345678.123456")
+	var dst NullDecimal
+	if n := testing.AllocsPerRun(50, func() {
+		if err := dst.UnmarshalText(raw); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal.UnmarshalText(valid34) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		if err := dst.UnmarshalText(nil); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal.UnmarshalText(empty) allocs = %v, want 0", n)
+	}
+
+	t.Parallel()
+
+	// Invalid (null) round-trip via MarshalText / AppendText / UnmarshalText.
+	mt, err := (NullDecimal{}).MarshalText()
+	if err != nil || len(mt) != 0 {
+		t.Fatalf("NullDecimal{}.MarshalText() = (%q, %v), want empty", mt, err)
+	}
+	app, err := (NullDecimal{}).AppendText([]byte("pre:"))
+	if err != nil || string(app) != "pre:" {
+		t.Fatalf("NullDecimal{}.AppendText() = (%q, %v), want pre:", app, err)
+	}
+	populated := NullOf(MustParse("99.95"))
+	if err := populated.UnmarshalText(mt); err != nil || populated.Valid || !isZeroValue(populated.Decimal) {
+		t.Fatalf("NullDecimal.UnmarshalText(nil) = (%+v, %v), want invalid zero", populated, err)
+	}
+	populated = NullOf(MustParse("99.95"))
+	if err := populated.UnmarshalText([]byte{}); err != nil || populated.Valid || !isZeroValue(populated.Decimal) {
+		t.Fatalf("NullDecimal.UnmarshalText(empty) = (%+v, %v), want invalid zero", populated, err)
+	}
+
+	// Valid round-trips across money, 34d inline, cohort zero, and slow (>38d).
+	for _, s := range []string{
+		"0",
+		"0.00",
+		"-123.450",
+		"1234567890123456.123456",
+		"-1234567890123456789012345678.123456",
+		strings.Repeat("9", 70) + ".00",
+	} {
+		want := NullOf(MustParse(s))
+		mt, err := want.MarshalText()
+		if err != nil || string(mt) != s {
+			t.Fatalf("MarshalText(%s) = (%q, %v)", s, mt, err)
+		}
+		app, err := want.AppendText([]byte("v="))
+		if err != nil || string(app) != "v="+s {
+			t.Fatalf("AppendText(%s) = (%q, %v)", s, app, err)
+		}
+		var got NullDecimal
+		if err := got.UnmarshalText(mt); err != nil || !got.Valid || !sameCohort(got.Decimal, want.Decimal) {
+			t.Fatalf("UnmarshalText(%q) = (%+v, %v), want %+v", mt, got, err, want)
+		}
+	}
+
+	// Atomicity on syntax error and nil receiver check.
+	kept := NullOf(MustParse("12.34"))
+	if err := kept.UnmarshalText([]byte("not-a-decimal")); !errors.Is(err, ErrConversionSyntax) || !kept.Valid || !sameCohort(kept.Decimal, MustParse("12.34")) {
+		t.Fatalf("UnmarshalText(invalid) = (%+v, %v)", kept, err)
+	}
+	var nilNull *NullDecimal
+	if err := nilNull.UnmarshalText([]byte("1.23")); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil NullDecimal.UnmarshalText = %v", err)
 	}
 }

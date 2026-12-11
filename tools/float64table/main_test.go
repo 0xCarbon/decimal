@@ -43,7 +43,7 @@ func TestGenerateTablesPackage(t *testing.T) {
 		"Float64TwoPowers",
 		"Float64DyadicOffsetsLen",
 		"func Float64Power(i int) [2]uint64",
-		"func Float64DyadicLimb(i int) uint32",
+		"func Float64DyadicLimb(i int) uint64",
 		"func Float64DyadicOffset(i int) uint16",
 		"func Float64DyadicRange(power int) (start, end int)",
 		"var float64Powers =",

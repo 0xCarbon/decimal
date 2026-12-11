@@ -127,6 +127,104 @@ func TestScanDecimal(t *testing.T) {
 	}
 }
 
+func TestParsePrefix(t *testing.T) {
+	// Verify zero allocations on ParsePrefix before marking parallel.
+	sample := "12345678901234567890.123456e-4,next"
+	sampleBytes := []byte(sample)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, n, st := text.ParsePrefix(sample)
+		if n != 30 || st != text.ScanOK {
+			t.Fatalf("unexpected (%d, %v)", n, st)
+		}
+	}); allocs != 0 {
+		t.Fatalf("ParsePrefix(string) allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, n, st := text.ParsePrefix(sampleBytes)
+		if n != 30 || st != text.ScanOK {
+			t.Fatalf("unexpected (%d, %v)", n, st)
+		}
+	}); allocs != 0 {
+		t.Fatalf("ParsePrefix([]byte) allocs = %v, want 0", allocs)
+	}
+	t.Parallel()
+	type tc struct {
+		in       string
+		consumed int
+		status   text.ScanStatus
+		intg     string
+		frac     string
+		exp      int64
+		neg      bool
+	}
+	cases := []tc{
+		// Exact literals (whole input consumed).
+		{"0", 1, text.ScanOK, "0", "", 0, false},
+		{"-123.45", 7, text.ScanOK, "123", "45", -2, true},
+		{"+.5e+3", 6, text.ScanOK, "", "5", 2, false},
+		{"12.", 3, text.ScanOK, "12", "", 0, false},
+		{"1.2E+2147483648", 15, text.ScanOK, "1", "2", math.MaxInt32, false},
+		// Trailing delimiters and non-numeric text (CSV/FIX/log streaming).
+		{"12.34foo", 5, text.ScanOK, "12", "34", -2, false},
+		{"12.34,56.78", 5, text.ScanOK, "12", "34", -2, false},
+		{"12.34e+2,next", 8, text.ScanOK, "12", "34", 0, false},
+		{"-0.005E-3\x0135=D", 9, text.ScanOK, "0", "005", -6, true},
+		{"12.34e+2e3", 8, text.ScanOK, "12", "34", 0, false},
+		{"12.foo", 3, text.ScanOK, "12", "", 0, false},
+		{"12.e2,x", 5, text.ScanOK, "12", "", 2, false},
+		{".5xyz", 2, text.ScanOK, "", "5", -1, false},
+		{"-.5e1,z", 5, text.ScanOK, "", "5", 0, true},
+		// Stray exponent markers MUST NOT be consumed.
+		{"12e", 2, text.ScanOK, "12", "", 0, false},
+		{"12E", 2, text.ScanOK, "12", "", 0, false},
+		{"12e+", 2, text.ScanOK, "12", "", 0, false},
+		{"12e-", 2, text.ScanOK, "12", "", 0, false},
+		{"12e+foo", 2, text.ScanOK, "12", "", 0, false},
+		{"12.34E-bar", 5, text.ScanOK, "12", "34", -2, false},
+		{"12.34e.5", 5, text.ScanOK, "12", "34", -2, false},
+		// Out-of-range exponents with trailing delimiters.
+		{"1E+2147483648,next", 13, text.ScanRange, "1", "", math.MaxInt32 + 1, false},
+		{"1E-9999999999999999999999999;end", 28, text.ScanRange, "1", "", -text.ScanSaturation, false},
+		{"1E+9999999999999999999999999x", 28, text.ScanRange, "1", "", text.ScanSaturation, false},
+		// Invalid leading prefixes (consumed == 0).
+		{"", 0, text.ScanSyntax, "", "", 0, false},
+		{".", 0, text.ScanSyntax, "", "", 0, false},
+		{".foo", 0, text.ScanSyntax, "", "", 0, false},
+		{"+.foo", 0, text.ScanSyntax, "", "", 0, false},
+		{"-.e2", 0, text.ScanSyntax, "", "", 0, false},
+		{"+", 0, text.ScanSyntax, "", "", 0, false},
+		{"-", 0, text.ScanSyntax, "", "", 0, false},
+		{" 1", 0, text.ScanSyntax, "", "", 0, false},
+		{"foo123", 0, text.ScanSyntax, "", "", 0, false},
+		{"e10", 0, text.ScanSyntax, "", "", 0, false},
+		{"--1", 0, text.ScanSyntax, "", "", 0, false},
+	}
+	for _, c := range cases {
+		p, n, st := text.ParsePrefix(c.in)
+		if st != c.status || n != c.consumed {
+			t.Fatalf("ParsePrefix(%q) = (consumed=%d, status=%v), want (consumed=%d, status=%v)",
+				c.in, n, st, c.consumed, c.status)
+		}
+		if st != text.ScanSyntax {
+			if p.Integral != c.intg || p.Fraction != c.frac || p.Exponent != c.exp || p.Negative != c.neg {
+				t.Fatalf("ParsePrefix(%q) parts = %+v, want intg=%q frac=%q exp=%d neg=%v",
+					c.in, p, c.intg, c.frac, c.exp, c.neg)
+			}
+			// Every consumed prefix must match ScanDecimal on s[:consumed].
+			sp, sst := text.ScanDecimal(c.in[:n])
+			if sst != st || sp != p {
+				t.Fatalf("ParsePrefix(%q) prefix %q disagrees with ScanDecimal: (%+v,%v) vs (%+v,%v)",
+					c.in, c.in[:n], p, st, sp, sst)
+			}
+		}
+		// Must agree identically on []byte carrier.
+		pb, nb, stb := text.ParsePrefix([]byte(c.in))
+		if stb != st || nb != n || string(pb.Integral) != p.Integral || string(pb.Fraction) != p.Fraction || pb.Exponent != p.Exponent || pb.Negative != p.Negative {
+			t.Fatalf("ParsePrefix([]byte(%q)) mismatch: (%+v,%d,%v)", c.in, pb, nb, stb)
+		}
+	}
+}
+
 func TestAppendWordAndUint128(t *testing.T) {
 	t.Parallel()
 	words := []uint64{0, 1, 9, 10, 99, 100, 99999999, 100000000, 1234567890123456789, math.MaxUint64}

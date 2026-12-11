@@ -43,15 +43,35 @@ func (d *Decimal) Scan(src any) error {
 	if d != nil {
 		switch s := src.(type) {
 		case string:
-			if c, exponent, negative, ok := parseInline(s); ok {
-				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+			w, exponent, negative, st := parseInline128(s, false)
+			if st == inlineOK {
+				*d = inlineDecimal(w, exponent, negative)
 				return nil
 			}
+			if st == inlineSyntax {
+				return parseFailure(s, "Scan", ErrConversionSyntax, ConversionSyntax)
+			}
+			v, err := parseGeneral(s, textLimits{}, "Scan")
+			if err != nil {
+				return err
+			}
+			*d = v
+			return nil
 		case []byte:
-			if c, exponent, negative, ok := parseInline(s); ok {
-				*d = inlineDecimal(uint128{lo: c}, exponent, negative)
+			w, exponent, negative, st := parseInline128(s, false)
+			if st == inlineOK {
+				*d = inlineDecimal(w, exponent, negative)
 				return nil
 			}
+			if st == inlineSyntax {
+				return parseFailure(s, "Scan", ErrConversionSyntax, ConversionSyntax)
+			}
+			v, err := parseGeneral(s, textLimits{}, "Scan")
+			if err != nil {
+				return err
+			}
+			*d = v
+			return nil
 		case SQLDecimal:
 			*d = s.Decimal
 			return nil
@@ -148,15 +168,35 @@ func (n *NullDecimal) Scan(src any) error {
 			*n = NullDecimal{}
 			return nil
 		case string:
-			if c, exponent, negative, ok := parseInline(s); ok {
-				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+			w, exponent, negative, st := parseInline128(s, false)
+			if st == inlineOK {
+				*n = NullDecimal{Decimal: inlineDecimal(w, exponent, negative), Valid: true}
 				return nil
 			}
+			if st == inlineSyntax {
+				return parseFailure(s, "Scan", ErrConversionSyntax, ConversionSyntax)
+			}
+			v, err := parseGeneral(s, textLimits{}, "Scan")
+			if err != nil {
+				return err
+			}
+			*n = NullDecimal{Decimal: v, Valid: true}
+			return nil
 		case []byte:
-			if c, exponent, negative, ok := parseInline(s); ok {
-				*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: c}, exponent, negative), Valid: true}
+			w, exponent, negative, st := parseInline128(s, false)
+			if st == inlineOK {
+				*n = NullDecimal{Decimal: inlineDecimal(w, exponent, negative), Valid: true}
 				return nil
 			}
+			if st == inlineSyntax {
+				return parseFailure(s, "Scan", ErrConversionSyntax, ConversionSyntax)
+			}
+			v, err := parseGeneral(s, textLimits{}, "Scan")
+			if err != nil {
+				return err
+			}
+			*n = NullDecimal{Decimal: v, Valid: true}
+			return nil
 		case SQLDecimal:
 			*n = NullDecimal{Decimal: s.Decimal, Valid: true}
 			return nil
@@ -216,6 +256,44 @@ func (n NullDecimal) Value() (driver.Value, error) {
 		return nil, err
 	}
 	return text, nil
+}
+
+// AppendText implements encoding.TextAppender. It appends nothing when Valid is
+// false (representing SQL NULL as empty text) and appends the Decimal's checked
+// canonical text otherwise. On refusal it returns b unchanged.
+func (n NullDecimal) AppendText(b []byte) ([]byte, error) {
+	if !n.Valid {
+		return b, nil
+	}
+	return n.Decimal.AppendText(b)
+}
+
+// MarshalText implements encoding.TextMarshaler. It returns nil (empty text)
+// when Valid is false and the Decimal's checked canonical text otherwise.
+func (n NullDecimal) MarshalText() ([]byte, error) {
+	if !n.Valid {
+		return nil, nil
+	}
+	return n.Decimal.MarshalText()
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler. Empty input sets Valid to
+// false and clears Decimal; non-empty input parses as Decimal with Valid true.
+// On error both fields are unchanged.
+func (n *NullDecimal) UnmarshalText(text []byte) error {
+	if n == nil {
+		return newError("UnmarshalText", ErrInvalidOperation)
+	}
+	if len(text) == 0 {
+		*n = NullDecimal{}
+		return nil
+	}
+	parsed, err := parseWithBudget(text, textLimits{}, "UnmarshalText")
+	if err != nil {
+		return err
+	}
+	*n = NullDecimal{Decimal: parsed, Valid: true}
+	return nil
 }
 
 // scanValue classifies the source by its exact dynamic type and converts

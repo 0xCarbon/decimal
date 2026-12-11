@@ -179,4 +179,47 @@ func TestJSONHex4AndWalkJSONQuoted(t *testing.T) {
 			t.Fatalf("WalkJSONQuoted(%q) unexpectedly succeeded", tok)
 		}
 	}
+
+	// Long SIMD-span strings (covering AVX-512/AVX2/AVX-128/SWAR boundaries):
+	// pure ASCII, embedded escapes, valid UTF-8, and invalid controls/quotes/UTF-8
+	// at every offset up to 130 bytes.
+	longPlain := strings.Repeat("1234567890", 20)
+	longToken := []byte(`"` + longPlain + `"`)
+	if n, ok := WalkJSONQuoted(longToken, nil); !ok || n != len(longPlain) {
+		t.Fatalf("long plain WalkJSONQuoted = (%d, %v), want (%d, true)", n, ok, len(longPlain))
+	}
+	longDst := make([]byte, len(longPlain))
+	if n, ok := WalkJSONQuoted(longToken, longDst); !ok || n != len(longPlain) || string(longDst) != longPlain {
+		t.Fatalf("long plain decode mismatch")
+	}
+	longEscToken := []byte(`"` + strings.Repeat("a", 70) + `\u0031` + strings.Repeat("b", 70) + `\n` + strings.Repeat("é", 40) + `"`)
+	wantLongEsc := strings.Repeat("a", 70) + "1" + strings.Repeat("b", 70) + "\n" + strings.Repeat("é", 40)
+	if n, ok := WalkJSONQuoted(longEscToken, nil); !ok || n != len(wantLongEsc) {
+		t.Fatalf("long escaped count = (%d, %v), want (%d, true)", n, ok, len(wantLongEsc))
+	}
+	longEscDst := make([]byte, len(wantLongEsc))
+	if n, ok := WalkJSONQuoted(longEscToken, longEscDst); !ok || n != len(wantLongEsc) || string(longEscDst) != wantLongEsc {
+		t.Fatalf("long escaped decode mismatch")
+	}
+	for pos := range 130 {
+		for _, bad := range []byte{0x00, 0x0a, 0x1f, '"', 0xff} {
+			buf := make([]byte, 132)
+			buf[0], buf[131] = '"', '"'
+			for i := 1; i <= 130; i++ {
+				buf[i] = '7'
+			}
+			buf[1+pos] = bad
+			if _, ok := WalkJSONQuoted(buf, nil); ok {
+				t.Fatalf("WalkJSONQuoted accepted bad byte 0x%02x at offset %d", bad, pos)
+			}
+		}
+		// Truncated UTF-8 lead byte right before a valid escape.
+		trunc := make([]byte, 0, 140)
+		trunc = append(trunc, '"')
+		trunc = append(trunc, bytes.Repeat([]byte("7"), pos)...)
+		trunc = append(trunc, 0xC3, '\\', 'n', '"')
+		if _, ok := WalkJSONQuoted(trunc, nil); ok {
+			t.Fatalf("WalkJSONQuoted accepted truncated UTF-8 before escape at offset %d", pos)
+		}
+	}
 }

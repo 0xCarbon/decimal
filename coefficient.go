@@ -298,14 +298,16 @@ func bigEndian128(b []byte) uint128 {
 	if n >= 8 {
 		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> (uint(16-n) * 8)}
 	}
-	if n == 4 {
-		return uint128{lo: uint64(binary.BigEndian.Uint32(b))}
+	if n >= 4 {
+		return uint128{lo: uint64(binary.BigEndian.Uint32(b))<<(uint(n-4)*8) | uint64(binary.BigEndian.Uint32(b[n-4:]))}
 	}
-	var lo uint64
-	for _, v := range b {
-		lo = lo<<8 | uint64(v)
+	if n >= 2 {
+		return uint128{lo: uint64(binary.BigEndian.Uint16(b))<<(uint(n-2)*8) | uint64(binary.BigEndian.Uint16(b[n-2:]))}
 	}
-	return uint128{lo, 0}
+	if n == 1 {
+		return uint128{lo: uint64(b[0])}
+	}
+	return uint128{}
 }
 
 // littleEndian128 returns the unsigned value of at most 16 little-endian bytes.
@@ -314,14 +316,16 @@ func littleEndian128(b []byte) uint128 {
 	if n >= 8 {
 		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> (uint(16-n) * 8)}
 	}
-	if n == 4 {
-		return uint128{lo: uint64(binary.LittleEndian.Uint32(b))}
+	if n >= 4 {
+		return uint128{lo: uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<(uint(n-4)*8)}
 	}
-	var lo uint64
-	for i := len(b); i > 0; i-- {
-		lo = lo<<8 | uint64(b[i-1])
+	if n >= 2 {
+		return uint128{lo: uint64(binary.LittleEndian.Uint16(b)) | uint64(binary.LittleEndian.Uint16(b[n-2:]))<<(uint(n-2)*8)}
 	}
-	return uint128{lo, 0}
+	if n == 1 {
+		return uint128{lo: uint64(b[0])}
+	}
+	return uint128{}
 }
 
 // binaryHorner is the general conversion: Horner over bytes from index
@@ -686,6 +690,24 @@ func limbWords(count int) int {
 	return count/16*15 + (count%16*15+15)/16
 }
 
+// putBigEndianShort writes the lowest len(dst) bytes (1..8) of v in big-endian
+// order using overlapping word stores.
+func putBigEndianShort(dst []byte, v uint64) {
+	n := len(dst)
+	switch {
+	case n == 8:
+		binary.BigEndian.PutUint64(dst, v)
+	case n >= 4:
+		binary.BigEndian.PutUint32(dst, uint32(v>>(uint(n-4)*8)))
+		binary.BigEndian.PutUint32(dst[n-4:], uint32(v))
+	case n >= 2:
+		binary.BigEndian.PutUint16(dst, uint16(v>>(uint(n-2)*8)))
+		binary.BigEndian.PutUint16(dst[n-2:], uint16(v))
+	case n == 1:
+		dst[0] = byte(v)
+	}
+}
+
 // appendMagnitude appends the minimal big-endian magnitude of d's
 // coefficient. When dst lacks room it allocates once, with exactly the
 // needed length and capacity.
@@ -698,20 +720,13 @@ func appendMagnitude(dst []byte, d Decimal) []byte {
 			}
 			n := (bits.Len64(lo) + 7) >> 3
 			out, tail := growExact(dst, n)
-			_ = tail[n-1]
-			for i := n; i > 0; i-- {
-				tail[i-1] = byte(lo)
-				lo >>= 8
-			}
+			putBigEndianShort(tail, lo)
 			return out
 		}
 		n := 8 + (bits.Len64(hi)+7)>>3
 		out, tail := growExact(dst, n)
+		putBigEndianShort(tail[:n-8], hi)
 		binary.BigEndian.PutUint64(tail[n-8:], lo)
-		for i := n - 8; i > 0; i-- {
-			tail[i-1] = byte(hi)
-			hi >>= 8
-		}
 		return out
 	}
 	return appendMagnitudeSlow(dst, d)

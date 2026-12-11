@@ -3,15 +3,13 @@
 package decimal
 
 import (
-	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"math/bits"
-	"slices"
-	"strconv"
 	"strings"
 
+	coretext "github.com/0xCarbon/decimal/core/text"
 	"github.com/0xCarbon/decimal/internal/codec"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
@@ -34,6 +32,9 @@ func (d Decimal) Fixed(places int32, mode RoundingMode) (string, error) {
 	if places < 0 {
 		return displayFailure("Fixed", ErrInvalidContext)
 	}
+	if mode == TiesToEven {
+		return d.fixedTiesToEvenFast(uint64(places), "Fixed")
+	}
 	return d.fixedWithOptions(uint64(places), displayOptions{Mode: mode}, "Fixed")
 }
 
@@ -50,7 +51,10 @@ func (d Decimal) fixedTiesToEvenFast(fractionalDigits uint64, op string) (string
 	// Fused one-word fast path matching fixedTiesToEvenRound's exact domain:
 	// one-word inline value, at most 19 places, scale shift in [-19, 19]
 	// with product fitting 64 bits. Everything else defers to fixedFallback.
-	if d.slow == nil && d.words.hi == 0 && fractionalDigits <= 19 {
+	if d.slow != nil {
+		return d.display(displayFixed, fractionalDigits, displayOptions{}, op)
+	}
+	if d.words.hi == 0 && fractionalDigits <= 19 {
 		w := d.words.lo
 		var q uint64
 		ok := true
@@ -82,58 +86,12 @@ func (d Decimal) fixedTiesToEvenFast(fractionalDigits uint64, op string) (string
 			}
 		}
 		if ok {
-			if fractionalDigits == 2 && q < 1e8 {
-				var neg uint64
-				if q != 0 {
-					neg = uint64(d.meta) >> 63
-				}
-				z := packEightDigits(uint32(q))
-				var lo, hi uint64
-				var n int
-				if q < 1e7 {
-					lo, hi, n = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
-				} else {
-					lo, hi, n = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
-				}
-				var buf [16]byte
-				binary.LittleEndian.PutUint64(buf[0:8], lo)
-				binary.LittleEndian.PutUint64(buf[8:16], hi)
+			if fractionalDigits <= 8 && q < 1e16 {
+				var buf [24]byte
+				n := coretext.FormatPlain16(&buf, q, int(fractionalDigits), d.negative() && q != 0)
 				return string(buf[:n]), nil
 			}
 			var buf [24]byte
-			if fractionalDigits == 2 {
-				intPart := q / 100
-				r := uint32(q - intPart*100)
-				t := (r * 103) >> 10
-				buf[21] = '.'
-				buf[22] = byte('0' + t)
-				buf[23] = byte('0' + r - t*10)
-				if intPart < 1e8 {
-					z := packEightDigits(uint32(intPart))
-					binary.LittleEndian.PutUint64(buf[13:21], z|0x3030_3030_3030_3030)
-					i := 13 + bits.TrailingZeros64(z|(1<<56))>>3
-					buf[i-1] = '-'
-					i -= int(d.meta >> 63) // q >= 1e8 != 0
-					return string(buf[i:]), nil
-				}
-				i := emitWord(buf[:], 21, intPart)
-				if d.negative() {
-					i--
-					buf[i] = '-'
-				}
-				return string(buf[i:]), nil
-			}
-			if fractionalDigits == 0 && q < 1e8 {
-				var neg uint64
-				if q != 0 {
-					neg = uint64(d.meta) >> 63
-				}
-				lo, hi, n := alignPackedInt(packEightDigits(uint32(q)), neg)
-				var packedBuf [16]byte
-				binary.LittleEndian.PutUint64(packedBuf[0:8], lo)
-				binary.LittleEndian.PutUint64(packedBuf[8:16], hi)
-				return string(packedBuf[:n]), nil
-			}
 			i := emitInlinePlain(buf[:], q, int(fractionalDigits), d.negative() && q != 0)
 			return string(buf[i:]), nil
 		}
@@ -142,9 +100,11 @@ func (d Decimal) fixedTiesToEvenFast(fractionalDigits uint64, op string) (string
 }
 
 func (d Decimal) fixedFallback(fractionalDigits uint64, op string) (string, error) {
-	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, TiesToEven, displayLimits{}); ok {
-		return string(buf[i:]), nil
+	if d.slow == nil {
+		var buf [inlineTextMax]byte
+		if i, ok := d.fixedInline(&buf, fractionalDigits, TiesToEven, displayLimits{}); ok {
+			return string(buf[i:]), nil
+		}
 	}
 	return d.display(displayFixed, fractionalDigits, displayOptions{}, op)
 }
@@ -163,9 +123,11 @@ func (d Decimal) fixedWithOptions(fractionalDigits uint64, options displayOption
 
 //go:noinline
 func (d Decimal) fixedWithOptionsFallback(fractionalDigits uint64, options displayOptions, op string) (string, error) {
-	var buf [inlineTextMax]byte
-	if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
-		return string(buf[i:]), nil
+	if d.slow == nil {
+		var buf [inlineTextMax]byte
+		if i, ok := d.fixedInline(&buf, fractionalDigits, options.Mode, budgetDisplay(options.Budget)); ok {
+			return string(buf[i:]), nil
+		}
 	}
 	return d.display(displayFixed, fractionalDigits, options, op)
 }
@@ -195,27 +157,17 @@ func (d Decimal) appendFixedTiesToEven(dst []byte, places uint64, budget display
 	if !ok {
 		return dst, false
 	}
-	if places == 2 && q < 1e8 {
-		var neg uint64
-		if negative {
-			neg = 1
+	if places <= 8 && q < 1e16 {
+		if budget == (displayLimits{}) {
+			return coretext.AppendPlain16(dst, q, int(places), negative), true
 		}
-		z := packEightDigits(uint32(q))
-		var lo, hi uint64
-		var size int
-		if q < 1e7 {
-			lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
-		} else {
-			lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
-		}
+		var b [24]byte
+		size := coretext.FormatPlain16(&b, q, int(places), negative)
 		if !budget.admitsWord(d.words.lo, size) {
 			return dst, false
 		}
-		var b [16]byte
-		binary.LittleEndian.PutUint64(b[0:8], lo)
-		binary.LittleEndian.PutUint64(b[8:16], hi)
 		n := len(dst)
-		dst = slices.Grow(dst, size)[:n+size]
+		dst = growInline(dst, size)
 		copy(dst[n:], b[:size])
 		return dst, true
 	}
@@ -227,7 +179,7 @@ func (d Decimal) appendFixedTiesToEven(dst []byte, places uint64, budget display
 		return dst, false
 	}
 	n := len(dst)
-	dst = slices.Grow(dst, size)[:n+size]
+	dst = growInline(dst, size)
 	emitInlinePlain(dst[n:], q, int(places), negative)
 	return dst, true
 }
@@ -364,6 +316,9 @@ func (d Decimal) fixedInline(buf *[inlineTextMax]byte, places uint64, mode Round
 // an uppercase E, and an explicitly signed exponent, rounding once under mode.
 // Zero digits returns ErrInvalidContext.
 func (d Decimal) Scientific(digits uint32, mode RoundingMode) (string, error) {
+	if mode == TiesToEven {
+		return d.scientificTiesToEvenFast(uint64(digits), "Scientific")
+	}
 	return d.scientificWithOptions(uint64(digits), displayOptions{Mode: mode}, "Scientific")
 }
 
@@ -374,17 +329,24 @@ func (c Context) Scientific(d Decimal, digits uint32) (string, error) {
 }
 
 func (d Decimal) scientificTiesToEvenFast(significantDigits uint64, op string) (string, error) {
-	var buf [scientificInlineMax]byte
-	if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok {
-		return string(buf[i:]), nil
+	if d.slow != nil {
+		return d.display(displayScientific, significantDigits, displayOptions{}, op)
+	}
+	if d.words.hi == 0 && significantDigits-1 < 19 {
+		var buf [scientificInlineMax]byte
+		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok {
+			return string(buf[i:]), nil
+		}
 	}
 	return d.scientificFallback(significantDigits, op)
 }
 
 func (d Decimal) scientificFallback(significantDigits uint64, op string) (string, error) {
-	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, TiesToEven, displayLimits{}); ok {
-		return string(wide[i:]), nil
+	if d.slow == nil {
+		var wide [inlineTextMax]byte
+		if i, ok := d.scientificInline(&wide, significantDigits, TiesToEven, displayLimits{}); ok {
+			return string(wide[i:]), nil
+		}
 	}
 	return d.display(displayScientific, significantDigits, displayOptions{}, op)
 }
@@ -394,9 +356,11 @@ func (d Decimal) scientificWithOptions(significantDigits uint64, options display
 		if options.Budget == (Budget{}) {
 			return d.scientificTiesToEvenFast(significantDigits, op)
 		}
-		var buf [scientificInlineMax]byte
-		if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && budgetDisplay(options.Budget).admitsWord(d.words.lo, len(buf)-i) {
-			return string(buf[i:]), nil
+		if d.slow == nil && d.words.hi == 0 && significantDigits-1 < 19 {
+			var buf [scientificInlineMax]byte
+			if i, ok := d.scientificTiesToEven(&buf, significantDigits); ok && budgetDisplay(options.Budget).admitsWord(d.words.lo, len(buf)-i) {
+				return string(buf[i:]), nil
+			}
 		}
 	}
 	return d.scientificWithOptionsFallback(significantDigits, options, op)
@@ -404,9 +368,11 @@ func (d Decimal) scientificWithOptions(significantDigits uint64, options display
 
 //go:noinline
 func (d Decimal) scientificWithOptionsFallback(significantDigits uint64, options displayOptions, op string) (string, error) {
-	var wide [inlineTextMax]byte
-	if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
-		return string(wide[i:]), nil
+	if d.slow == nil {
+		var wide [inlineTextMax]byte
+		if i, ok := d.scientificInline(&wide, significantDigits, options.Mode, budgetDisplay(options.Budget)); ok {
+			return string(wide[i:]), nil
+		}
 	}
 	return d.display(displayScientific, significantDigits, options, op)
 }
@@ -455,7 +421,7 @@ func (d Decimal) scientificTiesToEven(buf *[scientificInlineMax]byte, places uin
 	if places <= 8 {
 		// end >= 21 for every int32 exponent, so buf[end-8:end] is in bounds;
 		// w == 0 writes eight '0' bytes and takes the trailing places of them.
-		binary.LittleEndian.PutUint64(buf[end-8:end], packEightDigits(uint32(w))|0x3030_3030_3030_3030)
+		coretext.PutEightDigits(buf[end-8:end], uint32(w))
 		i = end - int(places)
 	} else if w == 0 {
 		i = end - int(places)
@@ -560,9 +526,11 @@ func (d Decimal) scientificInline(buf *[inlineTextMax]byte, places uint64, mode 
 // Engineering renders a numerically equal value with an exponent divisible
 // by three. It never rounds.
 func (d Decimal) Engineering() (string, error) {
-	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, displayLimits{}); ok {
-		return string(buf[i:]), nil
+	if d.slow == nil {
+		var buf [inlineTextMax]byte
+		if i, ok := d.engineeringInline(&buf, displayLimits{}); ok {
+			return string(buf[i:]), nil
+		}
 	}
 	return d.display(displayEngineering, 0, displayOptions{}, "Engineering")
 }
@@ -570,9 +538,11 @@ func (d Decimal) Engineering() (string, error) {
 // Engineering renders d in engineering notation bounded by c's Budget.
 func (c Context) Engineering(d Decimal) (string, error) {
 	b := c.Budget()
-	var buf [inlineTextMax]byte
-	if i, ok := d.engineeringInline(&buf, budgetDisplay(b)); ok {
-		return string(buf[i:]), nil
+	if d.slow == nil {
+		var buf [inlineTextMax]byte
+		if i, ok := d.engineeringInline(&buf, budgetDisplay(b)); ok {
+			return string(buf[i:]), nil
+		}
 	}
 	return d.display(displayEngineering, 0, displayOptions{Budget: b}, "Context.Engineering")
 }
@@ -736,8 +706,8 @@ func displayExponent(n uint64, e int32) (negative bool, magnitude uint64) {
 }
 
 func (d Decimal) display(kind displayKind, places uint64, options displayOptions, op string) (string, error) {
-	p, err := d.planDisplay(kind, places, options, op)
-	if err != nil {
+	var p displayPlan
+	if err := d.planDisplay(&p, kind, places, options, op); err != nil {
 		return "", err
 	}
 	if err := budgetCheckAlloc(options.Budget, op, p.size); err != nil {
@@ -747,8 +717,8 @@ func (d Decimal) display(kind displayKind, places uint64, options displayOptions
 }
 
 func (d Decimal) appendDisplay(dst []byte, kind displayKind, places uint64, options displayOptions, op string) ([]byte, error) {
-	p, err := d.planDisplay(kind, places, options, op)
-	if err != nil {
+	var p displayPlan
+	if err := d.planDisplay(&p, kind, places, options, op); err != nil {
 		return dst, err
 	}
 	if p.size > displayLimit()-min(displayLimit(), uint64(len(dst))) {
@@ -770,11 +740,10 @@ func displayLimit() uint64 {
 	return tariff.DisplayLimit()
 }
 
-func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOptions, op string) (displayPlan, error) {
-	var p displayPlan
+func (d Decimal) planDisplay(p *displayPlan, kind displayKind, places uint64, options displayOptions, op string) error {
 	if options.Mode > Exact || kind == displayScientific && places == 0 {
 		_, err := displayFailure(op, ErrInvalidContext)
-		return p, err
+		return err
 	}
 	// Inline coefficients are rendered once; digit reads then index text
 	// instead of dividing a limb per digit.
@@ -788,13 +757,13 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOpt
 		n, ok = checkedDigitCount(p.v.count, p.v.limb(p.v.count-1))
 		if !ok {
 			_, err := displayFailure(op, ErrInsufficientStorage)
-			return p, err
+			return err
 		}
 	}
 	p.kind, p.n, p.negative = kind, n, d.negative() && !d.isZero()
 	budget := options.Budget
 	if budget.MaxWork != 0 && n > budget.MaxWork {
-		return p, budgetError(op, AxisWork, budget.MaxWork)
+		return budgetError(op, AxisWork, budget.MaxWork)
 	}
 	// These bounds need no coefficient scan and precede an Exact cut.
 	var lower uint64
@@ -802,7 +771,7 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOpt
 	case displayFixed:
 		if places > uint64(math.MaxInt)-2 {
 			_, err := displayFailure(op, ErrInsufficientStorage)
-			return p, err
+			return err
 		}
 		lower = 1
 		if places != 0 {
@@ -811,7 +780,7 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOpt
 	case displayScientific:
 		if places > uint64(math.MaxInt)-4 {
 			_, err := displayFailure(op, ErrInsufficientStorage)
-			return p, err
+			return err
 		}
 		lower = places + 3
 		if places > 1 {
@@ -821,20 +790,15 @@ func (d Decimal) planDisplay(kind displayKind, places uint64, options displayOpt
 		lower = 4
 	}
 	if budget.MaxOutputBytes != 0 && lower > budget.MaxOutputBytes {
-		return p, budgetError(op, AxisOutputBytes, budget.MaxOutputBytes)
+		return budgetError(op, AxisOutputBytes, budget.MaxOutputBytes)
 	}
 	p.zero = d.isZero()
-	if err := p.layout(d.exponent(), places, budget, op, func(cut uint64) error { return p.round(cut, options.Mode, op) }); err != nil {
-		return displayPlan{}, err
-	}
-	return p, nil
+	return p.layout(d.exponent(), places, options.Mode, budget, op)
 }
 
 // layout plans the rendered form from the digit count, exponent and places
-// (the rounding callback supplies what reading the digits decides) and
-// measures it against the budget; shared by planDisplay and the display
-// estimators.
-func (p *displayPlan) layout(exponent int32, places uint64, budget Budget, op string, round func(cut uint64) error) error {
+// and measures it against the budget.
+func (p *displayPlan) layout(exponent int32, places uint64, mode RoundingMode, budget Budget, op string) error {
 	n, kind := p.n, p.kind
 	switch kind {
 	case displayFixed:
@@ -859,7 +823,7 @@ func (p *displayPlan) layout(exponent int32, places uint64, budget Budget, op st
 			}
 		} else {
 			cut := uint64(-int64(exponent)) - places
-			if err := round(cut); err != nil {
+			if err := p.round(cut, mode, op); err != nil {
 				return err
 			}
 		}
@@ -873,7 +837,7 @@ func (p *displayPlan) layout(exponent int32, places uint64, budget Budget, op st
 		if places >= n {
 			p.keep, p.count = n, places
 		} else {
-			if err := round(n - places); err != nil {
+			if err := p.round(n-places, mode, op); err != nil {
 				return err
 			}
 			p.count = places
@@ -929,6 +893,80 @@ func displaySignedIncrement(negative bool, magnitude uint64) (bool, uint64) {
 	return false, magnitude + 1
 }
 
+// slowDiscard extracts guard, sticky, and retainedLow in one limb division for
+// 0 < cut <= n over base-10^18 limbs.
+func slowDiscard(v *coefficientView, cut uint64) (guard uint32, sticky bool, retainedLow uint32) {
+	g := int((cut - 1) / decimalLimbDigits)
+	place := int((cut - 1) % decimalLimbDigits)
+	q := v.limb(g)
+	if place != 0 {
+		var rem uint64
+		q, rem = divPow10Word(q, place)
+		sticky = rem != 0
+	}
+	q10 := q / 10
+	guard = uint32(q - q10*10)
+	if place < decimalLimbDigits-1 {
+		retainedLow = uint32(q10 % 10)
+	} else if g+1 < v.count {
+		retainedLow = uint32(v.limb(g+1) % 10)
+	}
+	if !sticky {
+		for i := range g {
+			if v.limb(i) != 0 {
+				sticky = true
+				break
+			}
+		}
+	}
+	return guard, sticky, retainedLow
+}
+
+// slowFindChangeAt scans base-10^18 limbs upward from position startPos = n-keep
+// to locate the lowest retained non-'9' digit for a round-up increment. It
+// returns its MSB-first index (0..keep-1) and true, or (0, false) if all
+// retained digits are '9' (full carry).
+func slowFindChangeAt(v *coefficientView, n, keep uint64) (uint64, bool) {
+	startPos := n - keep
+	g := int(startPos / decimalLimbDigits)
+	off := int(startPos % decimalLimbDigits)
+	val := v.limb(g)
+	var remWidth int
+	if g == v.count-1 {
+		remWidth = int(limbDigits(val)) - off
+	} else {
+		remWidth = decimalLimbDigits - off
+	}
+	if off != 0 {
+		val, _ = divPow10Word(val, off)
+	}
+	if val != pow10Words[remWidth]-1 {
+		var step uint64
+		for val%10 == 9 {
+			val /= 10
+			step++
+		}
+		return n - 1 - (startPos + step), true
+	}
+	for g++; g < v.count; g++ {
+		val = v.limb(g)
+		allNines := uint64(decimalLimbBase - 1)
+		if g == v.count-1 {
+			allNines = pow10Words[limbDigits(val)] - 1
+		}
+		if val == allNines {
+			continue
+		}
+		var step uint64
+		for val%10 == 9 {
+			val /= 10
+			step++
+		}
+		return n - 1 - (uint64(g)*decimalLimbDigits + step), true
+	}
+	return 0, false
+}
+
 func (p *displayPlan) round(cut uint64, mode RoundingMode, op string) error {
 	keep := uint64(0)
 	if cut < p.n {
@@ -941,7 +979,7 @@ func (p *displayPlan) round(cut uint64, mode RoundingMode, op string) error {
 	} else if p.inline {
 		guard, sticky, low = p.inlineDiscard(cut)
 	} else {
-		guard, sticky, low = quantizeDiscard(&p.v, cut)
+		guard, sticky, low = slowDiscard(&p.v, cut)
 	}
 	if mode == Exact && (guard != 0 || sticky) {
 		_, err := displayFailure(op, ErrInexact)
@@ -961,21 +999,26 @@ func (p *displayPlan) round(cut uint64, mode RoundingMode, op string) error {
 	if !p.roundUp {
 		return nil
 	}
-	for i := keep; i > 0; i-- {
-		if p.sourceDigit(i-1) != '9' {
-			p.changeAt = i - 1
-			return nil
+	if low != 9 {
+		p.changeAt = keep - 1
+		return nil
+	}
+	if p.inline {
+		for i := keep - 1; i > 0; i-- {
+			if p.digits[i-1] != '9' {
+				p.changeAt = i - 1
+				return nil
+			}
 		}
+		p.carry, p.count = true, keep+1
+		return nil
+	}
+	if at, ok := slowFindChangeAt(&p.v, p.n, keep); ok {
+		p.changeAt = at
+		return nil
 	}
 	p.carry, p.count = true, keep+1
 	return nil
-}
-
-func (p *displayPlan) sourceDigit(i uint64) byte {
-	if p.inline {
-		return p.digits[i]
-	}
-	return byte(quantizeDigit(&p.v, p.n-1-i)) + '0'
 }
 
 // inlineDiscard is quantizeDiscard over the rendered inline digits, for
@@ -996,40 +1039,11 @@ func (p *displayPlan) inlineDiscard(cut uint64) (guard uint32, sticky bool, reta
 	return guard, sticky, retainedLow
 }
 
-func (p *displayPlan) coefficientDigit(i uint64) byte {
-	if p.zero {
-		return '0'
-	}
-	if p.carry {
-		if i == 0 {
-			return '1'
-		}
-		return '0'
-	}
-	if i >= p.keep {
-		return '0'
-	}
-	if p.roundUp {
-		if i == p.changeAt {
-			return p.sourceDigit(i) + 1
-		}
-		if i > p.changeAt {
-			return '0'
-		}
-	}
-	return p.sourceDigit(i)
-}
-
 func (p *displayPlan) measure() bool {
 	var size uint64
 	limit := displayLimit()
-	add := func(v uint64) bool {
-		var ok bool
-		size, ok = displayAdd(size, v)
-		return ok && size <= limit
-	}
-	if p.negative && !add(1) {
-		return false
+	if p.negative {
+		size = 1
 	}
 	switch p.kind {
 	case displayFixed:
@@ -1037,128 +1051,575 @@ func (p *displayPlan) measure() bool {
 		if p.count > p.fractional {
 			integral = p.count - p.fractional
 		}
-		if !add(integral) {
+		if integral > limit-size {
 			return false
 		}
-		if p.fractional > 0 && (!add(1) || !add(p.fractional)) {
-			return false
+		size += integral
+		if p.fractional > 0 {
+			if p.fractional >= limit-size {
+				return false
+			}
+			size += 1 + p.fractional
 		}
 	case displayScientific, displayEngineering:
-		if !add(p.count) {
+		if p.count > limit-size {
 			return false
 		}
+		size += p.count
 		leading := p.leading
 		if p.kind == displayScientific {
 			leading = 1
 		}
-		if p.count > leading && !add(1) {
+		extra := uint64(2) + uint64(wordDigits(p.expMagnitude))
+		if p.count > leading {
+			extra++
+		}
+		if extra > limit-size {
 			return false
 		}
-		if !add(2) {
-			return false
-		} // E and sign
-		var scratch [20]byte
-		if !add(uint64(len(strconv.AppendUint(scratch[:0], p.expMagnitude, 10)))) {
-			return false
-		}
+		size += extra
 	}
 	p.size = size
 	return true
 }
 
-func (p *displayPlan) render() string {
-	// Output of at most 64 bytes stays in the sink's stack chunk and is
-	// converted once to an exactly sized string; longer output is flushed
-	// in chunks into a builder grown once to the planned size.
-	var large strings.Builder
-	var s codec.DisplaySink
-	if p.size > uint64(s.ChunkLen()) {
-		large.Grow(int(p.size))
-		s = codec.NewBuilderSink(&large)
-	}
-	p.emit(&s)
-	return s.FinishString()
+const displayZeros64 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+type displayWriter struct {
+	buf  []byte
+	n    int
+	sink *strings.Builder
 }
 
-// appendTo appends the planned text to dst, grown once to fit it. The sink
-// copies into the reserved region, so neither it nor its builder escapes.
+func (w *displayWriter) flush() {
+	if w.sink != nil && w.n > 0 {
+		w.sink.Write(w.buf[:w.n])
+		w.n = 0
+	}
+}
+
+func (w *displayWriter) putByte(c byte) {
+	if w.sink != nil && w.n == len(w.buf) {
+		w.flush()
+	}
+	w.buf[w.n] = c
+	w.n++
+}
+
+func (w *displayWriter) putBytes(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if w.sink == nil || len(w.buf)-w.n >= len(p) {
+		w.n += copy(w.buf[w.n:], p)
+		return
+	}
+	w.flush()
+	if len(p) >= len(w.buf) {
+		w.sink.Write(p)
+		return
+	}
+	w.n = copy(w.buf, p)
+}
+
+func (w *displayWriter) putZeros(count uint64) {
+	for count > 0 {
+		chunk := min(count, uint64(len(displayZeros64)))
+		if w.sink != nil && len(w.buf)-w.n < int(chunk) {
+			w.flush()
+		}
+		w.n += copy(w.buf[w.n:], displayZeros64[:chunk])
+		count -= chunk
+	}
+}
+
+func (p *displayPlan) render() string {
+	// Output of at most 128 bytes stays in a stack buffer and is converted once
+	// to an exactly sized string; longer output flushes in 512-byte chunks into
+	// a builder grown once to the planned size.
+	if p.size <= 128 {
+		var buf [128]byte
+		p.emitSlice(buf[:p.size])
+		return string(buf[:p.size])
+	}
+	return p.renderLarge()
+}
+
+//go:noinline
+func (p *displayPlan) renderLarge() string {
+	var large strings.Builder
+	large.Grow(int(p.size))
+	var chunk [512]byte
+	w := displayWriter{buf: chunk[:], sink: &large}
+	p.emitTo(&w)
+	w.flush()
+	return large.String()
+}
+
+// appendTo appends the planned text to dst, grown once to fit it.
 func (p *displayPlan) appendTo(dst []byte) []byte {
 	n := len(dst)
-	dst = slices.Grow(dst, int(p.size))[:n+int(p.size)]
-	s := codec.NewSliceSink(dst[n:])
-	p.emit(&s)
-	s.FinishSlice()
+	dst = growInline(dst, int(p.size))
+	p.emitSlice(dst[n:])
 	return dst
 }
 
-// emit writes the planned text through s.
-func (p *displayPlan) emit(s *codec.DisplaySink) {
-	if p.negative {
-		s.Put('-')
+func writeZerosSlice(buf []byte, i int, count uint64) int {
+	for count > 0 {
+		chunk := min(count, uint64(len(displayZeros64)))
+		i += copy(buf[i:], displayZeros64[:chunk])
+		count -= chunk
 	}
+	return i
+}
+
+// emitSlice writes the planned text directly into buf (exact length p.size)
+// with zero intermediate sink or chunk-flushing overhead.
+func (p *displayPlan) emitSlice(buf []byte) {
+	i := 0
+	if p.negative {
+		buf[0] = '-'
+		i = 1
+	}
+	var dotPos uint64
 	switch p.kind {
 	case displayFixed:
 		if p.count <= p.fractional {
-			s.Put('0')
+			buf[i] = '0'
+			i++
 			if p.fractional != 0 {
-				s.Put('.')
-				for i := p.count; i < p.fractional; i++ {
-					s.Put('0')
-				}
+				buf[i] = '.'
+				i++
+				i = writeZerosSlice(buf, i, p.fractional-p.count)
 			}
-		}
-		for i := uint64(0); i < p.count; i++ {
-			if p.count > p.fractional && p.fractional != 0 && i == p.count-p.fractional {
-				s.Put('.')
-			}
-			s.Put(p.coefficientDigit(i))
+		} else if p.fractional != 0 {
+			dotPos = p.count - p.fractional
 		}
 	case displayScientific, displayEngineering:
 		leading := p.leading
 		if p.kind == displayScientific {
 			leading = 1
 		}
-		for i := uint64(0); i < p.count; i++ {
-			if i == leading {
-				s.Put('.')
-			}
-			s.Put(p.coefficientDigit(i))
+		if p.count > leading {
+			dotPos = leading
 		}
-		s.Put('E')
-		if p.expNegative {
-			s.Put('-')
+	}
+
+	switch {
+	case p.zero:
+		if dotPos > 0 {
+			i = writeZerosSlice(buf, i, dotPos)
+			buf[i] = '.'
+			i++
+			i = writeZerosSlice(buf, i, p.count-dotPos)
 		} else {
-			s.Put('+')
+			i = writeZerosSlice(buf, i, p.count)
 		}
-		var scratch [20]byte
-		for _, c := range strconv.AppendUint(scratch[:0], p.expMagnitude, 10) {
-			s.Put(c)
+	case p.carry:
+		buf[i] = '1'
+		i++
+		if dotPos == 1 {
+			buf[i] = '.'
+			i++
+			i = writeZerosSlice(buf, i, p.count-1)
+		} else if dotPos > 1 {
+			i = writeZerosSlice(buf, i, dotPos-1)
+			buf[i] = '.'
+			i++
+			i = writeZerosSlice(buf, i, p.count-dotPos)
+		} else if p.count > 1 {
+			i = writeZerosSlice(buf, i, p.count-1)
 		}
+	default:
+		emitSrc := p.keep
+		if p.roundUp {
+			emitSrc = p.changeAt + 1
+		}
+		if p.inline {
+			digits := p.digits[:emitSrc]
+			if p.roundUp {
+				digits[p.changeAt]++
+			}
+			if dotPos > 0 && dotPos <= emitSrc {
+				split := int(dotPos)
+				i += copy(buf[i:], digits[:split])
+				buf[i] = '.'
+				i++
+				i += copy(buf[i:], digits[split:])
+			} else {
+				i += copy(buf[i:], digits)
+			}
+		} else {
+			var emitted uint64
+			k := p.v.count - 1
+			// Top limb (1..18 digits).
+			{
+				limb := p.v.limb(k)
+				topWidth := int(limbDigits(limb))
+				rem := emitSrc
+				if uint64(topWidth) <= rem {
+					// Entire top limb fits directly into buf.
+					if dotPos > 0 && dotPos <= uint64(topWidth) {
+						split := int(dotPos)
+						if split == 1 {
+							// Scientific/Engineering fast path: write shifted by 1, swap first digit + '.'.
+							emitWord(buf, i+topWidth+1, limb)
+							if p.roundUp && uint64(topWidth) == emitSrc {
+								buf[i+topWidth]++
+							}
+							buf[i] = buf[i+1]
+							buf[i+1] = '.'
+						} else {
+							emitWord(buf, i+topWidth, limb)
+							if p.roundUp && uint64(topWidth) == emitSrc {
+								buf[i+topWidth-1]++
+							}
+							copy(buf[i+split+1:i+topWidth+1], buf[i+split:i+topWidth])
+							buf[i+split] = '.'
+						}
+						i += topWidth + 1
+					} else {
+						emitWord(buf, i+topWidth, limb)
+						if p.roundUp && uint64(topWidth) == emitSrc {
+							buf[i+topWidth-1]++
+						}
+						i += topWidth
+					}
+					emitted = uint64(topWidth)
+				} else {
+					var tmp [decimalLimbDigits]byte
+					start := emitWord(tmp[:], decimalLimbDigits, limb)
+					digits := tmp[start : start+int(rem)]
+					if p.roundUp {
+						digits[len(digits)-1]++
+					}
+					if dotPos > 0 && dotPos <= rem {
+						split := int(dotPos)
+						i += copy(buf[i:], digits[:split])
+						buf[i] = '.'
+						i++
+						i += copy(buf[i:], digits[split:])
+					} else {
+						i += copy(buf[i:], digits)
+					}
+					emitted = rem
+				}
+				k--
+			}
+			// Lower full base-10^18 limbs.
+			for emitted < emitSrc {
+				limb := p.v.limb(k)
+				k--
+				rem := emitSrc - emitted
+				if rem >= decimalLimbDigits {
+					coretext.PutEighteenDigits(buf[i:i+decimalLimbDigits], limb)
+					if p.roundUp && emitted+decimalLimbDigits == emitSrc {
+						buf[i+decimalLimbDigits-1]++
+					}
+					if dotPos > emitted && dotPos <= emitted+decimalLimbDigits {
+						split := int(dotPos - emitted)
+						copy(buf[i+split+1:i+decimalLimbDigits+1], buf[i+split:i+decimalLimbDigits])
+						buf[i+split] = '.'
+						i += decimalLimbDigits + 1
+					} else {
+						i += decimalLimbDigits
+					}
+					emitted += decimalLimbDigits
+				} else {
+					var tmp [decimalLimbDigits]byte
+					coretext.PutEighteenDigits(tmp[:], limb)
+					digits := tmp[:rem]
+					if p.roundUp {
+						digits[len(digits)-1]++
+					}
+					if dotPos > emitted && dotPos <= emitted+rem {
+						split := int(dotPos - emitted)
+						i += copy(buf[i:], digits[:split])
+						buf[i] = '.'
+						i++
+						i += copy(buf[i:], digits[split:])
+					} else {
+						i += copy(buf[i:], digits)
+					}
+					emitted = emitSrc
+				}
+			}
+		}
+		if dotPos > emitSrc {
+			i = writeZerosSlice(buf, i, dotPos-emitSrc)
+			buf[i] = '.'
+			i++
+			i = writeZerosSlice(buf, i, p.count-dotPos)
+		} else if p.count > emitSrc {
+			i = writeZerosSlice(buf, i, p.count-emitSrc)
+		}
+	}
+
+	if p.kind != displayFixed {
+		buf[i] = 'E'
+		if p.expNegative {
+			buf[i+1] = '-'
+		} else {
+			buf[i+1] = '+'
+		}
+		emitWord(buf, len(buf), p.expMagnitude)
 	}
 }
 
-// Format implements the closed %v/%s, %f, and %e fmt verb set. An explicit
-// %e precision counts total significant digits, unlike float formatting.
-// %+v is %v, and %#v is the Go expression decimal.MustParse("text") that
-// rebuilds the value and its cohort, because fmt passes those flags to
-// every field of a struct printed with them. A *Decimal field prints the
-// same expression, which then has the value's type, not the pointer's.
-func (d Decimal) Format(state fmt.State, verb rune) {
-	sharp := verb == 'v' && state.Flag('#')
-	misplaced := verb != 'v' && (state.Flag('+') || state.Flag('#'))
-	if misplaced || state.Flag(' ') || state.Flag('0') || state.Flag('\'') {
-		_, _ = io.WriteString(state, "%!decimal(unsupported format)")
+// emitChunkWithDot writes digits representing coefficient indices
+// [emitted, emitted+len(digits)), inserting '.' if dotPos falls in
+// (emitted, emitted+len(digits)].
+func emitChunkWithDot(w *displayWriter, digits []byte, emitted, dotPos uint64) {
+	if dotPos > emitted && dotPos <= emitted+uint64(len(digits)) {
+		split := int(dotPos - emitted)
+		w.putBytes(digits[:split])
+		w.putByte('.')
+		w.putBytes(digits[split:])
 		return
 	}
-	precision, explicit := state.Precision()
+	w.putBytes(digits)
+}
+
+// emitTo writes the planned text limb-by-limb into w.
+func (p *displayPlan) emitTo(w *displayWriter) {
+	if p.negative {
+		w.putByte('-')
+	}
+	var dotPos uint64
+	switch p.kind {
+	case displayFixed:
+		if p.count <= p.fractional {
+			w.putByte('0')
+			if p.fractional != 0 {
+				w.putByte('.')
+				w.putZeros(p.fractional - p.count)
+			}
+		} else if p.fractional != 0 {
+			dotPos = p.count - p.fractional
+		}
+	case displayScientific, displayEngineering:
+		leading := p.leading
+		if p.kind == displayScientific {
+			leading = 1
+		}
+		if p.count > leading {
+			dotPos = leading
+		}
+	}
+
+	switch {
+	case p.zero:
+		if dotPos > 0 {
+			w.putZeros(dotPos)
+			w.putByte('.')
+			w.putZeros(p.count - dotPos)
+		} else {
+			w.putZeros(p.count)
+		}
+	case p.carry:
+		w.putByte('1')
+		if dotPos == 1 {
+			w.putByte('.')
+			w.putZeros(p.count - 1)
+		} else if dotPos > 1 {
+			w.putZeros(dotPos - 1)
+			w.putByte('.')
+			w.putZeros(p.count - dotPos)
+		} else if p.count > 1 {
+			w.putZeros(p.count - 1)
+		}
+	default:
+		emitSrc := p.keep
+		if p.roundUp {
+			emitSrc = p.changeAt + 1
+		}
+		if p.inline {
+			digits := p.digits[:emitSrc]
+			if p.roundUp {
+				digits[p.changeAt]++
+			}
+			emitChunkWithDot(w, digits, 0, dotPos)
+		} else {
+			var limbBuf [decimalLimbDigits]byte
+			var emitted uint64
+			for k := p.v.count - 1; emitted < emitSrc; k-- {
+				limb := p.v.limb(k)
+				rem := emitSrc - emitted
+				if w.sink == nil && k != p.v.count-1 && rem >= decimalLimbDigits &&
+					!(dotPos > emitted && dotPos <= emitted+decimalLimbDigits) {
+					dst := w.buf[w.n : w.n+decimalLimbDigits]
+					coretext.PutEighteenDigits(dst, limb)
+					if p.roundUp && emitted+decimalLimbDigits == emitSrc {
+						dst[decimalLimbDigits-1]++
+					}
+					w.n += decimalLimbDigits
+					emitted += decimalLimbDigits
+					continue
+				}
+				var digits []byte
+				if k == p.v.count-1 {
+					start := emitWord(limbBuf[:], decimalLimbDigits, limb)
+					digits = limbBuf[start:decimalLimbDigits]
+				} else {
+					coretext.PutEighteenDigits(limbBuf[:], limb)
+					digits = limbBuf[:]
+				}
+				if uint64(len(digits)) > rem {
+					digits = digits[:rem]
+				}
+				if p.roundUp && emitted+uint64(len(digits)) == emitSrc {
+					digits[len(digits)-1]++
+				}
+				emitChunkWithDot(w, digits, emitted, dotPos)
+				emitted += uint64(len(digits))
+			}
+		}
+		if dotPos > emitSrc {
+			w.putZeros(dotPos - emitSrc)
+			w.putByte('.')
+			w.putZeros(p.count - dotPos)
+		} else if p.count > emitSrc {
+			w.putZeros(p.count - emitSrc)
+		}
+	}
+
+	if p.kind != displayFixed {
+		var expBuf [22]byte
+		i := emitWord(expBuf[:], len(expBuf), p.expMagnitude)
+		expBuf[i-2] = 'E'
+		if p.expNegative {
+			expBuf[i-1] = '-'
+		} else {
+			expBuf[i-1] = '+'
+		}
+		w.putBytes(expBuf[i-2:])
+	}
+}
+
+// formatInlineCanonical renders canonical text of an inline Decimal into buf
+// and returns [start, end).
+func (d Decimal) formatInlineCanonical(buf *[inlineTextMax]byte) (start, end int) {
+	if d.words.hi == 0 {
+		w := d.words.lo
+		e := d.exponent()
+		if frac, ok := isPlain16Canonical(w, e); ok {
+			return 0, coretext.PutPlain16(buf[:], w, frac, d.negative())
+		}
+		if e <= 0 && (-int64(e) <= 6 || -int64(e) <= int64(wordDigits(w))+5) {
+			i := emitInlinePlain(buf[:], w, int(-int64(e)), d.negative())
+			return i, len(buf)
+		}
+		n := wordDigits(w)
+		size := d.inlineTextSize(n)
+		d.emitWordText(buf[:size], n)
+		return 0, size
+	}
+	c := splitWide(d.words)
+	size := d.inlineTextSize(c.n)
+	d.emitWideText(buf[:size], c)
+	return 0, size
+}
+
+func (d Decimal) formatInlineScientific(buf *[inlineTextMax]byte, places uint64) (start, end int, ok bool) {
+	var sci [scientificInlineMax]byte
+	if i, ok := d.scientificTiesToEven(&sci, places); ok {
+		n := len(sci) - i
+		copy(buf[:n], sci[i:])
+		return 0, n, true
+	}
+	if i, ok := d.scientificInline(buf, places, TiesToEven, displayLimits{}); ok {
+		return i, len(buf), true
+	}
+	return 0, 0, false
+}
+
+func formatFixed2DirectSW(sw io.StringWriter, state fmt.State, q uint64, neg bool) {
+	intPart := uint32(q / 100)
+	fracPart := uint32(q - uint64(intPart)*100)
+	intLen := 1
+	switch {
+	case intPart >= 1000000:
+		intLen = 7
+	case intPart >= 100000:
+		intLen = 6
+	case intPart >= 10000:
+		intLen = 5
+	case intPart >= 1000:
+		intLen = 4
+	case intPart >= 100:
+		intLen = 3
+	case intPart >= 10:
+		intLen = 2
+	}
+	totalLen := intLen + 3
+	if neg {
+		totalLen++
+	}
+	var padding int
+	var leftAlign bool
+	if width, ok := state.Width(); ok && width > totalLen {
+		padding = width - totalLen
+		leftAlign = state.Flag('-')
+	}
+	if padding > 0 && !leftAlign && !writePaddingSW(sw, padding) {
+		return
+	}
+	if neg {
+		if _, err := sw.WriteString("-"); err != nil {
+			return
+		}
+	}
+	if !coretext.WriteUint32ZeroAlloc(sw, intPart) {
+		return
+	}
+	if _, err := sw.WriteString(coretext.DotTwoDigits(fracPart)); err != nil {
+		return
+	}
+	if padding > 0 && leftAlign {
+		writePaddingSW(sw, padding)
+	}
+}
+
+func writePaddingSW(sw io.StringWriter, n int) bool {
+	for n > 0 {
+		chunk := min(n, codec.FormatSpacesChunk)
+		if _, err := sw.WriteString(codec.FormatSpaces(chunk)); err != nil {
+			return false
+		}
+		n -= chunk
+	}
+	return true
+}
+
+//go:noinline
+func writeStateFallback(state fmt.State, buf [inlineTextMax]byte, start, end int, sharp bool, padding int, leftAlign bool) {
+	if padding > 0 && !leftAlign && !codec.WritePadding(state, padding) {
+		return
+	}
+	if sharp {
+		if _, err := io.WriteString(state, `decimal.MustParse("`); err != nil {
+			return
+		}
+	}
+	if _, err := state.Write(buf[start:end]); err != nil {
+		return
+	}
+	if sharp {
+		if _, err := io.WriteString(state, `")`); err != nil {
+			return
+		}
+	}
+	if padding > 0 && leftAlign {
+		_ = codec.WritePadding(state, padding)
+	}
+}
+
+//go:noinline
+func (d Decimal) formatSlow(state fmt.State, verb rune, sharp bool, precision int, explicit bool) {
 	var text string
 	var err error
 	switch verb {
 	case 'v', 's':
-		if explicit {
-			_, _ = io.WriteString(state, "%!decimal(unsupported format)")
-			return
-		}
 		text, err = d.Text()
 		if sharp && err == nil {
 			text = `decimal.MustParse("` + text + `")`
@@ -1173,10 +1634,6 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 		}
 		text, err = d.fixedTiesToEvenFast(places, "Fixed")
 	case 'e':
-		if explicit && precision == 0 {
-			_, _ = io.WriteString(state, "%!decimal(invalid precision)")
-			return
-		}
 		places := uint64(precision)
 		if !explicit {
 			switch {
@@ -1190,9 +1647,6 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 			}
 		}
 		text, err = d.scientificTiesToEvenFast(places, "Scientific")
-	default:
-		_, _ = io.WriteString(state, "%!decimal(unsupported format)")
-		return
 	}
 	if err != nil {
 		_, _ = io.WriteString(state, resourceLimitDiagnostic)
@@ -1210,4 +1664,123 @@ func (d Decimal) Format(state fmt.State, verb rune) {
 		return
 	}
 	_, _ = io.WriteString(state, text)
+}
+
+// Format implements the closed %v/%s, %f, and %e fmt verb set. An explicit
+// %e precision counts total significant digits, unlike float formatting.
+// %+v is %v, and %#v is the Go expression decimal.MustParse("text") that
+// rebuilds the value and its cohort, because fmt passes those flags to
+// every field of a struct printed with them. A *Decimal field prints the
+// same expression, which then has the value's type, not the pointer's.
+func (d Decimal) Format(state fmt.State, verb rune) {
+	sharp := verb == 'v' && state.Flag('#')
+	misplaced := verb != 'v' && (state.Flag('+') || state.Flag('#'))
+	if misplaced || state.Flag(' ') || state.Flag('0') || state.Flag('\'') {
+		_, _ = io.WriteString(state, "%!decimal(unsupported format)")
+		return
+	}
+	precision, explicit := state.Precision()
+	var buf [inlineTextMax]byte
+	var start, end int
+	inlineOK := false
+	switch verb {
+	case 'v', 's':
+		if explicit {
+			_, _ = io.WriteString(state, "%!decimal(unsupported format)")
+			return
+		}
+		if d.slow == nil {
+			start, end = d.formatInlineCanonical(&buf)
+			inlineOK = true
+		}
+	case 'f':
+		places := uint64(precision)
+		if !explicit {
+			places = 0
+			if d.exponent() < 0 {
+				places = uint64(-int64(d.exponent()))
+			}
+		}
+		if d.slow == nil {
+			if q, neg, ok := d.fixedTiesToEvenRound(places); ok {
+				if places == 2 && q < 1e9 {
+					if sw, isSW := state.(io.StringWriter); isSW {
+						formatFixed2DirectSW(sw, state, q, neg)
+						return
+					}
+				}
+				if places <= 8 && q < 1e16 {
+					end = coretext.PutPlain16(buf[:], q, int(places), neg)
+					start = 0
+				} else {
+					start = emitInlinePlain(buf[:], q, int(places), neg)
+					end = len(buf)
+				}
+				inlineOK = true
+			} else if i, ok := d.fixedInline(&buf, places, TiesToEven, displayLimits{}); ok {
+				start, end = i, len(buf)
+				inlineOK = true
+			}
+		}
+	case 'e':
+		if explicit && precision == 0 {
+			_, _ = io.WriteString(state, "%!decimal(invalid precision)")
+			return
+		}
+		places := uint64(precision)
+		if !explicit {
+			switch {
+			case d.isZero():
+				places = 1
+			case d.slow == nil:
+				places = inlineDigits(d.words)
+			default:
+				v := coefficientViewOf(d)
+				places, _ = checkedDigitCount(v.count, v.limb(v.count-1))
+			}
+		}
+		if d.slow == nil {
+			start, end, inlineOK = d.formatInlineScientific(&buf, places)
+		}
+	default:
+		_, _ = io.WriteString(state, "%!decimal(unsupported format)")
+		return
+	}
+	if !inlineOK {
+		d.formatSlow(state, verb, sharp, precision, explicit)
+		return
+	}
+	totalLen := end - start
+	if sharp {
+		totalLen += len(`decimal.MustParse("")`)
+	}
+	var padding int
+	var leftAlign bool
+	if width, ok := state.Width(); ok && width > totalLen {
+		padding = width - totalLen
+		leftAlign = state.Flag('-')
+	}
+	if sw, ok := state.(io.StringWriter); ok {
+		if padding > 0 && !leftAlign && !writePaddingSW(sw, padding) {
+			return
+		}
+		if sharp {
+			if _, err := sw.WriteString(`decimal.MustParse("`); err != nil {
+				return
+			}
+		}
+		if !coretext.WriteASCIIZeroAlloc(sw, buf[start:end]) {
+			return
+		}
+		if sharp {
+			if _, err := sw.WriteString(`")`); err != nil {
+				return
+			}
+		}
+		if padding > 0 && leftAlign {
+			writePaddingSW(sw, padding)
+		}
+		return
+	}
+	writeStateFallback(state, buf, start, end, sharp, padding, leftAlign)
 }

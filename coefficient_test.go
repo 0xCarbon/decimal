@@ -1024,3 +1024,66 @@ func TestAppendMagnitudeFastPathsMatchSlow(t *testing.T) {
 		}
 	}
 }
+
+func TestCoefficientEndian128AllWidths(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(49, 99))
+	refBE := func(b []byte) uint128 {
+		var hi, lo uint64
+		for _, v := range b {
+			hi = hi<<8 | lo>>56
+			lo = lo<<8 | uint64(v)
+		}
+		return uint128{lo: lo, hi: hi}
+	}
+	refLE := func(b []byte) uint128 {
+		var hi, lo uint64
+		for i := len(b) - 1; i >= 0; i-- {
+			hi = hi<<8 | lo>>56
+			lo = lo<<8 | uint64(b[i])
+		}
+		return uint128{lo: lo, hi: hi}
+	}
+	if got := bigEndian128(nil); got != (uint128{}) {
+		t.Fatalf("bigEndian128(nil) = %v, want 0", got)
+	}
+	if got := littleEndian128(nil); got != (uint128{}) {
+		t.Fatalf("littleEndian128(nil) = %v, want 0", got)
+	}
+	for width := 1; width <= 16; width++ {
+		for trial := range 200 {
+			buf := make([]byte, width)
+			switch trial {
+			case 0:
+				// all zeros
+			case 1:
+				for i := range buf {
+					buf[i] = 0xFF
+				}
+			case 2:
+				for i := range buf {
+					buf[i] = byte(i + 1)
+				}
+			default:
+				for i := range buf {
+					buf[i] = byte(rng.Uint32())
+				}
+			}
+			wantBE := refBE(buf)
+			if got := bigEndian128(buf); got != wantBE {
+				t.Fatalf("width=%d bigEndian128(%x) = %+v, want %+v", width, buf, got, wantBE)
+			}
+			wantLE := refLE(buf)
+			if got := littleEndian128(buf); got != wantLE {
+				t.Fatalf("width=%d littleEndian128(%x) = %+v, want %+v", width, buf, got, wantLE)
+			}
+			if width <= 8 {
+				dst := make([]byte, width)
+				putBigEndianShort(dst, wantBE.lo)
+				if !bytes.Equal(dst, buf) {
+					t.Fatalf("width=%d putBigEndianShort(%x) = %x, want %x", width, wantBE.lo, dst, buf)
+				}
+			}
+		}
+	}
+}

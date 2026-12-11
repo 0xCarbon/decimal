@@ -1086,3 +1086,52 @@ func TestTextPackedFastPathsMatchGeneral(t *testing.T) {
 			exp0Under1e8, exp0Under1e16, exp0Large, expNeg2Under1e7, expNeg2EightDigits, expNeg3Under1e7, expNeg3EightDigits, expNeg1Under1e7, otherPlain)
 	}
 }
+
+// TestTextWideScaleCanonicalParity pins the unified w < 1e16, e in [-8, 0]
+// fast path across Text, AppendText, MarshalText, and budgeted Context forms
+// against the general slow-band emitter, including scientific boundary cutoffs
+// at e=-7 (w < 10) and e=-8 (w < 100).
+func TestTextWideScaleCanonicalParity(t *testing.T) {
+	t.Parallel()
+	samples := []uint64{
+		0, 1, 5, 9, 10, 11, 99, 100, 101, 999, 1000, 9999, 10_000,
+		123_456, 9_999_999, 10_000_000, 99_999_999, 100_000_000,
+		123_456_789, 1_234_567_890, 12_345_678_901, 123_456_789_012,
+		999_999_999_999, 1_000_000_000_000, 9_999_999_999_999_999,
+		10_000_000_000_000_000,
+	}
+	for _, w := range samples {
+		for _, e := range []int32{0, -1, -2, -3, -4, -5, -6, -7, -8, -9} {
+			for _, neg := range []bool{false, true} {
+				d := inlineDecimal(uint128{lo: w}, e, neg)
+				want, err := d.textSlowOp(0, math.MaxInt, "Text")
+				if err != nil {
+					t.Fatalf("textSlowOp(%v): %v", d, err)
+				}
+				if got, err := d.Text(); err != nil || got != want {
+					t.Fatalf("Text(%d, e=%d, neg=%v) = %q, %v; want %q", w, e, neg, got, err, want)
+				}
+				if got, err := d.MarshalText(); err != nil || string(got) != want {
+					t.Fatalf("MarshalText(%d, e=%d, neg=%v) = %q, %v; want %q", w, e, neg, got, err, want)
+				}
+				// Test AppendText into pre-sized (direct), exact-cap, and nil buffers.
+				pre := append(make([]byte, 0, 64), "p:"...)
+				if got, err := d.AppendText(pre); err != nil || string(got) != "p:"+want {
+					t.Fatalf("AppendText(direct, %d, e=%d, neg=%v) = %q, %v; want %q", w, e, neg, got, err, "p:"+want)
+				}
+				if got, err := d.AppendText(nil); err != nil || string(got) != want {
+					t.Fatalf("AppendText(nil, %d, e=%d, neg=%v) = %q, %v; want %q", w, e, neg, got, err, want)
+				}
+				if got, err := BudgetContext(Budget{MaxOutputBytes: uint64(len(want))}).AppendText([]byte("q:"), d); err != nil || string(got) != "q:"+want {
+					t.Fatalf("Context.AppendText(exact) = %q, %v; want %q", got, err, "q:"+want)
+				}
+				if len(want) > 1 {
+					prefix := []byte("stay")
+					if got, err := BudgetContext(Budget{MaxOutputBytes: uint64(len(want) - 1)}).AppendText(prefix, d); !errors.Is(err, ErrInsufficientStorage) || string(got) != "stay" {
+						t.Fatalf("Context.AppendText(refuse) = %q, %v; want (\"stay\", ErrInsufficientStorage)", got, err)
+					}
+				}
+			}
+		}
+	}
+}
