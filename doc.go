@@ -8,13 +8,12 @@
 // distinct from 1.1 (11×10⁻¹) in text and accessors, while [Decimal.Equal],
 // [Decimal.Compare] and [Hasher] use numeric equality across such cohorts.
 // Values below 2¹²⁸ are stored inline without allocation; larger
-// coefficients use immutable base-10⁹ limbs that copies share safely. An
-// operation whose operands and result are inline allocates nothing; one
-// whose operands and result stay within 81 digits (every product or sum of
-// two 38-digit values) allocates at most once, and a longer result at least
-// twice (division beyond 48 limbs also allocates its working buffer). The
-// zero value is 0. The value space is finite: there are no NaNs,
-// infinities or negative zero.
+// coefficients use a single noscan slice of immutable base-10¹⁸ uint64 limbs
+// that copies share safely (32 bytes per Decimal, PtrBytes == 8 on 64-bit
+// targets; a zero-unsafe -tags purego layout is also supported). An
+// operation whose operands and result are inline allocates nothing, and
+// larger results allocate their single limb slice once. The zero value is 0.
+// The value space is finite: there are no NaNs, infinities or negative zero.
 //
 // # Construction and text
 //
@@ -77,16 +76,18 @@
 //
 // Doubles are exact binary rationals. [FromFloat64Exact] expands one exactly
 // (0.1 is 0.1000000000000000055511151231257827021181583404541015625), while
-// [FromFloat64] keeps strconv's shortest round-trip digits (0.1).
+// [FromFloat64] uses Dragonbox to produce the shortest round-trip digits
+// (0.1, matching strconv) with zero heap allocation.
 // [Context.FromFloat64ToExponent] and [Context.FromFloat64] round the exact
 // value once from a stack expansion, without heap allocation.
 // [Decimal.Float64] and [Context.Float64] return the double selected by a
 // mode, together with Conditions that report exactness, direction, and IEEE
 // 754 overflow and underflow, so the floor and ceiling bracket the decimal.
-// [CompareFloat64] orders a decimal against a double without converting
-// either one. Their work does not grow with the exponent: at most one exact
-// comparison, and only when a rounding boundary lies within 2^−59 of the
-// value, relative to it.
+// [Decimal.Float64Approx] returns the nearest binary64 value (ties to even)
+// without computing Conditions. [CompareFloat64] orders a decimal against a
+// double without converting either one. Their work does not grow with the
+// exponent: at most one exact comparison, and only when a rounding boundary
+// lies within 2^−59 of the value, relative to it.
 //
 // Rounding has explicit targets and never happens implicitly.
 // [Decimal.Quantize] and [Context.Quantize] round to a stored exponent,
@@ -127,9 +128,11 @@
 //
 // [Context.Exp], [Context.Ln], [Context.Log10] and [Context.PowDecimal] (a
 // Decimal exponent) are correctly rounded in every mode
-// (docs/reference/correct-rounding.md): the value is enclosed between
-// certified directed bounds at a working precision that doubles until the
-// bounds prove the rounding, with no guard-digit guess or iteration cap.
+// (docs/reference/correct-rounding.md): backed by certified binary-radix
+// midpoint-radius balls in package core/ball (stack-only Tier-1 for p ≤ 34
+// and Tier-2 doubling working precision with Paterson–Stockmeyer, AGM and
+// binary-splitting Chudnovsky π), working precision grows until the bounds
+// prove the rounding, with no guard-digit guess or iteration cap.
 // Mathematical exactness alone decides Inexact: Exp(0) is 1, Ln(1) is 0,
 // Log10(1000) is 3 and 4^0.5 is exactly 2, and an exact tie such as
 // 2.25 = (81/16)^0.5 at two digits rounds as a tie. Under [ExactContext],
@@ -183,34 +186,48 @@
 // [Context] counterparts [Context.Fixed], [Context.Scientific],
 // [Context.Engineering], [Context.AppendFixed], [Context.AppendScientific]
 // and [Context.AppendEngineering]) render with explicit digits and rounding;
-// [Decimal.Format] supports the %v, %s, %f and %e verbs; %+v is %v and %#v
-// is decimal.MustParse("text"). Decimal implements [encoding.TextMarshaler],
-// [encoding.TextUnmarshaler], [encoding.TextAppender], [json.Marshaler],
-// [json.Unmarshaler] and [driver.Valuer]. [NewInt128], [CoefficientInt128],
-// [NewTwosComplement], [Context.NewTwosComplement] and [AppendTwosComplement]
-// exchange the exact coefficient with 128-bit storage lanes and Parquet or
-// Arrow two's-complement bytes, the exponent carried separately. With
-// database/sql, a Decimal binds as canonical text and [Decimal.Scan] and
-// [Context.Scan] read text, every int and uint type, float64 and float32 (as
-// their exact binary value) and any engine's exact decimal through the
-// decompose convention; they also accept big.Int/*big.Int and terminating
-// big.Rat/*big.Rat values. [NullDecimal] and [NullOf] carry SQL NULL.
-// [SQLDecimal] opts a value into decompose binding for drivers that type
-// parameters by value. JSON emits bare numbers and accepts numbers or
-// strings ([Context.ParseJSON] applies a budget). [Decimal.Int64],
-// [Decimal.Uint64], [Decimal.BigInt] and [Context.BigInt] convert exactly or
-// fail.
+// [Decimal.Format] supports the %v, %s, %f and %e verbs with zero heap
+// allocations on inline values; %+v is %v and %#v is
+// decimal.MustParse("text"). Both [Decimal] and [NullDecimal] implement
+// [encoding.TextMarshaler], [encoding.TextUnmarshaler],
+// [encoding.TextAppender], [encoding.BinaryMarshaler],
+// [encoding.BinaryUnmarshaler], [encoding.BinaryAppender], [json.Marshaler],
+// [json.Unmarshaler], Go 1.27 encoding/json/v2 MarshalerTo and
+// UnmarshalerFrom (honoring json.StringifyNumbers and struct tag
+// `json:",string"`), [driver.Valuer] and [sql.Scanner]. The compact
+// self-delimiting binary wire format preserves cohorts and encodes SQL NULL
+// as one byte ([Context.UnmarshalBinary] and [Context.UnmarshalBinaryNull]
+// enforce budgets). [QuotedDecimal], [NullQuotedDecimal],
+// [Decimal.AppendJSON] and [Decimal.AppendJSONString] provide explicit
+// quoted JSON output for JavaScript and TypeScript consumers without global
+// state. [NewInt128], [CoefficientInt128], [NewTwosComplement],
+// [Context.NewTwosComplement] and [AppendTwosComplement] exchange the exact
+// coefficient with 128-bit storage lanes and Parquet or Arrow
+// two's-complement bytes, the exponent carried separately. [ToFixed64],
+// [FromFixed64], [ToFixed128] and [FromFixed128] bridge to pointer-free
+// core/fixed columnar types with zero allocations. With database/sql, a
+// Decimal binds as canonical text and [Decimal.Scan] and [Context.Scan] read
+// text, every int and uint type, float64 and float32 (as their exact binary
+// value) and any engine's exact decimal through the decompose convention;
+// they also accept big.Int/*big.Int and terminating big.Rat/*big.Rat values.
+// [NullDecimal] and [NullOf] carry SQL NULL. [SQLDecimal] opts a value into
+// decompose binding for drivers that type parameters by value. JSON emits
+// bare numbers by default and accepts numbers or strings ([Context.ParseJSON]
+// applies a budget). [Decimal.Int64], [Decimal.Uint64], [Decimal.BigInt] and
+// [Context.BigInt] convert exactly or fail.
 //
 // # Equality and keys
 //
 // Decimal is deliberately not comparable: == and map[Decimal]V do not
 // compile, because two cohorts of one number would otherwise differ. Use
-// [Decimal.Equal], a text key from d.Reduce().Text(), or [Hasher] with a
-// caller-owned [maphash.Hash] for hash tables.
+// [Decimal.Equal], [Decimal.Key] for native comparable map[Key]V lookups
+// (zero allocations for inline values), a text key from d.Reduce().Text(),
+// or [Hasher] with a caller-owned [maphash.Hash] for hash tables.
 //
 // # Errors
 //
-// Every operation failure is an [*Error]: [errors.Is] matches its
+// Only the Must* constructors ([MustParse], [MustNewContext]) panic; every
+// other operation failure returns an [*Error]: [errors.Is] matches its
 // [ErrorCode], or for a trapped condition set the code of each trapped
 // condition; the core/cost Estimate functions and BoundEvaluation return a
 // bare ErrorCode. An Error's Op names the exported function, Condition the
@@ -227,8 +244,11 @@
 // docs/api-guide.md (how the API is organized and which call fits a task),
 // docs/cookbook.md (recipes, including map keys that span Decimal and
 // float64), docs/interop.md (database/sql, SQL DECIMAL(p,s) columns, JSON
-// and binary lanes), docs/reference/correct-rounding.md (the correctly
-// rounded operations and how each is verified) and docs/rationale.md (why
-// the design is what it is). Their Go
-// examples are the runnable examples of this package.
+// v1/v2, compact binary wire format and binary lanes),
+// docs/core-guide.md (the six power-user core/ packages),
+// docs/migration.md (migration recipes from shopspring/decimal,
+// cockroachdb/apd and govalues/decimal),
+// docs/reference/correct-rounding.md (the correctly rounded operations and
+// how each is verified) and docs/rationale.md (why the design is what it
+// is). Their Go examples are the runnable examples of this package.
 package decimal

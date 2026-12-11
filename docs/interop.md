@@ -160,14 +160,26 @@ it refuses 1234.5. Engine result-type rules compose from the same calls;
 
 ## JSON and text formats
 
-- **JSON.** `MarshalJSON` emits a bare canonical number, never a
-  string and never through `float64`; `UnmarshalJSON` accepts a number or
-  a string and keeps the written scale. `NullDecimal` also implements
-  `json.Marshaler` and `json.Unmarshaler`, encoding and decoding JSON
-  `null` as `Valid: false`.
-- **Text formats.** YAML and other text encoders use
-  `MarshalText` and `UnmarshalText`; non-finite spellings such as `.nan`
-  are rejected.
+- **JSON (`encoding/json` v1 and Go 1.27 `encoding/json/v2`).**
+  `MarshalJSON` emits a bare canonical number, never a string and never
+  through `float64`; `UnmarshalJSON` accepts a number or a string and keeps
+  the written scale. `NullDecimal` implements `json.Marshaler` and
+  `json.Unmarshaler`, encoding and decoding JSON `null` (including with
+  surrounding whitespace) as `Valid: false`. Both `Decimal` and
+  `NullDecimal` implement `encoding/json/v2.MarshalerTo` (`MarshalJSONTo`)
+  and `encoding/json/v2.UnmarshalerFrom` (`UnmarshalJSONFrom`) with zero
+  heap allocations on inline values and `null`, honoring
+  `jsonv2.StringifyNumbers(true)` and struct tag `` `json:",string"` ``.
+- **JS/TS-safe quoted JSON without global state.** Wrap fields in
+  `QuotedDecimal` or `NullQuotedDecimal` for `encoding/json` v1 (or append
+  directly with `AppendJSON` / `AppendJSONString`), or use `json:",string"`
+  / `jsonv2.StringifyNumbers(true)` with `encoding/json/v2`.
+- **Budgeted JSON decoding.** `Context.ParseJSON` (for example
+  `BudgetContext(b).ParseJSON(raw)`) enforces `MaxInputBytes`, `MaxDigits`
+  and `MaxAllocBytes` before allocating.
+- **Text formats.** YAML and other text encoders use `MarshalText`,
+  `AppendText` and `UnmarshalText` on both `Decimal` and `NullDecimal`;
+  non-finite spellings such as `.nan` are rejected.
 
 <!-- example: ExampleDecimal_MarshalJSON -->
 ```go
@@ -181,6 +193,78 @@ if err := json.Unmarshal([]byte(`{"amount": 10.50, "fee": "0.25"}`), &order); er
 out, _ := json.Marshal(order)
 fmt.Println(string(out))
 // Output: {"amount":10.50,"fee":0.25}
+```
+
+<!-- example: ExampleQuotedDecimal -->
+```go
+type WireV1 struct {
+	Price    decimal.QuotedDecimal     `json:"price"`
+	Discount decimal.NullQuotedDecimal `json:"discount"`
+}
+inV1 := WireV1{
+	Price: decimal.QuotedDecimal{Decimal: decimal.MustParse("9007199254740993.25")},
+}
+rawV1, _ := json.Marshal(inV1)
+fmt.Println("v1:", string(rawV1))
+
+type WireV2 struct {
+	Price    decimal.Decimal     `json:"price,string"`
+	Discount decimal.NullDecimal `json:"discount,string"`
+}
+inV2 := WireV2{
+	Price:    decimal.MustParse("9007199254740993.25"),
+	Discount: decimal.NullOf(decimal.MustParse("0.50")),
+}
+rawV2, _ := jsonv2.Marshal(inV2)
+fmt.Println("v2 tag:", string(rawV2))
+
+allQuoted, _ := jsonv2.Marshal(decimal.MustParse("19.95"), jsonv2.StringifyNumbers(true))
+fmt.Println("v2 opt:", string(allQuoted))
+// Output:
+// v1: {"price":"9007199254740993.25","discount":null}
+// v2 tag: {"price":"9007199254740993.25","discount":"0.50"}
+// v2 opt: "19.95"
+```
+
+## Compact binary wire format
+
+`Decimal` and `NullDecimal` implement `encoding.BinaryAppender`,
+`encoding.BinaryMarshaler` and `encoding.BinaryUnmarshaler` using a
+canonical, cohort-preserving, self-delimiting binary wire format:
+
+- Canonical zero (`0`) encodes in 1 byte (`0x00`); `NullDecimal{Valid: false}`
+  encodes in 1 byte (`0xFC`).
+- Inline values with common exponents `0`, `-2` or `-4` encode in 1 tag byte
+  plus minimal little-endian coefficient bytes (3–5 bytes for typical money
+  values) with zero heap allocations via `AppendBinary` / `UnmarshalBinary`.
+- Larger values (`>= 2^128`) encode their zigzag-varint exponent, limb count
+  and little-endian base-10¹⁸ `uint64` limbs.
+- `Context.UnmarshalBinary` and `Context.UnmarshalBinaryNull` enforce
+  `MaxInputBytes`, `MaxInputDigits`, `MaxDigits`, `MaxAllocBytes` and
+  `MaxWork` before allocating. Non-canonical, truncated, negative-zero or
+  trailing-byte payloads are rejected with `ErrConversionSyntax`.
+
+<!-- example: ExampleDecimal_AppendBinary -->
+```go
+d := decimal.MustParse("19.99")
+buf, err := d.AppendBinary(nil)
+if err != nil {
+	panic(err)
+}
+var decoded decimal.Decimal
+if err := decoded.UnmarshalBinary(buf); err != nil {
+	panic(err)
+}
+nullBytes, err := (decimal.NullDecimal{}).MarshalBinary()
+if err != nil {
+	panic(err)
+}
+var nd decimal.NullDecimal
+if err := nd.UnmarshalBinary(nullBytes); err != nil {
+	panic(err)
+}
+fmt.Println(len(buf), decoded, decoded.Exponent(), len(nullBytes), nd.Valid)
+// Output: 3 19.99 -2 1 false
 ```
 
 ## Binary coefficient lanes
@@ -223,14 +307,19 @@ conversion is bounded by a `Budget` attached to a `Context`
 ## Binary floating point
 
 A `float64` is an exact binary rational, so `0.1` as a double is not the
-decimal 0.1. `FromFloat64` keeps strconv's shortest digits, and
-`FromFloat64Exact` the exact value; `Context.FromFloat64ToExponent` and
+decimal 0.1. `FromFloat64` uses Dragonbox to produce the shortest round-trip
+digits matching `strconv` with zero heap allocation, and `FromFloat64Exact`
+expands the exact binary value; `Context.FromFloat64ToExponent` and
 `Context.FromFloat64` round the exact value once.
 `Context.Float64` returns the double selected by the context's rounding
 mode (so `TowardNegativeInfinity` and `TowardPositiveInfinity` bracket the
-decimal), and `CompareFloat64` orders the two without converting. For a map
-key that a decimal and a double share exactly when they are equal, see the
-[cookbook](cookbook.md#keys-that-span-decimal-and-float64).
+decimal), `Decimal.Float64Approx` returns the nearest double (ties to even)
+without computing `Conditions`, and `CompareFloat64` orders the two without
+converting. For a map key that a decimal and a double share exactly when
+they are equal, see the
+[cookbook](cookbook.md#keys-that-span-decimal-and-float64). For custom
+driver codecs (`pgx/v5` base-10⁴ limbs) or pointer-free SQL scanning
+(`core/fixed.NullDec64`), see the [power-user `core/` guide](core-guide.md).
 
 <!-- example: ExampleContext_Float64 -->
 ```go

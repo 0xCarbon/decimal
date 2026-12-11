@@ -5,14 +5,22 @@ package decimal_test
 import (
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"iter"
 	"math"
 	"math/big"
 	"strings"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/core/arith"
+	"github.com/0xCarbon/decimal/core/ball"
+	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/core/fixed"
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/core/text"
 )
 
 func ExampleDecimal_mapKeys() {
@@ -461,4 +469,379 @@ func ExampleNew_minorUnits() {
 	// Output:
 	// 19.99 59.97 5997 <nil>
 	// 8.5671 true
+}
+
+// Example_invoiceAllocation splits an invoice total proportionally by weight
+// into whole cents and distributes the exact remaining cents so the parts sum
+// back to the original total with no cent lost or invented.
+func Example_invoiceAllocation() {
+	total := decimal.MustParse("100.00")
+	weights := []decimal.Decimal{
+		decimal.FromInt64(1),
+		decimal.FromInt64(1),
+		decimal.FromInt64(1),
+	}
+	weightSum, err := decimal.Sum(weights...)
+	if err != nil {
+		panic(err)
+	}
+	floorCtx := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardZero})
+	shares := make([]decimal.Decimal, len(weights))
+	allocated := decimal.New(0, -2)
+	for i, w := range weights {
+		num, err := total.Mul(w)
+		if err != nil {
+			panic(err)
+		}
+		share, _, err := floorCtx.DivToExponent(num, weightSum, -2)
+		if err != nil {
+			panic(err)
+		}
+		shares[i] = share
+		allocated, err = allocated.Add(share)
+		if err != nil {
+			panic(err)
+		}
+	}
+	remainder, err := total.Sub(allocated)
+	if err != nil {
+		panic(err)
+	}
+	cent := decimal.New(1, -2)
+	pennies, err := remainder.Mul(decimal.FromInt64(100))
+	if err != nil {
+		panic(err)
+	}
+	left, err := pennies.Int64()
+	if err != nil {
+		panic(err)
+	}
+	for i := range int(left) {
+		shares[i], err = shares[i].Add(cent)
+		if err != nil {
+			panic(err)
+		}
+	}
+	check, _ := decimal.Sum(shares...)
+	fmt.Println(shares, check.Equal(total))
+	// Output: [33.34 33.33 33.33] true
+}
+
+// ExampleBudgetContext enforces pre-allocation input and size budgets on
+// untrusted JSON and binary payloads.
+func ExampleBudgetContext() {
+	ctx := decimal.BudgetContext(decimal.Budget{
+		MaxInputBytes: 64,
+		MaxDigits:     38,
+		MaxAllocBytes: 1024,
+	})
+	okVal, err := ctx.ParseJSON([]byte(`"123456.78"`))
+	fmt.Println(okVal, err)
+
+	hugeJSON := []byte(`"` + strings.Repeat("9", 80) + `"`)
+	_, err = ctx.ParseJSON(hugeJSON)
+	var decErr *decimal.Error
+	if errors.As(err, &decErr) {
+		fmt.Println(errors.Is(err, decimal.ErrInsufficientStorage), decErr.Resource, decErr.Limit)
+	}
+
+	raw, _ := decimal.MustParse("42.50").MarshalBinary()
+	binVal, err := ctx.UnmarshalBinary(raw)
+	fmt.Println(binVal, err)
+	// Output:
+	// 123456.78 <nil>
+	// true MaxInputBytes 64
+	// 42.50 <nil>
+}
+
+// ExampleQuotedDecimal demonstrates JS/TS-safe quoted JSON output in both
+// encoding/json (v1) via QuotedDecimal/NullQuotedDecimal and Go 1.27
+// encoding/json/v2 via struct tags and jsonv2.StringifyNumbers.
+func ExampleQuotedDecimal() {
+	type WireV1 struct {
+		Price    decimal.QuotedDecimal     `json:"price"`
+		Discount decimal.NullQuotedDecimal `json:"discount"`
+	}
+	inV1 := WireV1{
+		Price: decimal.QuotedDecimal{Decimal: decimal.MustParse("9007199254740993.25")},
+	}
+	rawV1, _ := json.Marshal(inV1)
+	fmt.Println("v1:", string(rawV1))
+
+	type WireV2 struct {
+		Price    decimal.Decimal     `json:"price,string"`
+		Discount decimal.NullDecimal `json:"discount,string"`
+	}
+	inV2 := WireV2{
+		Price:    decimal.MustParse("9007199254740993.25"),
+		Discount: decimal.NullOf(decimal.MustParse("0.50")),
+	}
+	rawV2, _ := jsonv2.Marshal(inV2)
+	fmt.Println("v2 tag:", string(rawV2))
+
+	allQuoted, _ := jsonv2.Marshal(decimal.MustParse("19.95"), jsonv2.StringifyNumbers(true))
+	fmt.Println("v2 opt:", string(allQuoted))
+	// Output:
+	// v1: {"price":"9007199254740993.25","discount":null}
+	// v2 tag: {"price":"9007199254740993.25","discount":"0.50"}
+	// v2 opt: "19.95"
+}
+
+// ExampleSession runs a multi-step formula with sticky GDA Conditions, a
+// single end-of-formula Err check, and reusable internal scratch space.
+func ExampleSession() {
+	ctx := decimal.Decimal128()
+	s := ctx.NewSession()
+
+	principal := decimal.MustParse("1000.00")
+	rate := decimal.MustParse("0.05")
+	years := decimal.FromInt64(10)
+
+	// Continuous compounding: principal * exp(rate * years), rounded to cents.
+	factor := s.Exp(s.Mul(rate, years))
+	amount := s.Quantize(s.Mul(principal, factor), -2)
+	if err := s.Err(); err != nil {
+		panic(err)
+	}
+	fmt.Println(amount, s.Conditions().Has(decimal.Inexact))
+	// Output: 1648.72 true
+}
+
+// ExampleAccumulator streams values through iter.Seq with zero heap
+// allocations on inline streams, and computes an exact dot product.
+func ExampleAccumulator() {
+	rows := func(yield func(decimal.Decimal) bool) {
+		for _, s := range []string{"19.99", "5.50", "12.01"} {
+			if !yield(decimal.MustParse(s)) {
+				return
+			}
+		}
+	}
+	var seq iter.Seq[decimal.Decimal] = rows
+
+	acc := decimal.NewAccumulator()
+	if err := acc.AddSeq(seq); err != nil {
+		panic(err)
+	}
+	total, err := acc.Result()
+	if err != nil {
+		panic(err)
+	}
+
+	prices := []decimal.Decimal{decimal.MustParse("19.99"), decimal.MustParse("4.50")}
+	qtys := []decimal.Decimal{decimal.FromInt64(3), decimal.FromInt64(2)}
+	dot, _, err := decimal.ExactContext().Dot(prices, qtys)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(total, dot)
+	// Output: 37.50 68.97
+}
+
+// ExampleDecimal_AppendBinary encodes and decodes Decimal and NullDecimal
+// using the canonical self-delimiting binary wire format.
+func ExampleDecimal_AppendBinary() {
+	d := decimal.MustParse("19.99")
+	buf, err := d.AppendBinary(nil)
+	if err != nil {
+		panic(err)
+	}
+	var decoded decimal.Decimal
+	if err := decoded.UnmarshalBinary(buf); err != nil {
+		panic(err)
+	}
+	nullBytes, err := (decimal.NullDecimal{}).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	var nd decimal.NullDecimal
+	if err := nd.UnmarshalBinary(nullBytes); err != nil {
+		panic(err)
+	}
+	fmt.Println(len(buf), decoded, decoded.Exponent(), len(nullBytes), nd.Valid)
+	// Output: 3 19.99 -2 1 false
+}
+
+// ExampleToFixed64 stores values in pointer-free core/fixed.Dec64 slices for
+// GC-free columnar analytics and converts back to Decimal with zero allocations.
+func ExampleToFixed64() {
+	colA := []fixed.Dec64{fixed.New64(1050, -2), fixed.New64(2500, -2), fixed.New64(450, -2), fixed.New64(1000, -2)}
+	colB := []fixed.Dec64{fixed.New64(50, -2), fixed.New64(100, -2), fixed.New64(50, -2), fixed.New64(200, -2)}
+	sum, err := fixed.SumDec64(colA)
+	if err != nil {
+		panic(err)
+	}
+	out := make([]fixed.Dec64, len(colA))
+	if err := fixed.AddSliceDec64(out, colA, colB); err != nil {
+		panic(err)
+	}
+	asDec := decimal.FromFixed64(sum)
+	back, ok := decimal.ToFixed64(asDec)
+	fmt.Println(sum, out[0], asDec, back, ok)
+	// Output: 50.00 11.00 50.00 50.00 true
+}
+
+// ExampleDecimal_Key uses Decimal.Key() directly in a native Go map with
+// cohort-invariant numeric equality and zero heap allocations for inline values.
+func ExampleDecimal_Key() {
+	counts := make(map[decimal.Key]int)
+	for _, s := range []string{"1.20", "1.2", "1.200", "0.00", "-0"} {
+		counts[decimal.MustParse(s).Key()]++
+	}
+	fmt.Println(len(counts), counts[decimal.MustParse("1.2").Key()], counts[decimal.Zero().Key()])
+	// Output: 2 3 2
+}
+
+// ExampleDecimal_Float64Approx parses a delimited decimal stream with
+// core/text.ParsePrefix and converts values quickly with Float64Approx.
+func ExampleDecimal_Float64Approx() {
+	line := "19.95,42.125,-0.5"
+	var vals []float64
+	for len(line) > 0 {
+		_, n, status := text.ParsePrefix(line)
+		if status != text.ScanOK {
+			panic("unexpected token")
+		}
+		d, err := decimal.Parse(line[:n])
+		if err != nil {
+			panic(err)
+		}
+		vals = append(vals, d.Float64Approx())
+		line = strings.TrimPrefix(line[n:], ",")
+	}
+	fmt.Println(vals)
+	// Output: [19.95 42.125 -0.5]
+}
+
+// Example_coreArith demonstrates low-level rounding and branch-minimal
+// power-of-ten division primitives in package core/arith.
+func Example_coreArith() {
+	q, r := arith.DivPow10Word(12250, 2)
+	half := arith.HalfClassFromRemainder(r, 50, false)
+	odd := q&1 != 0
+	evenUp := arith.TiesToEven.RoundIncrement(false, odd, half)
+	awayUp := arith.TiesAwayFromZero.RoundIncrement(false, odd, half)
+	fmt.Println(q, r, evenUp, awayUp)
+	// Output: 122 50 false true
+}
+
+// Example_coreLimbs multiplies native base-10^18 limbs and bridges to
+// PostgreSQL base-10^4 NUMERIC digits.
+func Example_coreLimbs() {
+	a := []uint64{123_456_789_000_000_000, 1} // 1_123_456_789_000_000_000
+	var pgDigits []uint16
+	pgDigits = limbs.AppendBase10000(pgDigits, a)
+	back, ok := limbs.FromBase10000(make([]uint64, len(a)+1), pgDigits)
+	fmt.Println(ok, len(pgDigits), back)
+	// Output: true 5 [123456789000000000 1]
+}
+
+// Example_coreBall evaluates exp(1) in stack-allocated Tier-1 Ball128 and
+// rounds to 16 decimal digits without heap allocation.
+func Example_coreBall() {
+	one := ball.FromDecimalInline128(1, 0, 0, false)
+	e := one.Exp()
+	lo, _, exp10, neg, inexact, _, decided := e.RoundToDecimalInline(16, arith.TiesToEven)
+	fmt.Println(decided, neg, inexact, lo, exp10)
+	// Output: true false true 2718281828459045 -15
+}
+
+// Example_coreText scans a decimal literal without allocating and formats a
+// scaled word directly into a stack buffer.
+func Example_coreText() {
+	parts, status := text.ScanDecimal("-123.45e+2")
+	var buf [24]byte
+	n := text.FormatPlain16(&buf, 12345, 2, true)
+	fmt.Println(status == text.ScanOK, parts.Negative, parts.Integral, parts.Fraction, parts.Exponent, string(buf[:n]))
+	// Output: true true 123 45 0 -123.45
+}
+
+// Example_coreCost estimates a multiplication's resource cost before calling
+// and derives an admitting Budget, plus bounds an adaptive evaluation attempt.
+func Example_coreCost() {
+	x, y := decimal.MustParse("12345.67"), decimal.MustParse("89.0123")
+	ctx := decimal.Decimal128()
+	c, err := cost.EstimateMul(decimal.ShapeOf(x), decimal.ShapeOf(y), ctx.Spec())
+	if err != nil {
+		panic(err)
+	}
+	prod, _, err := ctx.WithBudget(c.Budget()).Mul(x, y)
+	if err != nil {
+		panic(err)
+	}
+	bound, err := cost.BoundEvaluation(decimal.Budget{MaxWork: 100_000})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(prod, c.Digits, bound.HeapBytes > 0)
+	// Output: 1098916.481741 13 true
+}
+
+// Example_migrateShopspring shows the idiomatic Decimal equivalent of a common
+// shopspring/decimal pricing, division, and JSON flow.
+func Example_migrateShopspring() {
+	price, err := decimal.Parse("19.99")
+	if err != nil {
+		panic(err)
+	}
+	subtotal, err := price.Mul(decimal.FromInt64(3))
+	if err != nil {
+		panic(err)
+	}
+	// Explicit rounding mode (never implicit 16-digit division).
+	ctx := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesAwayFromZero})
+	perUnit, _, err := ctx.DivToExponent(subtotal, decimal.FromInt64(7), -2)
+	if err != nil {
+		panic(err)
+	}
+	// Quoted JSON for JS/TS without mutating global variables.
+	raw, err := json.Marshal(decimal.QuotedDecimal{Decimal: perUnit})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(subtotal, perUnit, string(raw))
+	// Output: 59.97 8.57 "8.57"
+}
+
+// Example_migrateAPD shows the idiomatic Decimal equivalent of a
+// cockroachdb/apd Context, Quantize, and Exp/Ln workflow using immutable values
+// and a goroutine-local Session.
+func Example_migrateAPD() {
+	ctx := decimal.MustNewContext(decimal.ContextConfig{
+		Precision: 16,
+		Rounding:  decimal.TiesAwayFromZero,
+		Guards:    &decimal.ExponentGuards{Emin: -383, Emax: 384},
+	})
+	s := ctx.NewSession()
+	x := s.Add(decimal.MustParse("1.5"), decimal.MustParse("2.25"))
+	y := s.Exp(x)
+	rounded := s.Quantize(y, -4)
+	if err := s.Err(); err != nil {
+		panic(err)
+	}
+	fmt.Println(x, rounded, s.Conditions().Has(decimal.Inexact))
+	// Output: 3.75 42.5211 true
+}
+
+// Example_migrateGovalues shows pairing arbitrary-precision Decimal with
+// pointer-free core/fixed.Dec64 and NullDec64 for GC-free columnar storage and
+// zero-alloc SQL scanning.
+func Example_migrateGovalues() {
+	var cell fixed.NullDec64
+	if err := cell.Scan([]byte("1234.56")); err != nil {
+		panic(err)
+	}
+	// Promote losslessly to arbitrary-precision Decimal when wider math is needed.
+	wide := decimal.FromFixed64(cell.Dec64)
+	exactTax, err := wide.Mul(decimal.MustParse("0.0825"))
+	if err != nil {
+		panic(err)
+	}
+	cents, _, err := exactTax.Quantize(-2, decimal.TiesAwayFromZero)
+	if err != nil {
+		panic(err)
+	}
+	stored, ok := decimal.ToFixed64(cents)
+	fmt.Println(cell.Valid, cell.Dec64, cents, stored, ok)
+	// Output: true 1234.56 101.85 101.85 true
 }

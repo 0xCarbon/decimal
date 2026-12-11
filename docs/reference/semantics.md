@@ -22,10 +22,11 @@ one of them has a bug; please report it.
   exponent.
 - **Immutable values.** Every method on `Decimal` has a value
   receiver except the decoding methods (`Scan`, `Compose`, `UnmarshalText`,
-  `UnmarshalJSON`), which replace their receiver only on success. `Decimal`
-  and `Context` values are safe to share between goroutines without
-  synchronization. There is no package-level state that changes a result.
-  `Session` and `Accumulator` are mutable, goroutine-local helpers.
+  `UnmarshalJSON`, `UnmarshalJSONFrom`, `UnmarshalBinary`), which replace
+  their receiver only on success. `Decimal` and `Context` values are safe
+  to share between goroutines without synchronization. There is no
+  package-level state that changes a result. `Session` and `Accumulator`
+  are mutable, goroutine-local helpers.
 
 ## Cohorts: value versus scale
 
@@ -52,8 +53,10 @@ you constructed:
   `Compare` is a total order consistent with `Equal`.
 - **Not comparable with `==`.** `Decimal` is
   deliberately non-comparable: `==` and `map[Decimal]V` do not compile,
-  because two members of one cohort would otherwise be different keys. The
-  [cookbook](../cookbook.md#keys-for-maps) shows the key recipes.
+  because two members of one cohort would otherwise be different keys.
+  `Decimal.Key()` returns a comparable canonical `Key` usable directly in
+  `map[decimal.Key]V` (zero allocations for inline values), and the
+  [cookbook](../cookbook.md#keys-for-maps) shows all key recipes.
 
 ## Operations and exactness
 
@@ -173,11 +176,12 @@ with `|` in bit order (the empty set prints as `0`).
 
 ## Errors
 
-Every failure is a returned error; only `MustParse` and `MustNewContext`
-panic. Every operation failure is one type, `*Error`, which wraps an
-`ErrorCode` constant for `errors.Is`; the `core/cost` `Estimate` functions
-and `BoundEvaluation` return a bare `ErrorCode` instead. Its message is
-`decimal: Op: cause[: remedy][: input]`, and its fields are:
+Every failure is a returned error; only `Must*` constructors (`MustParse`,
+`MustNewContext`) panic. Every operation failure is one type, `*Error`,
+which wraps an `ErrorCode` constant for `errors.Is`; the `core/cost`
+`Estimate` functions and `BoundEvaluation` return a bare `ErrorCode`
+instead. Its message is `decimal: Op: cause[: remedy][: input]`, and its
+fields are:
 
 | Field | Holds |
 | --- | --- |
@@ -217,7 +221,7 @@ axes and ignores the rest:
 
 | Family | Axes read | Budgeted entry points |
 | --- | --- | --- |
-| parsing | `MaxInputBytes`, `MaxDigits`, `MaxAllocBytes` | `ParseContext`, `ParseToExponent`, `Context.ParseJSON` |
+| parsing and binary decode | `MaxInputBytes`, `MaxInputDigits`, `MaxDigits`, `MaxAllocBytes`, `MaxWork` | `ParseContext`, `ParseToExponent`, `Context.ParseJSON`, `Context.UnmarshalBinary`, `Context.UnmarshalBinaryNull` |
 | arithmetic and rounding | `MaxDigits`, `MaxAllocBytes`, `MaxWork` | `Context.{Add,Sub,Mul,Div,DivToExponent,FMA,Sum,Dot,Quantize,Round,RoundToIntegral,RoundToPrecision,RoundToMultiple,FromRat,FromRatToExponent,FromFloat64,FromFloat64ToExponent}`, `Context.NewAccumulator`, `Context.NewSession` |
 | display | `MaxOutputBytes`, `MaxAllocBytes`, `MaxWork` | `Context.{Text,Fixed,Scientific,Engineering,AppendText,AppendFixed,AppendScientific,AppendEngineering}` |
 | scan | `MaxInputBytes`, `MaxDigits`, `MaxAllocBytes`, `MaxWork` | `Context.Scan`, `Context.ScanNull` |
@@ -272,13 +276,22 @@ axes and ignores the rest:
 - **float64.** A double is an exact binary
   rational. `FromFloat64Exact(0.1)` is
   0.1000000000000000055511151231257827021181583404541015625;
-  `FromFloat64(0.1)` is 0.1, strconv's shortest round-trip digits.
+  `FromFloat64(0.1)` is 0.1, using Dragonbox to produce the shortest
+  round-trip digits matching `strconv` with zero heap allocation.
   `Context.FromFloat64ToExponent` and `Context.FromFloat64` round the
   exact value once. `Decimal.Float64` and `Context.Float64` report
-  exactness and direction, and `CompareFloat64` orders a decimal against a
-  double without converting either one.
+  exactness and direction, `Decimal.Float64Approx` returns the nearest
+  double (ties to even) without computing `Conditions`, and
+  `CompareFloat64` orders a decimal against a double without converting
+  either one.
+- **Fixed-width columnar bridge.** `ToFixed64`, `FromFixed64`, `ToFixed128`
+  and `FromFixed128` convert losslessly and without allocation between
+  `Decimal` and pointer-free `core/fixed.Dec64` / `Dec128`.
 - **Integer minor units.** `New(1999, -2)` is 19.99; the
   [API guide](../api-guide.md#integer-minor-units) converts back.
 
-The [interop guide](../interop.md) covers database/sql, SQL `DECIMAL(p,s)`
-columns, JSON and binary coefficient lanes.
+The [interop guide](../interop.md) covers `database/sql`, SQL `DECIMAL(p,s)`
+columns, JSON v1/v2, compact binary wire encoding and binary coefficient
+lanes; the [power-user `core/` guide](../core-guide.md) documents the six
+`core/` packages; and the [migration guide](../migration.md) helps teams
+moving from other Go decimal libraries.

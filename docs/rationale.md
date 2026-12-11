@@ -28,30 +28,42 @@ zero, 0/0 and non-finite text are errors, never values.
 
 ## Representation: two bands, one value
 
-`Decimal` holds the coefficient inline in two 64-bit words when it is
-below 2^128, and otherwise in an immutable holder of base-10⁹ limbs. The
-boundary is invisible: every operation has one meaning on both sides.
+`Decimal` (32 bytes, `PtrBytes == 8` on 64-bit targets) holds the
+coefficient inline in two 64-bit words when it is below 2¹²⁸ (up to 38 full
+digits), and otherwise points directly to a single `noscan` slice of
+immutable base-10¹⁸ `uint64` limbs (with a zero-`unsafe` `-tags purego`
+twin). The boundary is invisible: every operation has one meaning on both
+sides.
 
 - **Why not a `math/big` carrier.** It allocates per operation, and
   pointer `==` splits equal values into different map keys. `math/big` is
   used at the boundaries (`big.Int`, `big.Rat`) and as the test oracle.
 - **Why not a fixed 96-bit decimal (.NET, rust_decimal).** A hard
   coefficient wall of 28–29 digits turns ordinary growth into an error.
+  For GC-sensitive columnar storage that explicitly wants fixed width with
+  zero pointers, `core/fixed` provides `noscan` `Dec64` (16B, 19 digits)
+  and `Dec128` (24B, 38 digits) with zero-alloc conversions to `Decimal`.
 - **Why not DPD or BID.** The IEEE interchange encodings are a separable
   codec layer, not a carrier.
-- **Non-comparable by construction.** `Decimal` cannot be used with `==`
-  or as a map key: two members of one cohort would otherwise be different
-  keys. Equality, ordering and hashing are methods (`Equal`, `Compare`,
-  `Hasher`), and the [cookbook](cookbook.md#keys-for-maps) shows the key
-  recipes.
+- **Non-comparable by construction, with explicit `Key()`.** `Decimal`
+  cannot be used with `==` or as a map key: two members of one cohort would
+  otherwise be different keys. Equality, ordering and hashing are methods
+  (`Equal`, `Compare`, `Hasher`), `Decimal.Key()` produces a comparable
+  canonical `Key` for native `map[decimal.Key]V` (zero allocations for
+  inline values), and the [cookbook](cookbook.md#keys-for-maps) shows every
+  key recipe.
 - **Allocation follows size.** An operation on inline operands with an
-  inline result allocates nothing; a larger result allocates its holder,
-  and its limbs too beyond the holder's built-in ones. The benchmark suite
-  pins every allocation class, including the operand-bound and
+  inline result allocates nothing; a larger result allocates a single
+  `noscan` `[]uint64` limb slice under the default layout. The benchmark
+  suite pins every allocation class, including the operand-bound and
   `math/big`-bound ones.
-- **Safe Go only.** No `unsafe`, no assembly, no cgo. A portable-SIMD digit
-  scanner is built with `GOEXPERIMENT=simd`; its scalar twin (a plain
-  build) defines the semantics, and both profiles pass the same suite with
+- **Pure Go with narrow, audited allowlists.** No assembly, no cgo, and no
+  third-party dependencies. Narrow `unsafe` slice reconstruction lives
+  strictly in `internal/unsafeutil` with a zero-`unsafe` `//go:build purego`
+  twin. Multi-ISA vector kernels (`AVX-512` → `AVX2` → `AVX-128` on `amd64`,
+  `NEON` on `arm64`) use `simd/archsimd` strictly inside `internal/simd`
+  with bit-identical SWAR/scalar twins; `GOEXPERIMENT=simd`, scalar
+  (`GOEXPERIMENT=`) and `-tags purego` all pass the same suite with
   bit-identical results.
 
 ## Precision model: exact until told otherwise
@@ -104,10 +116,10 @@ zeros is allowed and reported as `Rounded`.
 
 ## Errors and conditions
 
-No library operation panics on any input; `MustParse` and `MustNewContext`
-are the named exceptions. Failures are typed errors that wrap an `ErrorCode`
-for `errors.Is`. Events that do not abort, such as `Inexact` and
-`Rounded`, are returned with the result; nothing accumulates in a flag
+No library operation panics on any input; only the `Must*` constructors
+(`MustParse`, `MustNewContext`) panic. Failures are typed errors that wrap
+an `ErrorCode` for `errors.Is`. Events that do not abort, such as `Inexact`
+and `Rounded`, are returned with the result; nothing accumulates in a flag
 register or in package state. A context's traps turn a chosen condition
 into an error, and domain violations are never silent.
 
@@ -162,11 +174,13 @@ rounded in every mode under a finite context: the exact result, rounded
 once. A square root is decided exactly from the integer root and its
 remainder. An integer power is bracketed between powers truncated down and
 up at a working width that doubles until the bracket decides the rounding;
-at the bracket's bound the exact path decides. The other functions compute
-directed lower and upper bounds with analytic tails, raise the working
-precision until the bounds decide the rounding, and decide exact results
-separately. Each claim, with its argument, checker test and named oracle
-cases, is listed in the
+at the bracket's bound the exact path decides. The transcendental functions
+run on certified binary-radix midpoint-radius balls in `core/ball`
+(stack-only Tier-1 `Ball128`/`Ball256` with Tang/Gal tables for `p ≤ 34`,
+escalating automatically to Tier-2 Paterson–Stockmeyer, AGM and
+binary-splitting Chudnovsky π with doubling working precision until the
+ball proves the rounding), deciding exact results separately. Each claim,
+with its argument, checker test and named oracle cases, is listed in the
 [correct-rounding reference](reference/correct-rounding.md).
 
 - **Why not an error bound.** A result that may be off by a unit in the
@@ -186,7 +200,8 @@ cases, is listed in the
 - **Immutable values with value receivers.** Every arithmetic method
   returns a new value, and `Decimal` and `Context` values are safe to share
   between goroutines. The decoding methods (`Scan`, `Compose`,
-  `UnmarshalText`, `UnmarshalJSON`) replace their receiver only on success.
+  `UnmarshalText`, `UnmarshalJSON`, `UnmarshalJSONFrom`, `UnmarshalBinary`)
+  replace their receiver only on success.
 - **The signature tells you whether a call can round.** Operations fall
   into four families: selections that cannot grow or fail (`Neg`, `Max`,
   `Clamp`), exact-or-error operations on `Decimal` that return
@@ -216,15 +231,23 @@ cases, is listed in the
 
 `Value` sends canonical text to `database/sql`; `Scan` accepts text,
 integers, the exact value of a `float64` and exact `math/big` sources; JSON
-is a bare number on output and a number or string on input, never through
-a `float64`. Engine-specific rules (division scale, assignment rounding)
-stay with the caller, composed from `Context` and `Quantize`; there are no
-engine profiles. The [interop guide](interop.md) has the driver matrix.
+is a bare number on output by default and a number or string on input,
+never through a `float64`, with per-field `QuotedDecimal` /
+`NullQuotedDecimal` and Go 1.27 `encoding/json/v2` `json:",string"` /
+`StringifyNumbers` for JS/TS consumers; compact self-delimiting binary wire
+encoding (`AppendBinary`/`MarshalBinary`/`UnmarshalBinary`) preserves
+cohorts in 3–5 bytes for typical money values. Engine-specific rules
+(division scale, assignment rounding) stay with the caller, composed from
+`Context` and `Quantize`; there are no engine profiles. The
+[interop guide](interop.md) has the driver matrix.
 
 ## Scope and compatibility
 
-One package, `github.com/0xCarbon/decimal`, importing only the standard
-library and building with `CGO_ENABLED=0` on every target. Money logic,
+One module, `github.com/0xCarbon/decimal`, with the root `decimal` package
+and six exported power-user `core/` packages (`core/arith`, `core/ball`,
+`core/cost`, `core/fixed`, `core/limbs`, `core/text`; see the
+[power-user `core/` guide](core-guide.md)), importing only the standard
+library and building with `CGO_ENABLED=0` on every target. Money policy,
 rational or symbolic computation, binary floating-point emulation, locale
 services and GPU work are non-goals.
 
@@ -238,8 +261,9 @@ each with a failing test and a labeled entry in the
 ships as a minor release, and a fix that would need an incompatible API
 is declined and documented.
 
-There is no migration guide from other decimal libraries; the
-documentation describes only Decimal's own semantics.
+Teams porting from `shopspring/decimal`, `cockroachdb/apd/v3` or
+`govalues/decimal` can use the side-by-side recipes in the
+[migration guide](migration.md).
 
 ## How the claims are checked
 

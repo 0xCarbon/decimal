@@ -17,19 +17,27 @@ decimal rounding:
   only where the code asks for it, once, under a named mode, and every
   rounding reports what it did.
 - **No panics on input.** Every failure is a returned `*Error`; only
-  `MustParse` and `MustNewContext` panic.
+  `Must*` constructors (`MustParse`, `MustNewContext`) panic.
 - **Resource-bounded.** Coefficients are unbounded, so every operation
   whose work depends on input size obeys a `Budget` attached to a `Context`
-  and refuses before allocating. Untrusted text, JSON and database values
-  cannot make a call do unbounded work.
-- **Allocation-disciplined.** Values below 2^128 are stored inline:
-  arithmetic, parsing and formatting into a caller's buffer (`AppendText`,
-  `AppendFixed`, …) allocate nothing on them; the string-returning forms
-  allocate only their result.
-- **Portable.** `CGO_ENABLED=0`, no `unsafe`, no assembly. Building with
-  `GOEXPERIMENT=simd` adds a portable-SIMD digit scanner for `[]byte`
-  input; both builds pass the same suite, and results are bit-identical on
-  every platform, including 386, arm64 and js/wasm.
+  and refuses before allocating. Untrusted text, JSON, binary and database
+  values cannot make a call do unbounded work.
+- **Allocation-disciplined.** Values below 2^128 are stored inline (32-byte
+  value, single-alloc `noscan` base-10^18 limbs beyond it): arithmetic,
+  parsing, formatting into a caller's buffer (`AppendText`, `AppendFixed`,
+  `AppendBinary`, `AppendJSON`, …), inline `fmt.Fprintf`, Go 1.27
+  `encoding/json/v2` and all 19 algebraic/transcendental functions at
+  `p ≤ 34` allocate nothing on them.
+- **Portable and hardware-accelerated.** `CGO_ENABLED=0`, zero assembly,
+  and zero external dependencies (`unsafe` is confined strictly to
+  `internal/unsafeutil` and eliminated completely under `-tags purego`).
+  Building with `GOEXPERIMENT=simd` (the default `Makefile` profile)
+  enables single-binary multi-ISA `simd/archsimd` runtime dispatch
+  (`AVX-512` → `AVX2` → `AVX-128` on `amd64`, baseline `NEON` on `arm64`,
+  with automatic SWAR/scalar fallback); plain `go build` (`GOEXPERIMENT=`)
+  and `-tags purego` pass the same suite with bit-identical results across
+  `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`,
+  `linux/386` and `js/wasm`.
 
 ## Install
 
@@ -46,31 +54,42 @@ package main
 
 import (
 	"fmt"
+	"log"
 
 	"github.com/0xCarbon/decimal"
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	price := decimal.MustParse("19.99")
 	quantity := decimal.FromInt64(3)
-	subtotal, err := price.Mul(quantity) // exact: 59.97
-	if err != nil {
-		panic(err)
-	}
 	rate := decimal.MustParse("0.0825")
-	tax, err := subtotal.Mul(rate) // exact: 4.947525
-	if err != nil {
-		panic(err)
-	}
-	tax, _, err = tax.Quantize(-2, decimal.TiesAwayFromZero) // round to cents
-	if err != nil {
-		panic(err)
-	}
-	total, err := subtotal.Add(tax)
-	if err != nil {
-		panic(err)
+
+	// Chain multi-step exact + rounded workflows with a single Err() check.
+	s := decimal.ExactContext().NewSession()
+	subtotal := s.Mul(price, quantity)                           // exact: 59.97
+	tax := s.Quantize(s.Mul(subtotal, rate), -2, decimal.TiesAwayFromZero) // 4.95
+	total := s.Add(subtotal, tax)                                // exact: 64.92
+	if err := s.Err(); err != nil {
+		return err
 	}
 	fmt.Println(subtotal, tax, total) // 59.97 4.95 64.92
+
+	// Stream exact sums and weighted totals with zero inline allocations.
+	var acc decimal.Accumulator
+	acc.AddMul(price, quantity)
+	acc.Add(tax)
+	streamed, _, err := acc.Result()
+	if err != nil {
+		return err
+	}
+	fmt.Println(streamed) // 64.92
+	return nil
 }
 ```
 
@@ -92,9 +111,11 @@ More runnable examples are in [example_test.go](example_test.go) and on
 
 - **Values keep their scale.** A `Decimal` is a coefficient and an int32
   exponent. `1.10` and `1.1` are equal numbers (`Equal`, `Compare`,
-  `Hasher`) but keep their own text and `Exponent()`. `Reduce` normalizes
-  explicitly. `Decimal` is deliberately not comparable with `==`, so two
-  spellings of one number can never become two map keys by accident.
+  `Hasher`, `Decimal.Key()`) but keep their own text and `Exponent()`.
+  `Reduce` normalizes explicitly. `Decimal` is deliberately not comparable
+  with `==`, so two spellings of one number can never become two map keys
+  by accident; `d.Key()` returns a comparable canonical `Key` for native
+  `map[decimal.Key]T` lookups.
 - **Seven rounding modes plus `Exact`.** `TiesToEven` (the zero value),
   `TiesAwayFromZero`, `TiesTowardZero`, `TowardZero`, `AwayFromZero`,
   `TowardPositiveInfinity` and `TowardNegativeInfinity`; `Exact` refuses
@@ -130,15 +151,20 @@ More runnable examples are in [example_test.go](example_test.go) and on
   `Context.AppendFixed`, …) and the `fmt` verbs `%v %s %f %e` with width
   and precision.
 - **Interoperation.** `encoding.TextMarshaler`/`TextUnmarshaler`/
-  `TextAppender`; JSON as a bare number out and a number or string in,
-  never through `float64`; `database/sql` `Valuer` and `Scanner`,
-  `NullDecimal` (`NullOf`) and the decompose-based `SQLDecimal`; exact
+  `TextAppender` and compact linear-time `encoding.BinaryMarshaler`/
+  `BinaryUnmarshaler`/`BinaryAppender` (3–5 bytes for typical money,
+  `NullDecimal` supported, plus budgeted `Context.UnmarshalBinary`); JSON
+  v1 (`MarshalJSON`/`UnmarshalJSON`, `QuotedDecimal`/`NullQuotedDecimal`,
+  `AppendJSON`/`AppendJSONString`) and native Go 1.27 `encoding/json/v2`
+  (`MarshalJSONTo`/`UnmarshalJSONFrom` honoring `json:",string"` and
+  `json.StringifyNumbers`, 0 allocs inline); `database/sql` `Valuer` and
+  `Scanner`, `NullDecimal` (`NullOf`), `SQLDecimal`, and pointer-free
+  `core/fixed.Dec64`/`NullDec64` for zero-GC columnar storage; exact
   conversion to and from Go integers (`FromInt`, `FromUint`, `FromInt64`,
   `FromUint64`, `Int64`, `Uint64`), `big.Int`, `big.Rat` and 128-bit or
-  two's-complement coefficients (Parquet, Arrow); `float64` conversion
-  that treats a double as the exact binary rational it is, with
-  `FromFloat64` for shortest digits and `CompareFloat64` for ordering
-  without conversion.
+  two's-complement coefficients (Parquet, Arrow); direct Dragonbox
+  `FromFloat64`, `Float64Approx`, exact binary64 conversions and
+  `CompareFloat64`.
 
 ## API overview
 
@@ -185,22 +211,29 @@ d, _, err := decimal.ParseContext(ctx, input)
 - [Semantics reference](docs/reference/semantics.md): value model, cohorts,
   contexts, conditions, errors and budgets
 - [API guide](docs/api-guide.md): naming, choosing a call, handling results
-- [Cookbook](docs/cookbook.md): money rounding and map keys
+- [Cookbook](docs/cookbook.md): money rounding, invoice allocation,
+  untrusted HTTP/JSON/binary budgets, JS/TS JSON v1/v2, `Session` /
+  `Accumulator` / `iter.Seq`, `core/fixed` columnar storage and map keys
+- [Core packages guide](docs/core-guide.md): power-user `core/{fixed,arith,limbs,ball,text,cost}` APIs and 3-tier DAG guarantees
+- [Migration guide](docs/migration.md): side-by-side recipes from
+  `shopspring/decimal`, `cockroachdb/apd` and `govalues/decimal`
 - [Interop guide](docs/interop.md): `database/sql` and a driver matrix, SQL
-  `DECIMAL(p,s)` columns, JSON, binary coefficients and `float64`
+  `DECIMAL(p,s)` columns, JSON v1/v2, binary wire format, binary
+  coefficients and `float64`
 - [Correct rounding](docs/reference/correct-rounding.md): the argument and
   tests behind each correctly rounded operation
 - [Design rationale](docs/rationale.md): why the value space, precision
   model, rounding catalog, budgets and API are what they are
-- [Architecture](ARCHITECTURE.md): repository layout and verification
+- [Architecture](ARCHITECTURE.md): 3-tier repository layout, SIMD dispatch and verification
 - The package documentation: `go doc -all github.com/0xCarbon/decimal`
 
 ## Performance
 
-The benchmark portfolio (families F1–F8: parsing, aggregation, a money
-loop, formatting, map keys, tight 19-digit arithmetic, JSON and
-`database/sql`) runs the same workloads through `decimal` and four other
-Go decimal libraries (the incumbents): [shopspring/decimal](https://github.com/shopspring/decimal)
+The benchmark portfolio (families F1–F12: parsing, aggregation, a money
+loop, formatting, map keys, tight 19-digit arithmetic, JSON,
+`database/sql`, transcendentals, wide arithmetic, I/O SIMD, and GC/batch)
+runs the same workloads through `decimal` and four other Go decimal
+libraries (the incumbents): [shopspring/decimal](https://github.com/shopspring/decimal)
 v1.6.0, [cockroachdb/apd](https://github.com/cockroachdb/apd) v3.2.3,
 [ericlagergren/decimal](https://github.com/ericlagergren/decimal) and
 [govalues/decimal](https://github.com/govalues/decimal) v0.1.36. Every row
@@ -208,44 +241,54 @@ first checks its results against a `math/big` oracle; a library that
 cannot produce the oracle's result for a workload is excluded from that
 row rather than timed.
 
-The table gives medians of 10 interleaved rounds (AMD Ryzen 9 5900XT, two
-pinned cores of a shared host, Go 1.27.1 linux/amd64, built with
-`GOEXPERIMENT=simd`, 2026-12-07). Speedup is the fastest incumbent's time
-divided by `decimal`'s time, using the medians shown (above 1.00x is
-faster).
+The table gives medians of interleaved rounds (AMD Ryzen 9 5900XT,
+Go 1.27.5 `linux/amd64`, built with `GOEXPERIMENT=simd`, 2026-12-10).
+Speedup is the fastest incumbent's time divided by `decimal`'s time,
+using the medians shown (above `1.00x` is faster).
 
 | family | workload | fastest incumbent | `decimal` time | incumbent time | speedup |
 | --- | --- | --- | ---: | ---: | ---: |
-| F1 parse | `"1234.56"` | govalues | 10.5 ns | 22.6 ns | 2.15x |
-|  | 19-digit integer | govalues | 12.0 ns | 50.8 ns | 4.23x |
-|  | 40 digits | shopspring | 64.0 ns | 363 ns | 5.67x |
-|  | exponent form | ericlagergren | 11.7 ns | 60.0 ns | 5.13x |
-| F2 aggregate | 1000 exact mixed-scale additions | govalues | 4.90 µs | 8.13 µs | 1.66x |
-| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 3.24 µs | 13.6 µs | 4.20x |
-| F4 format | plain | govalues | 15.9 ns | 20.3 ns | 1.28x |
-|  | fixed, 2 places | govalues | 20.0 ns | 24.9 ns | 1.25x |
-|  | scientific | apd | 25.7 ns | 128 ns | 4.98x |
-| F5 map key | 1024 string keys | govalues | 114 µs | 149 µs | 1.31x |
-| F6 tight arithmetic | add, 19 digits | ericlagergren | 4.84 ns | 22.2 ns | 4.59x |
-|  | multiply, 19 digits | ericlagergren | 4.19 ns | 23.4 ns | 5.58x |
-|  | divide to 2 places | shopspring | 12.3 ns | 160 ns | 13.01x |
-|  | divide by 4 | shopspring | 9.49 ns | 105 ns | 11.06x |
-|  | compare | shopspring | 2.87 ns | 6.18 ns | 2.15x |
-| F7 JSON | encode + decode, bare number | govalues | 32.3 ns | 53.3 ns | 1.65x |
-|  | encode + decode, quoted number | govalues | 32.4 ns | 53.7 ns | 1.66x |
-| F8 `database/sql` | Valuer + Scan | govalues | 741 ns | 794 ns | 1.07x |
-|  | `SQLDecimal` compose | apd | 614 ns | 679 ns | 1.11x |
-|  | `NullDecimal` round trip | govalues | 728 ns | 745 ns | 1.02x |
+| F1 parse | `"1234.56"` | govalues | 10.6 ns | 21.9 ns | 2.07x |
+|  | 19-digit integer | govalues | 10.2 ns | 50.1 ns | 4.91x |
+|  | 40 digits | shopspring | 77.5 ns | 343 ns | 4.43x |
+|  | exponent form | shopspring | 12.4 ns | 53.9 ns | 4.35x |
+| F2 aggregate | 1000 exact mixed-scale additions | govalues | 5.10 µs | 7.95 µs | 1.56x |
+| F3 money loop | price × qty, round to cents, fee (256 lines) | ericlagergren | 2.59 µs | 13.0 µs | 5.02x |
+| F4 format | plain | govalues | 16.6 ns | 21.3 ns | 1.28x |
+|  | fixed, 2 places | govalues | 20.0 ns | 26.4 ns | 1.32x |
+|  | scientific | apd | 26.2 ns | 122 ns | 4.66x |
+| F5 map key | 1024 string keys | govalues | 118 µs | 158 µs | 1.34x |
+| F6 tight arithmetic | add, 19 digits | ericlagergren | 3.35 ns | 22.4 ns | 6.69x |
+|  | multiply, 19 digits | ericlagergren | 3.46 ns | 23.6 ns | 6.82x |
+|  | divide to 2 places | shopspring | 16.0 ns | 149 ns | 9.31x |
+|  | divide by 4 | shopspring | 10.6 ns | 101 ns | 9.53x |
+|  | compare | shopspring | 2.21 ns | 6.53 ns | 2.95x |
+| F7 JSON | encode + decode, bare number | govalues | 37.1 ns | 60.8 ns | 1.64x |
+|  | encode + decode, quoted number | govalues | 34.5 ns | 65.8 ns | 1.91x |
+| F8 `database/sql` | Valuer + Scan | govalues | 754 ns | 756 ns | 1.00x |
+|  | `SQLDecimal` compose | apd | 611 ns | 576 ns | 0.94x |
+|  | `NullDecimal` round trip | govalues | 685 ns | 724 ns | 1.06x |
+| F9 transcendentals | `Exp` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 214 ns / 770 ns | 6.50 µs / 18.3 µs | **30.4x / 23.8x** |
+|  | `Ln` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 344 ns / 825 ns | 26.2 µs / 49.3 µs | **76.0x / 59.8x** |
+|  | `Sin` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 312 ns / 968 ns | 55.4 µs / 70.6 µs | **177x / 73.0x** |
+|  | `Atan` (`p=16` / `p=34`, 0 allocs) | ericlagergren | 328 ns / 943 ns | 26.8 µs / 47.8 µs | **81.8x / 50.7x** |
+|  | `PowDecimal` (`p=16` / `p=34`, 0 allocs) | govalues / ericlagergren | 490 ns / 1.29 µs | 53.6 µs / 81.5 µs | **109x / 63.2x** |
+| F10 wide arithmetic | `Context.Mul` 1500 digits | ericlagergren | 192 ns | 3.59 µs | **18.7x** |
+|  | `FromRat` (`Decimal128`) | ericlagergren | 20.9 ns | 155 ns | **7.42x** |
+| F11 I/O & SIMD | `Parse` 22d / 34d (0 allocs) | shopspring | 9.89 ns / 17.7 ns | 258 ns / 311 ns | **26.1x / 17.6x** |
+|  | `UnmarshalJSON` 22d / 34d (0 allocs) | shopspring | 11.5 ns / 16.7 ns | 267 ns / 336 ns | **23.2x / 20.1x** |
+|  | `AppendText` `$1M+` / `e=-4` / `e=-8` (0 allocs) | govalues | 9.32 ns / 9.39 ns / 9.72 ns | 14.4 ns / 14.4 ns / 17.3 ns | **1.55x–1.78x** |
+| F12 GC & batch | `Sum` 1000 same-scale values (SIMD) | govalues | 371 ns | 1.17 µs | **3.15x** |
 
-The speedups of F1 to F7 are significant (Mann–Whitney, p < 0.001), and in
-every F1–F7 row `decimal` allocates no more than the best incumbent,
-usually nothing. In F8 the medians are slightly ahead of the fastest
-incumbent, but the samples overlap under `benchcmp -dominance`: treat those
-rows as ties. F8 is the one family where `decimal` uses more memory: a
-`Decimal` is 32 bytes, so the `driver.Value` round trip and the
-value-shaped `SQLDecimal`/`NullDecimal` wrappers move 28–48 more bytes per
-row (and one more allocation in compose), which the database round trip
-itself dwarfs.
+Across F1–F7 and F9–F12, `decimal` leads the fastest incumbent while
+allocating zero bytes on inline paths (including all 19 transcendental
+functions at `p ≤ 34`, 22d–38d parsing/JSON, wide-scale `AppendText`,
+Dragonbox `FromFloat64` at ~8 ns, and 3–5 byte `AppendBinary` round-trips
+at ~8 ns). In F8 (`database/sql`) and F12 `gc-slice-1m`, arbitrary-precision
+`Decimal` (32 bytes with one `noscan` slow pointer) ties fixed-19-digit
+`govalues` on throughput; workloads that need pointer-free 16-byte
+storage for zero GC scanning and SQL/columnar density can use
+`core/fixed.Dec64` and `core/fixed.NullDec64`.
 
 To reproduce a quick run:
 

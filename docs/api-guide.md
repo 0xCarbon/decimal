@@ -64,23 +64,24 @@ rounding operations also live on `Context` (and `ParseToExponent` takes a
 Other suffixes follow the same pattern: `ToExponent` rounds once to a
 stored exponent (`Context.DivToExponent`, `ParseToExponent`,
 `Context.FromFloat64ToExponent`, `Context.FromRatToExponent`), `Append`
-writes into a caller buffer (`Decimal.AppendText`, `Context.AppendText`,
-`Context.AppendFixed`, `Context.AppendScientific`,
-`Context.AppendEngineering`, `AppendTwosComplement`), and package
-`core/cost` provides an `Estimate` function per operation that returns its
-`Cost` from operand `Shape`s (`ShapeOf(d)`, `ShapeOfSum(...)`) and
-`ctx.Spec()` before the call (`EstimateAdd`, `EstimateParse`,
-`EstimateFixed`). The adaptive functions (`Context.Exp` … `Context.Atanh`)
-have no completion estimate; `core/cost.BoundEvaluation` turns their
-context's `Budget` into a heap bound. `MustParse` and `MustNewContext` are
-the only functions that panic.
+writes into a caller buffer (`Decimal.AppendText`, `Decimal.AppendBinary`,
+`Decimal.AppendJSON`, `Decimal.AppendJSONString`, `NullDecimal.AppendText`,
+`NullDecimal.AppendBinary`, `Context.AppendText`, `Context.AppendFixed`,
+`Context.AppendScientific`, `Context.AppendEngineering`,
+`AppendTwosComplement`), and package `core/cost` provides an `Estimate`
+function per operation that returns its `Cost` from operand `Shape`s
+(`ShapeOf(d)`, `ShapeOfSum(...)`) and `ctx.Spec()` before the call
+(`EstimateAdd`, `EstimateParse`, `EstimateFixed`). The adaptive functions
+(`Context.Exp` … `Context.Atanh`) have no completion estimate;
+`core/cost.BoundEvaluation` turns their context's `Budget` into a heap
+bound. Only `Must*` constructors (`MustParse`, `MustNewContext`) panic.
 
 `Decimal` and `Context` are passed and returned by value. Methods on
 `Decimal` have value receivers, except the decoders (`Scan`, `Compose`,
-`UnmarshalText`, `UnmarshalJSON`), which set their pointer receiver only
-on success. Stateful helpers `Session` (`ctx.NewSession()`) and
-`Accumulator` (`NewAccumulator()` / `ctx.NewAccumulator()`) are
-goroutine-local pointer types.
+`UnmarshalText`, `UnmarshalJSON`, `UnmarshalJSONFrom`, `UnmarshalBinary`),
+which set their pointer receiver only on success. Stateful helpers `Session`
+(`ctx.NewSession()`) and `Accumulator` (`NewAccumulator()` /
+`ctx.NewAccumulator()`) are goroutine-local pointer types.
 
 ## Choosing a call
 
@@ -101,12 +102,14 @@ goroutine-local pointer types.
 | arithmetic at IEEE decimal64 precision | `Decimal64()` methods (`ctx.Add`, `ctx.Mul`, `ctx.Div`, …) |
 | exp, ln, log10, powers, trigonometry and hyperbolic functions | `ctx.Exp`, `ctx.Ln`, `ctx.Log10`, `ctx.PowDecimal`, `ctx.Sin`, `ctx.Sinh`, … |
 | compare, sort, test equality, clamp | `Compare` (with `slices.SortFunc`), `Equal`, `Clamp`, `IsPositive`, `IsNegative`, `IsInteger` |
-| map keys | `Reduce().Text()` or `Hasher`; see the [cookbook](cookbook.md#keys-for-maps) |
+| map keys | `Decimal.Key()` (`map[decimal.Key]V`), `Reduce().Text()` or `Hasher`; see the [cookbook](cookbook.md#keys-for-maps) |
 | show a number to a person | `Fixed`, `Scientific`, `Engineering`, `fmt` verbs (or `ctx.Fixed`, `ctx.Scientific`, `ctx.Engineering`, `ctx.Append…` with a budget) |
-| store or send a number | `Text`, `MarshalText`, `MarshalJSON`, `Value` (or `ctx.Text`, `ctx.AppendText` with a budget) |
+| store or send text / JSON / compact binary | `Text`, `MarshalText`, `MarshalJSON`, `QuotedDecimal` / `encoding/json/v2` `json:",string"`, `AppendBinary` / `MarshalBinary` / `ctx.UnmarshalBinary`, `Value` |
 | read a database column | `Scan` (or `ctx.Scan` / `ctx.ScanNull` with a budget; `NullDecimal` / `NullOf` for a nullable column); see the [interop guide](interop.md) |
 | exchange an unscaled coefficient | `NewInt128`, `CoefficientInt128`, `NewTwosComplement`, `ctx.NewTwosComplement`, `AppendTwosComplement` |
-| convert a float64 | `FromFloat64` (shortest digits), `FromFloat64Exact` (exact binary value), `ctx.FromFloat64`, `ctx.FromFloat64ToExponent`, `d.Float64`, `ctx.Float64`, `CompareFloat64` |
+| GC-free columnar storage & batch SIMD | `core/fixed.Dec64`, `core/fixed.Dec128`, `ToFixed64`, `FromFixed64`, `ToFixed128`, `FromFixed128`; see the [core guide](core-guide.md) |
+| streaming prefix scanning (CSV/FIX/logs) | `core/text.ParsePrefix`, `core/text.ScanDecimal` |
+| convert a float64 | `FromFloat64` (Dragonbox shortest digits), `FromFloat64Exact` (exact binary value), `ctx.FromFloat64`, `ctx.FromFloat64ToExponent`, `d.Float64`, `ctx.Float64`, `d.Float64Approx`, `CompareFloat64` |
 | convert integers and math/big values | `FromInt`, `FromUint`, `FromInt64`, `FromUint64`, `Int64`, `Uint64`, `FromBigInt`, `BigInt`, `FromRat` (exact or refused), `ctx.FromRat`, `ctx.FromRatToExponent`, `Rat` |
 | bound work before calling | `core/cost.Estimate…` with `ShapeOf(d)` and `ctx.Spec()`, then `Cost.Budget()` via `Context.WithBudget` or `BudgetContext` (`core/cost.BoundEvaluation` for the adaptive functions) |
 
@@ -158,6 +161,9 @@ may carry more decimals.
 ## More examples
 
 [example_test.go](../example_test.go) holds every runnable example; `go doc`
-shows each beside its function. The [cookbook](cookbook.md) collects
-task recipes and the [interop guide](interop.md) covers databases, JSON
-and binary lanes.
+shows each beside its function. The [cookbook](cookbook.md) collects task
+recipes, the [interop guide](interop.md) covers databases, JSON v1/v2,
+compact binary wire format and binary lanes, the
+[power-user `core/` guide](core-guide.md) covers the six lower-level
+packages, and the [migration guide](migration.md) provides recipes from
+other Go decimal libraries.
