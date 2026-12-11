@@ -173,13 +173,18 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 	if v0.slow != nil {
 		return Decimal{}, false
 	}
-	// Same-scale SIMD fast path: reinterpret []Decimal as 4-word [slow, lo, hi, meta]
-	// quads on 64-bit !purego targets without allocating.
-	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 &&
-		v0.words.hi == 0 && values[1].exponent() == v0.exponent() {
+	// Same-scale and small-delta mixed-scale SIMD fast paths: reinterpret []Decimal
+	// as 4-word [slow, lo, hi, meta] quads on 64-bit !purego targets without allocating.
+	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 && v0.words.hi == 0 {
 		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
-			if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
-				return inlineDecimal(uint128{lo: magLo, hi: magHi}, v0.exponent(), neg), true
+			e0 := v0.exponent()
+			if values[1].exponent() == e0 && values[2].exponent() == e0 && values[3].exponent() == e0 {
+				if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+					return inlineDecimal(uint128{lo: magLo, hi: magHi}, e0, neg), true
+				}
+			}
+			if magLo, magHi, minExp, neg, ok := simd.SumDecimalQuadsMixed(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, minExp, neg), true
 			}
 		}
 	}
@@ -267,10 +272,16 @@ func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
 // It returns exactly what sumLimbs returns (TestSumInlineMatchesLimbs).
 func sumInline(values []Decimal, emin int32) Decimal {
 	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 &&
-		values[0].slow == nil && values[0].words.hi == 0 && values[1].exponent() == values[0].exponent() {
+		values[0].slow == nil && values[0].words.hi == 0 {
 		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
-			if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
-				return inlineDecimal(uint128{lo: magLo, hi: magHi}, values[0].exponent(), neg)
+			e0 := values[0].exponent()
+			if values[1].exponent() == e0 && values[2].exponent() == e0 && values[3].exponent() == e0 {
+				if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+					return inlineDecimal(uint128{lo: magLo, hi: magHi}, e0, neg)
+				}
+			}
+			if magLo, magHi, minExp, neg, ok := simd.SumDecimalQuadsMixed(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, minExp, neg)
 			}
 		}
 	}

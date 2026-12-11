@@ -14,10 +14,22 @@ func SumDec64Pairs(pairs []uint64) (magLo, magHi uint64, neg bool, sameScale boo
 	return SumDec64PairsScalar(pairs)
 }
 
+// SumDec64PairsMixed sums interleaved [mag, meta] Dec64 pairs whose exponents
+// lie within a small window (maxExp - minExp <= 7).
+func SumDec64PairsMixed(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	return SumDec64PairsMixedScalar(pairs)
+}
+
 // SumDecimalQuads sums interleaved 4-word Decimal quads [slow, lo, hi, meta]
 // when all are inline 1-word and share the same low-32-bit exponent.
 func SumDecimalQuads(quads []uint64) (magLo, magHi uint64, neg bool, ok bool) {
 	return SumDecimalQuadsScalar(quads)
+}
+
+// SumDecimalQuadsMixed sums interleaved 4-word Decimal quads [slow, lo, hi, meta]
+// when all are inline 1-word and exponents lie within a small window (maxExp - minExp <= 7).
+func SumDecimalQuadsMixed(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	return SumDecimalQuadsMixedScalar(quads)
 }
 
 // AddDec64Pairs computes a prefix of pairwise same-scale overflow-free Dec64 sums.

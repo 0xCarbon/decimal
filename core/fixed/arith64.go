@@ -423,16 +423,24 @@ func SumDec64(vals []Dec64) (Dec64, error) {
 	if n == 1 {
 		return vals[0], nil
 	}
-	// Same-scale SIMD fast path: reinterpret []Dec64 as interleaved [mag, meta]
-	// uint64 pairs without allocating (purego falls back cleanly to scalar).
+	// Same-scale and small-delta mixed-scale SIMD fast paths: reinterpret []Dec64
+	// as interleaved [mag, meta] uint64 pairs without allocating (purego falls back cleanly).
 	exp0 := vals[0].Exponent()
 	if !unsafeutil.PureGo && n >= 4 {
 		pairs := unsafeutil.Slice(&vals[0].mag, 2*n)
-		if magLo, magHi, neg, sameScale := simd.SumDec64Pairs(pairs); sameScale {
+		if vals[1].Exponent() == exp0 && vals[2].Exponent() == exp0 && vals[3].Exponent() == exp0 {
+			if magLo, magHi, neg, sameScale := simd.SumDec64Pairs(pairs); sameScale {
+				if magHi != 0 {
+					return Dec64{}, ErrOverflow
+				}
+				return FromParts64(magLo, exp0, neg), nil
+			}
+		}
+		if magLo, magHi, minExp, neg, ok := simd.SumDec64PairsMixed(pairs); ok {
 			if magHi != 0 {
 				return Dec64{}, ErrOverflow
 			}
-			return FromParts64(magLo, exp0, neg), nil
+			return FromParts64(magLo, minExp, neg), nil
 		}
 		return sumDec64Mixed(vals)
 	}

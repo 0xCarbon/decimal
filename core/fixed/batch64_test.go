@@ -153,6 +153,13 @@ func TestBatchDec64ZeroAllocs(t *testing.T) {
 	if allocs := testing.AllocsPerRun(50, func() { _, _ = fixed.SumDec64(a) }); allocs != 0 {
 		t.Errorf("SumDec64 allocs=%.1f, want 0", allocs)
 	}
+	mixed := make([]fixed.Dec64, n)
+	for i := range n {
+		mixed[i] = fixed.New64(int64(i*17-500), -int32(i%4))
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _, _ = fixed.SumDec64(mixed) }); allocs != 0 {
+		t.Errorf("SumDec64 mixed allocs=%.1f, want 0", allocs)
+	}
 	if allocs := testing.AllocsPerRun(50, func() { _ = fixed.AddSliceDec64(dst, a, b) }); allocs != 0 {
 		t.Errorf("AddSliceDec64 allocs=%.1f, want 0", allocs)
 	}
@@ -164,20 +171,120 @@ func TestBatchDec64ZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestSumDec64MixedScale(t *testing.T) {
+	t.Parallel()
+	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 1024, 1025}
+	rng := rand.New(rand.NewPCG(20261211, 7))
+
+	foldDec64 := func(vals []fixed.Dec64) (fixed.Dec64, error) {
+		if len(vals) == 0 {
+			return fixed.Dec64{}, nil
+		}
+		acc := vals[0]
+		for _, v := range vals[1:] {
+			var err error
+			acc, err = acc.Add(v)
+			if err != nil {
+				return fixed.Dec64{}, err
+			}
+		}
+		return acc, nil
+	}
+
+	for _, n := range lengths {
+		vals := make([]fixed.Dec64, n)
+		for i := range n {
+			v := int64(rng.IntN(1_000_000))
+			if rng.IntN(2) == 0 {
+				v = -v
+			}
+			vals[i] = fixed.New64(v, -int32(rng.IntN(5)))
+		}
+		got, err := fixed.SumDec64(vals)
+		want, errW := foldDec64(vals)
+		if err != nil || errW != nil || got != want {
+			t.Fatalf("mixed span4 (n=%d): got=%+v (%v), want=%+v (%v)", n, got, err, want, errW)
+		}
+
+		// Late minExp drop with span 7 and negative running total.
+		for i := range n {
+			exp := int32(0)
+			if i == n-1 {
+				exp = -7
+			} else if i >= n/2 {
+				exp = -3
+			}
+			vals[i] = fixed.New64(-int64(i*29+3), exp)
+		}
+		got, err = fixed.SumDec64(vals)
+		want, errW = foldDec64(vals)
+		if err != nil || errW != nil || got != want {
+			t.Fatalf("late drop span7 (n=%d): got=%+v (%v), want=%+v (%v)", n, got, err, want, errW)
+		}
+
+		if n >= 4 {
+			// Exact cancellation to canonical unsigned zero at minExp.
+			half := n / 2
+			cancel := make([]fixed.Dec64, 2*half)
+			for i := range half {
+				exp := -int32(i % 8)
+				mag := int64(i*131 + 17)
+				cancel[i] = fixed.New64(mag, exp)
+				cancel[half+i] = fixed.New64(-mag, exp)
+			}
+			got, err = fixed.SumDec64(cancel)
+			want, errW = foldDec64(cancel)
+			if err != nil || errW != nil || got != want || got.IsNegative() {
+				t.Fatalf("exact cancel (n=%d): got=%+v (%v), want=%+v (%v)", n, got, err, want, errW)
+			}
+
+			// Wide-gap bailout (span = 9 -> scalar fallback).
+			vals[n-1] = fixed.New64(7, -9)
+			got, err = fixed.SumDec64(vals)
+			want, errW = foldDec64(vals)
+			if err != nil || errW != nil || got != want {
+				t.Fatalf("wide gap 9 (n=%d): got=%+v (%v), want=%+v (%v)", n, got, err, want, errW)
+			}
+
+			// Overflow detection in mixed-scale SIMD path (magHi != 0).
+			ovf := make([]fixed.Dec64, n)
+			for i := range n {
+				ovf[i] = fixed.FromParts64(math.MaxUint64/2, -int32(i%4), false)
+			}
+			if _, err := fixed.SumDec64(ovf); !errors.Is(err, fixed.ErrOverflow) {
+				t.Fatalf("mixed overflow (n=%d): err=%v, want ErrOverflow", n, err)
+			}
+		}
+	}
+}
+
 func BenchmarkSumDec64_1k(b *testing.B) {
 	const n = 1000
 	same := make([]fixed.Dec64, n)
+	mixed := make([]fixed.Dec64, n)
 	for i := range n {
 		v := int64(i*9973 + 123456)
 		if i%3 == 0 {
 			v = -v
 		}
 		same[i] = fixed.New64(v, -2)
+		mixed[i] = fixed.New64(v, -int32(i%4))
 	}
 	b.Run("same-scale", func(b *testing.B) {
 		var sink fixed.Dec64
 		for b.Loop() {
 			s, err := fixed.SumDec64(same)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = s
+		}
+		_ = sink
+	})
+	b.Run("mixed-scale", func(b *testing.B) {
+		var sink fixed.Dec64
+		for b.Loop() {
+			s, err := fixed.SumDec64(mixed)
 			if err != nil {
 				b.Fatal(err)
 			}

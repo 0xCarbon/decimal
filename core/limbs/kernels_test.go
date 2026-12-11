@@ -495,6 +495,118 @@ func TestRadixDifferentialTo1000(t *testing.T) {
 	}
 }
 
+func TestRadixNewtonExtensionAndArenaBounds(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1337, 4242))
+
+	// Poisoned destination buffers and large sizes exercising Newton reciprocal
+	// extension (s = 512, 1024) as well as sparse/boundary limb counts.
+	poison := func(s []uint64) {
+		for i := range s {
+			s[i] = 0xdeadbeefcafebabe
+		}
+	}
+	sizes := []int{
+		1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33,
+		47, 48, 49, 63, 64, 65, 127, 128, 129, 255, 256, 257, 278,
+		512, 513, 600, 1024, 1025, 1500, 2000,
+	}
+	for _, n := range sizes {
+		for variant := range 4 {
+			var src []uint64
+			switch variant {
+			case 0:
+				src = randLimbs(rng, n)
+			case 1:
+				src = maxLimbs(n)
+			case 2:
+				src = powBaseLimbs(n)
+			case 3:
+				// Sparse: top limb + bottom limb only (stresses interior zero-fill).
+				src = make([]uint64, n)
+				src[0] = 1 + rng.Uint64N(limbs.Base-1)
+				src[n-1] = 1 + rng.Uint64N(limbs.Base-1)
+			}
+
+			wBuf := make([]uint64, limbs.LimbsToWords64Len(n))
+			poison(wBuf)
+			gotWords := limbs.ToWords64(wBuf, src)
+
+			// Verify round-trip back through FromWords64 into a poisoned dst.
+			decBuf := make([]uint64, limbs.Words64ToLimbsLen(len(gotWords)))
+			poison(decBuf)
+			gotLimbs := limbs.FromWords64(decBuf, gotWords)
+			if !slices.Equal(gotLimbs, src) {
+				t.Fatalf("radix roundtrip mismatch for n=%d variant=%d (len got=%d want=%d)", n, variant, len(gotLimbs), len(src))
+			}
+
+			// Cross-check against math/big on key sizes including Newton extension (>512).
+			if n == 33 || n == 257 || n == 513 || n == 1025 || n == 1500 {
+				wantBig := limbsToBig(src)
+				var be []byte
+				for i := len(gotWords) - 1; i >= 0; i-- {
+					be = binary.BigEndian.AppendUint64(be, gotWords[i])
+				}
+				if new(big.Int).SetBytes(be).Cmp(wantBig) != 0 {
+					t.Fatalf("ToWords64 big.Int mismatch for n=%d variant=%d", n, variant)
+				}
+			}
+		}
+	}
+
+	// Verify arena bounds & allocation counts:
+	// - <= 32 words/limbs must allocate 0 bytes on heap (stack-only).
+	// - > 32 words/limbs (including Newton extension sizes) must make <= 1 heap alloc.
+	for _, nw := range []int{8, 16, 24, 32} {
+		if got := limbs.FromWords64ArenaLimbs(nw); got != 0 {
+			t.Fatalf("FromWords64ArenaLimbs(%d) = %d, want 0", nw, got)
+		}
+		w := make([]uint64, nw)
+		for i := range w {
+			w[i] = ^uint64(0)
+		}
+		dst := make([]uint64, limbs.Words64ToLimbsLen(nw))
+		if allocs := testing.AllocsPerRun(20, func() {
+			limbs.FromWords64(dst, w)
+		}); allocs != 0 {
+			t.Fatalf("FromWords64(nw=%d) allocs = %v, want 0", nw, allocs)
+		}
+	}
+	for _, nl := range []int{8, 16, 24, 32} {
+		if got := limbs.ToWords64ArenaLimbs(nl); got != 0 {
+			t.Fatalf("ToWords64ArenaLimbs(%d) = %d, want 0", nl, got)
+		}
+		s := maxLimbs(nl)
+		dst := make([]uint64, limbs.LimbsToWords64Len(nl))
+		if allocs := testing.AllocsPerRun(20, func() {
+			limbs.ToWords64(dst, s)
+		}); allocs != 0 {
+			t.Fatalf("ToWords64(nl=%d) allocs = %v, want 0", nl, allocs)
+		}
+	}
+	for _, nw := range []int{64, 260, 600, 1200} {
+		w := make([]uint64, nw)
+		for i := range w {
+			w[i] = rng.Uint64()
+		}
+		w[nw-1] |= 1
+		dst := make([]uint64, limbs.Words64ToLimbsLen(nw))
+		if allocs := testing.AllocsPerRun(10, func() {
+			limbs.FromWords64(dst, w)
+		}); allocs > 1 {
+			t.Fatalf("FromWords64(nw=%d) allocs = %v, want <= 1", nw, allocs)
+		}
+	}
+	for _, nl := range []int{64, 278, 600, 1200} {
+		s := randLimbs(rng, nl)
+		dst := make([]uint64, limbs.LimbsToWords64Len(nl))
+		if allocs := testing.AllocsPerRun(10, func() {
+			limbs.ToWords64(dst, s)
+		}); allocs > 1 {
+			t.Fatalf("ToWords64(nl=%d) allocs = %v, want <= 1", nl, allocs)
+		}
+	}
+}
+
 func TestZeroAllocWithCallerScratch(t *testing.T) {
 	rng := rand.New(rand.NewPCG(42, 43))
 

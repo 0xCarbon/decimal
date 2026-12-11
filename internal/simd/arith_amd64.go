@@ -45,6 +45,26 @@ func SumDec64Pairs(pairs []uint64) (magLo, magHi uint64, neg bool, sameScale boo
 	return SumDec64PairsScalar(pairs[:n])
 }
 
+// SumDec64PairsMixed sums interleaved [mag, meta] Dec64 pairs whose exponents
+// lie within a small window (maxExp - minExp <= 7), returning exact 128-bit
+// magnitude, minimum exponent, sign, and ok.
+func SumDec64PairsMixed(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(pairs) &^ 1
+	if n < 8 {
+		return SumDec64PairsMixedScalar(pairs[:n])
+	}
+	if n >= 32 && HasAVX512() {
+		return SumDec64PairsMixedAVX512(pairs[:n])
+	}
+	if n >= 16 && HasAVX2() {
+		return SumDec64PairsMixedAVX2(pairs[:n])
+	}
+	if HasAVX() {
+		return SumDec64PairsMixedAVX(pairs[:n])
+	}
+	return SumDec64PairsMixedScalar(pairs[:n])
+}
+
 // SumDecimalQuads sums interleaved 4-word Decimal quads [slow, lo, hi, meta]
 // when all are inline 1-word and share the same low-32-bit exponent.
 func SumDecimalQuads(quads []uint64) (magLo, magHi uint64, neg bool, ok bool) {
@@ -62,6 +82,25 @@ func SumDecimalQuads(quads []uint64) (magLo, magHi uint64, neg bool, ok bool) {
 		return SumDecimalQuadsAVX(quads[:n])
 	}
 	return SumDecimalQuadsScalar(quads[:n])
+}
+
+// SumDecimalQuadsMixed sums interleaved 4-word Decimal quads [slow, lo, hi, meta]
+// when all are inline 1-word and exponents lie within a small window (maxExp - minExp <= 7).
+func SumDecimalQuadsMixed(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(quads) &^ 3
+	if n < 16 {
+		return SumDecimalQuadsMixedScalar(quads[:n])
+	}
+	if n >= 32 && HasAVX512() {
+		return SumDecimalQuadsMixedAVX512(quads[:n])
+	}
+	if HasAVX2() {
+		return SumDecimalQuadsMixedAVX2(quads[:n])
+	}
+	if HasAVX() {
+		return SumDecimalQuadsMixedAVX(quads[:n])
+	}
+	return SumDecimalQuadsMixedScalar(quads[:n])
 }
 
 // AddDec64Pairs computes a prefix of pairwise same-scale overflow-free Dec64 sums.
@@ -773,6 +812,783 @@ func SumDecimalQuadsAVX(quads []uint64) (magLo, magHi uint64, neg bool, ok bool)
 	}
 	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
 	return magLo, magHi, neg, true
+}
+
+// ============================================================================
+// 2b. Mixed-Scale Small-Delta SumDec64PairsMixed & SumDecimalQuadsMixed
+//     (AVX-512 / AVX2 / AVX)
+// ============================================================================
+
+// SumDec64PairsMixedAVX512 sums interleaved [mag, meta] pairs whose exponents
+// lie within maxExp - minExp <= 7 using AVX-512 (VPERMQ + VPMULLQ, 16 pairs/step).
+// Caller must ensure HasAVX512() is true.
+func SumDec64PairsMixedAVX512(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(pairs) &^ 1
+	if n < 32 {
+		return SumDec64PairsMixedScalar(pairs[:n])
+	}
+	baseExp := int32(pairs[1])
+	maxExp := baseExp
+	for k := 2; k < 32; k += 2 {
+		e := int32(pairs[k+1])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	pow10Arr := [8]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	pow10Lut := archsimd.LoadUint64x8Array(&pow10Arr)
+	safeMask := archsimd.BroadcastUint64x8(decMixedSafeMag33)
+	baseExpVec := archsimd.BroadcastInt32x16(baseExp)
+	var zeroU archsimd.Uint64x8
+	var zeroI archsimd.Int64x8
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+32 <= n {
+		blockStart := i
+		steps := min((n-i)/32, 32)
+		end := i + steps*32
+		var acc0, acc1 archsimd.Int64x8
+		var orMag archsimd.Uint64x8
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 32 {
+			c := pairs[i : i+32 : i+32]
+			v0 := archsimd.LoadUint64x8(c)
+			v1 := archsimd.LoadUint64x8(c[8:])
+			mags0 := v0.InterleaveLoGrouped(v1)
+			metas0 := v0.InterleaveHiGrouped(v1)
+			orMag = orMag.Or(mags0)
+			exps0 := metas0.AsInt32x16()
+			minExpVec = minExpVec.Min(exps0)
+			maxExpVec = maxExpVec.Max(exps0)
+			scales0 := pow10Lut.Permute(exps0.Sub(baseExpVec).AsUint64x8())
+			scaled0 := mags0.Mul(scales0)
+			neg0 := zeroI.Greater(metas0.BitsToInt64()).ToInt64x8()
+			acc0 = acc0.Add(scaled0.BitsToInt64().Xor(neg0).Sub(neg0))
+
+			v2 := archsimd.LoadUint64x8(c[16:])
+			v3 := archsimd.LoadUint64x8(c[24:])
+			mags1 := v2.InterleaveLoGrouped(v3)
+			metas1 := v2.InterleaveHiGrouped(v3)
+			orMag = orMag.Or(mags1)
+			exps1 := metas1.AsInt32x16()
+			minExpVec = minExpVec.Min(exps1)
+			maxExpVec = maxExpVec.Max(exps1)
+			scales1 := pow10Lut.Permute(exps1.Sub(baseExpVec).AsUint64x8())
+			scaled1 := mags1.Mul(scales1)
+			neg1 := zeroI.Greater(metas1.BitsToInt64()).ToInt64x8()
+			acc1 = acc1.Add(scaled1.BitsToInt64().Xor(neg1).Sub(neg1))
+		}
+		var minArr, maxArr [16]int32
+		minExpVec.StoreArray(&minArr)
+		maxExpVec.StoreArray(&maxArr)
+		blockMin := min(min(min(minArr[0], minArr[2]), min(minArr[4], minArr[6])),
+			min(min(minArr[8], minArr[10]), min(minArr[12], minArr[14])))
+		blockMax := max(max(max(maxArr[0], maxArr[2]), max(maxArr[4], maxArr[6])),
+			max(max(maxArr[8], maxArr[10]), max(maxArr[12], maxArr[14])))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpVec = archsimd.BroadcastInt32x16(baseExp)
+			if orMag.And(safeMask).NotEqual(zeroU).ToBits() != 0 {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					archsimd.ClearAVXUpperBits()
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		if orMag.And(safeMask).NotEqual(zeroU).ToBits() != 0 {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		acc := acc0.Add(acc1)
+		var lanes [8]int64
+		acc.StoreArray(&lanes)
+		for _, v := range lanes {
+			totalLo, totalHi = addSigned128(totalLo, totalHi, v)
+		}
+	}
+	archsimd.ClearAVXUpperBits()
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// SumDec64PairsMixedAVX2 sums interleaved [mag, meta] pairs whose exponents
+// lie within maxExp - minExp <= 7 using AVX2 (VPERMD + VPMULUDQ, 8 pairs/step).
+// Caller must ensure HasAVX2() is true.
+func SumDec64PairsMixedAVX2(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(pairs) &^ 1
+	if n < 16 {
+		return SumDec64PairsMixedScalar(pairs[:n])
+	}
+	baseExp := int32(pairs[1])
+	maxExp := baseExp
+	for k := 2; k < 16; k += 2 {
+		e := int32(pairs[k+1])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	pow10Arr := [8]uint32{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	pow10Lut := archsimd.LoadUint32x8Array(&pow10Arr)
+	safeMask := archsimd.BroadcastUint64x4(decMixedSafeMag32)
+	baseExpVec := archsimd.BroadcastInt32x8(baseExp)
+	var zeroI archsimd.Int64x4
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+16 <= n {
+		blockStart := i
+		steps := min((n-i)/16, 32)
+		end := i + steps*16
+		var acc0, acc1 archsimd.Int64x4
+		var orMag archsimd.Uint64x4
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 16 {
+			c := pairs[i : i+16 : i+16]
+			v0 := archsimd.LoadUint64x4(c)
+			v1 := archsimd.LoadUint64x4(c[4:])
+			mags0 := v0.InterleaveLoGrouped(v1)
+			metas0 := v0.InterleaveHiGrouped(v1)
+			orMag = orMag.Or(mags0)
+			exps0 := metas0.AsInt32x8()
+			minExpVec = minExpVec.Min(exps0)
+			maxExpVec = maxExpVec.Max(exps0)
+			scales0 := pow10Lut.Permute(exps0.Sub(baseExpVec).AsUint32x8())
+			scaled0 := mags0.AsUint32x8().MulWidenEven(scales0)
+			neg0 := zeroI.Greater(metas0.BitsToInt64()).ToInt64x4()
+			acc0 = acc0.Add(scaled0.BitsToInt64().Xor(neg0).Sub(neg0))
+
+			v2 := archsimd.LoadUint64x4(c[8:])
+			v3 := archsimd.LoadUint64x4(c[12:])
+			mags1 := v2.InterleaveLoGrouped(v3)
+			metas1 := v2.InterleaveHiGrouped(v3)
+			orMag = orMag.Or(mags1)
+			exps1 := metas1.AsInt32x8()
+			minExpVec = minExpVec.Min(exps1)
+			maxExpVec = maxExpVec.Max(exps1)
+			scales1 := pow10Lut.Permute(exps1.Sub(baseExpVec).AsUint32x8())
+			scaled1 := mags1.AsUint32x8().MulWidenEven(scales1)
+			neg1 := zeroI.Greater(metas1.BitsToInt64()).ToInt64x4()
+			acc1 = acc1.Add(scaled1.BitsToInt64().Xor(neg1).Sub(neg1))
+		}
+		var minArr, maxArr [8]int32
+		minExpVec.StoreArray(&minArr)
+		maxExpVec.StoreArray(&maxArr)
+		blockMin := min(min(minArr[0], minArr[2]), min(minArr[4], minArr[6]))
+		blockMax := max(max(maxArr[0], maxArr[2]), max(maxArr[4], maxArr[6]))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpVec = archsimd.BroadcastInt32x8(baseExp)
+			if !orMag.And(safeMask).IsZero() {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					archsimd.ClearAVXUpperBits()
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		if !orMag.And(safeMask).IsZero() {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		acc := acc0.Add(acc1)
+		lo := acc.GetLo()
+		hi := acc.GetHi()
+		totalLo, totalHi = addSigned128(totalLo, totalHi, lo.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, lo.GetElem(1))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, hi.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, hi.GetElem(1))
+	}
+	archsimd.ClearAVXUpperBits()
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// SumDec64PairsMixedAVX sums interleaved [mag, meta] pairs whose exponents
+// lie within maxExp - minExp <= 7 using strictly 128-bit AVX (VPSHUFB + VPMULUDQ).
+// Caller must ensure HasAVX() is true.
+func SumDec64PairsMixedAVX(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(pairs) &^ 1
+	if n < 4 {
+		return SumDec64PairsMixedScalar(pairs[:n])
+	}
+	baseExp := int32(pairs[1])
+	maxExp := baseExp
+	for k := 2; k < 8 && k < n; k += 2 {
+		e := int32(pairs[k+1])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	lutB0Arr := [16]uint8{0x01, 0x0A, 0x64, 0xE8, 0x10, 0xA0, 0x40, 0x80}
+	lutB1Arr := [16]uint8{0x00, 0x00, 0x00, 0x03, 0x27, 0x86, 0x42, 0x96}
+	lutB2Arr := [16]uint8{0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x98}
+	maskIdxArr := [16]uint8{0x07, 0, 0, 0, 0, 0, 0, 0, 0x07, 0, 0, 0, 0, 0, 0, 0}
+	zeroOtherArr := [16]uint8{0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}
+	safeMaskArr := [2]uint64{decMixedSafeMag32, decMixedSafeMag32}
+	baseExpArr := [4]int32{baseExp, baseExp, baseExp, baseExp}
+	lutB0 := archsimd.LoadUint8x16Array(&lutB0Arr)
+	lutB1 := archsimd.LoadUint8x16Array(&lutB1Arr)
+	lutB2 := archsimd.LoadUint8x16Array(&lutB2Arr)
+	maskIdx := archsimd.LoadUint8x16Array(&maskIdxArr)
+	zeroOther := archsimd.LoadUint8x16Array(&zeroOtherArr)
+	safeMask := archsimd.LoadUint64x2Array(&safeMaskArr)
+	baseExpVec := archsimd.LoadInt32x4Array(&baseExpArr)
+	var zeroI archsimd.Int64x2
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+4 <= n {
+		blockStart := i
+		steps := min((n-i)/4, 64)
+		end := i + steps*4
+		var acc archsimd.Int64x2
+		var orMag archsimd.Uint64x2
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 4 {
+			c := pairs[i : i+4 : i+4]
+			v0 := archsimd.LoadUint64x2(c)
+			v1 := archsimd.LoadUint64x2(c[2:])
+			mags := v0.InterleaveLo(v1)
+			metas := v0.InterleaveHi(v1)
+			orMag = orMag.Or(mags)
+			exps := metas.AsInt32x4()
+			minExpVec = minExpVec.Min(exps)
+			maxExpVec = maxExpVec.Max(exps)
+			idx := exps.Sub(baseExpVec).AsUint8x16().And(maskIdx).Or(zeroOther).AsInt8x16()
+			b0 := lutB0.PermuteOrZero(idx).AsUint64x2()
+			b1 := lutB1.PermuteOrZero(idx).AsUint64x2().ShiftAllLeft(8)
+			b2 := lutB2.PermuteOrZero(idx).AsUint64x2().ShiftAllLeft(16)
+			scales := b0.Or(b1).Or(b2).AsUint32x4()
+			scaled := mags.AsUint32x4().MulWidenEven(scales)
+			negMask := zeroI.Greater(metas.BitsToInt64()).ToInt64x2()
+			acc = acc.Add(scaled.BitsToInt64().Xor(negMask).Sub(negMask))
+		}
+		blockMin := min(minExpVec.GetElem(0), minExpVec.GetElem(2))
+		blockMax := max(maxExpVec.GetElem(0), maxExpVec.GetElem(2))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpArr = [4]int32{baseExp, baseExp, baseExp, baseExp}
+			baseExpVec = archsimd.LoadInt32x4Array(&baseExpArr)
+			if !orMag.And(safeMask).IsZero() {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			return 0, 0, 0, false, false
+		}
+		if !orMag.And(safeMask).IsZero() {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		totalLo, totalHi = addSigned128(totalLo, totalHi, acc.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, acc.GetElem(1))
+	}
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDec64PairsMixedBlockScalar(pairs[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// SumDecimalQuadsMixedAVX512 sums interleaved 4-word Decimal quads whose
+// exponents lie within maxExp - minExp <= 7 using AVX-512 (8 Decimals/step).
+// Caller must ensure HasAVX512() is true.
+func SumDecimalQuadsMixedAVX512(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(quads) &^ 3
+	if n < 32 {
+		return SumDecimalQuadsMixedScalar(quads[:n])
+	}
+	baseExp := int32(quads[3])
+	maxExp := baseExp
+	for k := 4; k < 32; k += 4 {
+		e := int32(quads[k+3])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	idxLoArr := [8]uint64{0, 1, 4, 5, 8, 9, 12, 13}
+	idxMetaArr := [8]uint64{2, 3, 6, 7, 10, 11, 14, 15}
+	pow10Arr := [8]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	idxLo := archsimd.LoadUint64x8Array(&idxLoArr)
+	idxMeta := archsimd.LoadUint64x8Array(&idxMetaArr)
+	pow10Lut := archsimd.LoadUint64x8Array(&pow10Arr)
+	safeMask := archsimd.BroadcastUint64x8(decMixedSafeMag33)
+	baseExpVec := archsimd.BroadcastInt32x16(baseExp)
+	var zeroU archsimd.Uint64x8
+	var zeroI archsimd.Int64x8
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+32 <= n {
+		blockStart := i
+		steps := min((n-i)/32, 64)
+		end := i + steps*32
+		var acc archsimd.Int64x8
+		var anyNonInline, orMag archsimd.Uint64x8
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 32 {
+			c := quads[i : i+32 : i+32]
+			v0 := archsimd.LoadUint64x8(c)
+			v1 := archsimd.LoadUint64x8(c[8:])
+			a0 := v0.InterleaveLoGrouped(v1)
+			b0 := v0.InterleaveHiGrouped(v1)
+			anyNonInline = anyNonInline.Or(a0)
+			v2 := archsimd.LoadUint64x8(c[16:])
+			v3 := archsimd.LoadUint64x8(c[24:])
+			a1 := v2.InterleaveLoGrouped(v3)
+			b1 := v2.InterleaveHiGrouped(v3)
+			anyNonInline = anyNonInline.Or(a1)
+			mags := b0.ConcatPermute(b1, idxLo)
+			metas := b0.ConcatPermute(b1, idxMeta)
+			orMag = orMag.Or(mags)
+			exps := metas.AsInt32x16()
+			minExpVec = minExpVec.Min(exps)
+			maxExpVec = maxExpVec.Max(exps)
+			scales := pow10Lut.Permute(exps.Sub(baseExpVec).AsUint64x8())
+			scaled := mags.Mul(scales)
+			negMask := zeroI.Greater(metas.BitsToInt64()).ToInt64x8()
+			acc = acc.Add(scaled.BitsToInt64().Xor(negMask).Sub(negMask))
+		}
+		if anyNonInline.NotEqual(zeroU).ToBits() != 0 {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		var minArr, maxArr [16]int32
+		minExpVec.StoreArray(&minArr)
+		maxExpVec.StoreArray(&maxArr)
+		blockMin := min(min(min(minArr[0], minArr[2]), min(minArr[4], minArr[6])),
+			min(min(minArr[8], minArr[10]), min(minArr[12], minArr[14])))
+		blockMax := max(max(max(maxArr[0], maxArr[2]), max(maxArr[4], maxArr[6])),
+			max(max(maxArr[8], maxArr[10]), max(maxArr[12], maxArr[14])))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpVec = archsimd.BroadcastInt32x16(baseExp)
+			if orMag.And(safeMask).NotEqual(zeroU).ToBits() != 0 {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					archsimd.ClearAVXUpperBits()
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		if orMag.And(safeMask).NotEqual(zeroU).ToBits() != 0 {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		var lanes [8]int64
+		acc.StoreArray(&lanes)
+		for _, v := range lanes {
+			totalLo, totalHi = addSigned128(totalLo, totalHi, v)
+		}
+	}
+	archsimd.ClearAVXUpperBits()
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// SumDecimalQuadsMixedAVX2 sums interleaved 4-word Decimal quads whose
+// exponents lie within maxExp - minExp <= 7 using AVX2 (VPERMD + VPMULUDQ, 4 Decimals/step).
+// Caller must ensure HasAVX2() is true.
+func SumDecimalQuadsMixedAVX2(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(quads) &^ 3
+	if n < 16 {
+		return SumDecimalQuadsMixedScalar(quads[:n])
+	}
+	baseExp := int32(quads[3])
+	maxExp := baseExp
+	for k := 4; k < 32 && k < n; k += 4 {
+		e := int32(quads[k+3])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	pow10Arr := [8]uint32{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	pow10Lut := archsimd.LoadUint32x8Array(&pow10Arr)
+	safeMask := archsimd.BroadcastUint64x4(decMixedSafeMag32)
+	baseExpVec := archsimd.BroadcastInt32x8(baseExp)
+	var zeroI archsimd.Int64x4
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+16 <= n {
+		blockStart := i
+		steps := min((n-i)/16, 64)
+		end := i + steps*16
+		var acc archsimd.Int64x4
+		var anyNonInline, orMag archsimd.Uint64x4
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 16 {
+			c := quads[i : i+16 : i+16]
+			v0 := archsimd.LoadUint64x4(c)
+			v1 := archsimd.LoadUint64x4(c[4:])
+			a0 := v0.InterleaveLoGrouped(v1)
+			b0 := v0.InterleaveHiGrouped(v1)
+			anyNonInline = anyNonInline.Or(a0)
+			v2 := archsimd.LoadUint64x4(c[8:])
+			v3 := archsimd.LoadUint64x4(c[12:])
+			a1 := v2.InterleaveLoGrouped(v3)
+			b1 := v2.InterleaveHiGrouped(v3)
+			anyNonInline = anyNonInline.Or(a1)
+			mags := b0.ConcatPermute128Scalars(0, 2, b1)
+			metas := b0.ConcatPermute128Scalars(1, 3, b1)
+			orMag = orMag.Or(mags)
+			exps := metas.AsInt32x8()
+			minExpVec = minExpVec.Min(exps)
+			maxExpVec = maxExpVec.Max(exps)
+			scales := pow10Lut.Permute(exps.Sub(baseExpVec).AsUint32x8())
+			scaled := mags.AsUint32x8().MulWidenEven(scales)
+			negMask := zeroI.Greater(metas.BitsToInt64()).ToInt64x4()
+			acc = acc.Add(scaled.BitsToInt64().Xor(negMask).Sub(negMask))
+		}
+		if !anyNonInline.IsZero() {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		var minArr, maxArr [8]int32
+		minExpVec.StoreArray(&minArr)
+		maxExpVec.StoreArray(&maxArr)
+		blockMin := min(min(minArr[0], minArr[2]), min(minArr[4], minArr[6]))
+		blockMax := max(max(maxArr[0], maxArr[2]), max(maxArr[4], maxArr[6]))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpVec = archsimd.BroadcastInt32x8(baseExp)
+			if !orMag.And(safeMask).IsZero() {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					archsimd.ClearAVXUpperBits()
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			archsimd.ClearAVXUpperBits()
+			return 0, 0, 0, false, false
+		}
+		if !orMag.And(safeMask).IsZero() {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				archsimd.ClearAVXUpperBits()
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		lo := acc.GetLo()
+		hi := acc.GetHi()
+		totalLo, totalHi = addSigned128(totalLo, totalHi, lo.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, lo.GetElem(1))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, hi.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, hi.GetElem(1))
+	}
+	archsimd.ClearAVXUpperBits()
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// SumDecimalQuadsMixedAVX sums interleaved 4-word Decimal quads whose
+// exponents lie within maxExp - minExp <= 7 using strictly 128-bit AVX (2 Decimals/step).
+// Caller must ensure HasAVX() is true.
+func SumDecimalQuadsMixedAVX(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(quads) &^ 3
+	if n < 8 {
+		return SumDecimalQuadsMixedScalar(quads[:n])
+	}
+	baseExp := int32(quads[3])
+	maxExp := baseExp
+	for k := 4; k < 16 && k < n; k += 4 {
+		e := int32(quads[k+3])
+		if e < baseExp {
+			baseExp = e
+		} else if e > maxExp {
+			maxExp = e
+		}
+	}
+	if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+		return 0, 0, 0, false, false
+	}
+	lutB0Arr := [16]uint8{0x01, 0x0A, 0x64, 0xE8, 0x10, 0xA0, 0x40, 0x80}
+	lutB1Arr := [16]uint8{0x00, 0x00, 0x00, 0x03, 0x27, 0x86, 0x42, 0x96}
+	lutB2Arr := [16]uint8{0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x98}
+	maskIdxArr := [16]uint8{0x07, 0, 0, 0, 0, 0, 0, 0, 0x07, 0, 0, 0, 0, 0, 0, 0}
+	zeroOtherArr := [16]uint8{0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}
+	safeMaskArr := [2]uint64{decMixedSafeMag32, decMixedSafeMag32}
+	baseExpArr := [4]int32{baseExp, baseExp, baseExp, baseExp}
+	lutB0 := archsimd.LoadUint8x16Array(&lutB0Arr)
+	lutB1 := archsimd.LoadUint8x16Array(&lutB1Arr)
+	lutB2 := archsimd.LoadUint8x16Array(&lutB2Arr)
+	maskIdx := archsimd.LoadUint8x16Array(&maskIdxArr)
+	zeroOther := archsimd.LoadUint8x16Array(&zeroOtherArr)
+	safeMask := archsimd.LoadUint64x2Array(&safeMaskArr)
+	baseExpVec := archsimd.LoadInt32x4Array(&baseExpArr)
+	var zeroI archsimd.Int64x2
+
+	var totalLo uint64
+	var totalHi int64
+	i := 0
+	for i+8 <= n {
+		blockStart := i
+		steps := min((n-i)/8, 64)
+		end := i + steps*8
+		var acc archsimd.Int64x2
+		var anyNonInline, orMag archsimd.Uint64x2
+		minExpVec := baseExpVec
+		maxExpVec := baseExpVec
+		for ; i < end; i += 8 {
+			c := quads[i : i+8 : i+8]
+			p0 := archsimd.LoadUint64x2(c)
+			q0 := archsimd.LoadUint64x2(c[2:])
+			p1 := archsimd.LoadUint64x2(c[4:])
+			q1 := archsimd.LoadUint64x2(c[6:])
+			anyNonInline = anyNonInline.Or(p0.InterleaveLo(q0)).Or(p1.InterleaveLo(q1))
+			mags := p0.InterleaveHi(p1)
+			metas := q0.InterleaveHi(q1)
+			orMag = orMag.Or(mags)
+			exps := metas.AsInt32x4()
+			minExpVec = minExpVec.Min(exps)
+			maxExpVec = maxExpVec.Max(exps)
+			idx := exps.Sub(baseExpVec).AsUint8x16().And(maskIdx).Or(zeroOther).AsInt8x16()
+			b0 := lutB0.PermuteOrZero(idx).AsUint64x2()
+			b1 := lutB1.PermuteOrZero(idx).AsUint64x2().ShiftAllLeft(8)
+			b2 := lutB2.PermuteOrZero(idx).AsUint64x2().ShiftAllLeft(16)
+			scales := b0.Or(b1).Or(b2).AsUint32x4()
+			scaled := mags.AsUint32x4().MulWidenEven(scales)
+			negMask := zeroI.Greater(metas.BitsToInt64()).ToInt64x2()
+			acc = acc.Add(scaled.BitsToInt64().Xor(negMask).Sub(negMask))
+		}
+		if !anyNonInline.IsZero() {
+			return 0, 0, 0, false, false
+		}
+		blockMin := min(minExpVec.GetElem(0), minExpVec.GetElem(2))
+		blockMax := max(maxExpVec.GetElem(0), maxExpVec.GetElem(2))
+		if blockMax > maxExp {
+			maxExp = blockMax
+		}
+		if blockMin < baseExp {
+			if int64(maxExp)-int64(blockMin) > mixedMaxSpan {
+				return 0, 0, 0, false, false
+			}
+			var valid bool
+			totalLo, totalHi, valid = mulSigned128(totalLo, totalHi, pow10Mixed(uint32(baseExp-blockMin)))
+			if !valid {
+				return 0, 0, 0, false, false
+			}
+			baseExp = blockMin
+			baseExpArr = [4]int32{baseExp, baseExp, baseExp, baseExp}
+			baseExpVec = archsimd.LoadInt32x4Array(&baseExpArr)
+			if !orMag.And(safeMask).IsZero() {
+				totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+				if !valid {
+					return 0, 0, 0, false, false
+				}
+				continue
+			}
+			i = blockStart
+			continue
+		}
+		if int64(maxExp)-int64(baseExp) > mixedMaxSpan {
+			return 0, 0, 0, false, false
+		}
+		if !orMag.And(safeMask).IsZero() {
+			var valid bool
+			totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[blockStart:i], baseExp, maxExp, totalLo, totalHi)
+			if !valid {
+				return 0, 0, 0, false, false
+			}
+			continue
+		}
+		totalLo, totalHi = addSigned128(totalLo, totalHi, acc.GetElem(0))
+		totalLo, totalHi = addSigned128(totalLo, totalHi, acc.GetElem(1))
+	}
+	if i < n {
+		var valid bool
+		totalLo, totalHi, baseExp, maxExp, valid = sumDecimalQuadsMixedBlockScalar(quads[i:n], baseExp, maxExp, totalLo, totalHi)
+		if !valid {
+			return 0, 0, 0, false, false
+		}
+	}
+	magLo, magHi, neg = finishSigned128(totalLo, totalHi)
+	return magLo, magHi, baseExp, neg, true
 }
 
 // ============================================================================

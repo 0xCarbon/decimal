@@ -8,14 +8,17 @@ const (
 	// LimbBase18 is the decimal radix 10^18 used by core/limbs uint64 limbs.
 	LimbBase18 uint64 = 1_000_000_000_000_000_000
 
-	decSignBit   uint64 = 1 << 63
-	decExpMask   uint64 = 0xFFFF_FFFF
-	decSafeMag   uint64 = 0xF000_0000_0000_0000 // top 4 bits; zero => mag < 2^60 (safe for <= 8 adds)
-	decSafeMag57 uint64 = 0xFE00_0000_0000_0000 // top 7 bits; zero => mag < 2^57 (safe for <= 64 adds)
-	decAddHi2    uint64 = 0xC000_0000_0000_0000 // top 2 bits; zero => mag < 2^62
-	limb18Shift         = 4
-	limb18Norm   uint64 = LimbBase18 << limb18Shift
-	limb18Recip  uint64 = 0x2725dd1d243aba0e
+	decSignBit        uint64 = 1 << 63
+	decExpMask        uint64 = 0xFFFF_FFFF
+	decSafeMag        uint64 = 0xF000_0000_0000_0000 // top 4 bits; zero => mag < 2^60 (safe for <= 8 adds)
+	decSafeMag57      uint64 = 0xFE00_0000_0000_0000 // top 7 bits; zero => mag < 2^57 (safe for <= 64 adds)
+	decMixedSafeMag32 uint64 = 0xFFFF_FFFF_0000_0000 // top 32 bits; zero => mag < 2^32 (mag*10^7 < 2^56, safe for <= 64 adds)
+	decMixedSafeMag33 uint64 = 0xFFFF_FFFE_0000_0000 // top 31 bits; zero => mag < 2^33 (mag*10^7 < 2^57, safe for <= 64 adds)
+	decAddHi2         uint64 = 0xC000_0000_0000_0000 // top 2 bits; zero => mag < 2^62
+	mixedMaxSpan      int64  = 7                     // max exponent span (maxExp - minExp) for small-delta mixed-scale SIMD
+	limb18Shift              = 4
+	limb18Norm        uint64 = LimbBase18 << limb18Shift
+	limb18Recip       uint64 = 0x2725dd1d243aba0e
 )
 
 // divBase18Scalar divides the 128-bit integer hi*2^64 + lo by 10^18 (requires
@@ -58,6 +61,70 @@ func finishSigned128(lo uint64, hi int64) (magLo, magHi uint64, neg bool) {
 		return magLo, magHi, true
 	}
 	return lo, uint64(hi), false
+}
+
+// pow10Mixed returns 10^(k&7) for small mixed-scale exponent deltas 0..7.
+func pow10Mixed(k uint32) uint64 {
+	pow10 := [8]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	return pow10[k&7]
+}
+
+// addSigned128Prod adds (when neg=false) or subtracts (when neg=true) the
+// unsigned product (pLo, pHi) with pHi < 2^62 into signed 128-bit (lo, hi),
+// returning ok=false on signed 128-bit overflow.
+func addSigned128Prod(lo uint64, hi int64, pLo, pHi uint64, neg bool) (uint64, int64, bool) {
+	if neg {
+		var b uint64
+		lo, b = bits.Sub64(lo, pLo, 0)
+		d := pHi + b
+		newHi := hi - int64(d)
+		if newHi > hi {
+			return 0, 0, false
+		}
+		return lo, newHi, true
+	}
+	var c uint64
+	lo, c = bits.Add64(lo, pLo, 0)
+	d := pHi + c
+	newHi := hi + int64(d)
+	if newHi < hi {
+		return 0, 0, false
+	}
+	return lo, newHi, true
+}
+
+// mulSigned128 multiplies signed 128-bit (lo, hi) by unsigned m (1 <= m <= 10^7),
+// returning ok=false if the exact product overflows signed 128-bit.
+func mulSigned128(lo uint64, hi int64, m uint64) (uint64, int64, bool) {
+	if lo == 0 && hi == 0 || m == 1 {
+		return lo, hi, true
+	}
+	if hi >= 0 {
+		h0, l0 := bits.Mul64(lo, m)
+		h1, l1 := bits.Mul64(uint64(hi), m)
+		if h1 != 0 {
+			return 0, 0, false
+		}
+		resHi, c := bits.Add64(l1, h0, 0)
+		if c != 0 || resHi >= decSignBit {
+			return 0, 0, false
+		}
+		return l0, int64(resHi), true
+	}
+	magLo, b := bits.Sub64(0, lo, 0)
+	magHi := uint64(0) - uint64(hi) - b
+	h0, l0 := bits.Mul64(magLo, m)
+	h1, l1 := bits.Mul64(magHi, m)
+	if h1 != 0 {
+		return 0, 0, false
+	}
+	resHi, c := bits.Add64(l1, h0, 0)
+	if c != 0 || resHi > decSignBit || (resHi == decSignBit && l0 != 0) {
+		return 0, 0, false
+	}
+	outLo, ob := bits.Sub64(0, l0, 0)
+	outHi := int64(uint64(0) - resHi - ob)
+	return outLo, outHi, true
 }
 
 // sumDec64PairsBlockScalar accumulates interleaved [mag, meta] pairs into
@@ -147,6 +214,136 @@ func SumDecimalQuadsScalar(quads []uint64) (magLo, magHi uint64, neg bool, ok bo
 	}
 	magLo, magHi, neg = finishSigned128(accLo, accHi)
 	return magLo, magHi, neg, true
+}
+
+// sumDec64PairsMixedBlockScalar accumulates interleaved [mag, meta] pairs into
+// signed 128-bit (accLo, accHi) at running exponent baseExp, updating baseExp
+// and maxExp as needed. It returns ok=false if maxExp - baseExp > mixedMaxSpan
+// or on signed 128-bit overflow.
+func sumDec64PairsMixedBlockScalar(
+	pairs []uint64,
+	baseExp, maxExp int32,
+	accLo uint64, accHi int64,
+) (uint64, int64, int32, int32, bool) {
+	n := len(pairs) &^ 1
+	pow10 := [8]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	for i := 0; i < n; i += 2 {
+		meta := pairs[i+1]
+		e := int32(meta)
+		if e < baseExp {
+			if int64(maxExp)-int64(e) > mixedMaxSpan {
+				return 0, 0, 0, 0, false
+			}
+			var ok bool
+			accLo, accHi, ok = mulSigned128(accLo, accHi, pow10[uint32(baseExp-e)&7])
+			if !ok {
+				return 0, 0, 0, 0, false
+			}
+			baseExp = e
+		} else if e > maxExp {
+			if int64(e)-int64(baseExp) > mixedMaxSpan {
+				return 0, 0, 0, 0, false
+			}
+			maxExp = e
+		}
+		mag := pairs[i]
+		if mag == 0 {
+			continue
+		}
+		pHi, pLo := bits.Mul64(mag, pow10[uint32(e-baseExp)&7])
+		var ok bool
+		accLo, accHi, ok = addSigned128Prod(accLo, accHi, pLo, pHi, meta&decSignBit != 0)
+		if !ok {
+			return 0, 0, 0, 0, false
+		}
+	}
+	return accLo, accHi, baseExp, maxExp, true
+}
+
+// SumDec64PairsMixedScalar is the scalar reference implementation of
+// SumDec64PairsMixed. pairs holds n interleaved [mag, meta] uint64 pairs
+// (len >= 2*n). It returns ok=true iff all exponents lie within mixedMaxSpan
+// (maxExp - minExp <= 7) and the exact sum fits in signed 128-bit, returning
+// canonical unsigned 128-bit magnitude, minimum exponent, and sign.
+func SumDec64PairsMixedScalar(pairs []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(pairs) &^ 1
+	if n == 0 {
+		return 0, 0, 0, false, true
+	}
+	exp0 := int32(pairs[1])
+	accLo, accHi, baseExp, _, valid := sumDec64PairsMixedBlockScalar(pairs[:n], exp0, exp0, 0, 0)
+	if !valid {
+		return 0, 0, 0, false, false
+	}
+	magLo, magHi, neg = finishSigned128(accLo, accHi)
+	return magLo, magHi, baseExp, neg, true
+}
+
+// sumDecimalQuadsMixedBlockScalar accumulates interleaved [slow, lo, hi, meta]
+// quads into signed 128-bit (accLo, accHi) at running exponent baseExp,
+// updating baseExp and maxExp as needed. It returns ok=false if any element has
+// slow != 0 or hi != 0, if maxExp - baseExp > mixedMaxSpan, or on signed 128-bit
+// overflow.
+func sumDecimalQuadsMixedBlockScalar(
+	quads []uint64,
+	baseExp, maxExp int32,
+	accLo uint64, accHi int64,
+) (uint64, int64, int32, int32, bool) {
+	n := len(quads) &^ 3
+	pow10 := [8]uint64{1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000}
+	for i := 0; i < n; i += 4 {
+		if quads[i]|quads[i+2] != 0 {
+			return 0, 0, 0, 0, false
+		}
+		meta := quads[i+3]
+		e := int32(meta)
+		if e < baseExp {
+			if int64(maxExp)-int64(e) > mixedMaxSpan {
+				return 0, 0, 0, 0, false
+			}
+			var ok bool
+			accLo, accHi, ok = mulSigned128(accLo, accHi, pow10[uint32(baseExp-e)&7])
+			if !ok {
+				return 0, 0, 0, 0, false
+			}
+			baseExp = e
+		} else if e > maxExp {
+			if int64(e)-int64(baseExp) > mixedMaxSpan {
+				return 0, 0, 0, 0, false
+			}
+			maxExp = e
+		}
+		mag := quads[i+1]
+		if mag == 0 {
+			continue
+		}
+		pHi, pLo := bits.Mul64(mag, pow10[uint32(e-baseExp)&7])
+		var ok bool
+		accLo, accHi, ok = addSigned128Prod(accLo, accHi, pLo, pHi, meta&decSignBit != 0)
+		if !ok {
+			return 0, 0, 0, 0, false
+		}
+	}
+	return accLo, accHi, baseExp, maxExp, true
+}
+
+// SumDecimalQuadsMixedScalar is the scalar reference implementation of
+// SumDecimalQuadsMixed. quads holds n interleaved 4-word Decimal values
+// [slow, lo, hi, meta] (len >= 4*n). It returns ok=true iff every element is
+// inline 1-word (slow==0 && hi==0), all exponents lie within mixedMaxSpan
+// (maxExp - minExp <= 7), and the exact sum fits in signed 128-bit.
+func SumDecimalQuadsMixedScalar(quads []uint64) (magLo, magHi uint64, minExp int32, neg bool, ok bool) {
+	n := len(quads) &^ 3
+	if n == 0 {
+		return 0, 0, 0, false, true
+	}
+	exp0 := int32(quads[3])
+	accLo, accHi, baseExp, _, valid := sumDecimalQuadsMixedBlockScalar(quads[:n], exp0, exp0, 0, 0)
+	if !valid {
+		return 0, 0, 0, false, false
+	}
+	magLo, magHi, neg = finishSigned128(accLo, accHi)
+	return magLo, magHi, baseExp, neg, true
 }
 
 // AddDec64PairsScalar is the scalar reference implementation of AddDec64Pairs.

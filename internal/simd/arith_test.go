@@ -11,7 +11,7 @@ import (
 
 var arithTestLengths = []int{
 	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33,
-	63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 1024, 4096,
+	63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 1024, 1025, 4096,
 }
 
 func makePair(mag uint64, exp int32, neg bool) (uint64, uint64) {
@@ -23,23 +23,25 @@ func makePair(mag uint64, exp int32, neg bool) (uint64, uint64) {
 }
 
 type arithKernelSet struct {
-	name           string
-	sumDec64       func([]uint64) (uint64, uint64, bool, bool)
-	sumDecQuads    func([]uint64) (uint64, uint64, bool, bool)
-	addDec64       func(dst, a, b []uint64) int
-	subDec64       func(dst, a, b []uint64) int
-	cmpDec64       func(dst []int8, a, b []uint64) int
-	sumInt64       func([]int64) (int64, bool)
-	addInt64       func(dst, a, b []int64) bool
-	subInt64       func(dst, a, b []int64) bool
-	cmpInt64       func(dst []int8, a, b []int64)
-	scaleAccumU32  func(coeffs, scales []uint32) (uint64, uint64)
-	scaleU32ToU64  func(dst []uint64, coeffs, scales []uint32)
-	limbAdd18      func(dst, a, b []uint64) uint64
-	limbSub18      func(dst, a, b []uint64) uint64
-	limbCmp18      func(a, b []uint64) int
-	limbMulSmall18 func(dst, a []uint64, m uint64) uint64
-	limbMulAdd9    func(acc []uint64, a []uint32, m uint32)
+	name             string
+	sumDec64         func([]uint64) (uint64, uint64, bool, bool)
+	sumDec64Mixed    func([]uint64) (uint64, uint64, int32, bool, bool)
+	sumDecQuads      func([]uint64) (uint64, uint64, bool, bool)
+	sumDecQuadsMixed func([]uint64) (uint64, uint64, int32, bool, bool)
+	addDec64         func(dst, a, b []uint64) int
+	subDec64         func(dst, a, b []uint64) int
+	cmpDec64         func(dst []int8, a, b []uint64) int
+	sumInt64         func([]int64) (int64, bool)
+	addInt64         func(dst, a, b []int64) bool
+	subInt64         func(dst, a, b []int64) bool
+	cmpInt64         func(dst []int8, a, b []int64)
+	scaleAccumU32    func(coeffs, scales []uint32) (uint64, uint64)
+	scaleU32ToU64    func(dst []uint64, coeffs, scales []uint32)
+	limbAdd18        func(dst, a, b []uint64) uint64
+	limbSub18        func(dst, a, b []uint64) uint64
+	limbCmp18        func(a, b []uint64) int
+	limbMulSmall18   func(dst, a []uint64, m uint64) uint64
+	limbMulAdd9      func(acc []uint64, a []uint32, m uint32)
 }
 
 func runArithDifferentialSuite(t *testing.T, k arithKernelSet) {
@@ -169,6 +171,223 @@ func runArithDifferentialSuite(t *testing.T, k arithKernelSet) {
 					quads[4*(n-1)+3] = uint64(uint32(exp - 1))
 					check("exp-mismatch", quads)
 					quads[4*(n-1)+3] = om
+				}
+			}
+		}
+	})
+
+	t.Run("SumDec64PairsMixed", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(113, 214))
+		check := func(label string, p []uint64) {
+			t.Helper()
+			gLo, gHi, gMin, gNeg, gOK := k.sumDec64Mixed(p)
+			wLo, wHi, wMin, wNeg, wOK := SumDec64PairsMixedScalar(p)
+			if gLo != wLo || gHi != wHi || gMin != wMin || gNeg != wNeg || gOK != wOK {
+				t.Fatalf("%s SumDec64PairsMixed %s (n=%d): got=(%d,%d,exp=%d,neg=%v,ok=%v) want=(%d,%d,exp=%d,neg=%v,ok=%v)",
+					k.name, label, len(p)/2, gLo, gHi, gMin, gNeg, gOK, wLo, wHi, wMin, wNeg, wOK)
+			}
+		}
+		for _, n := range arithTestLengths {
+			pairs := make([]uint64, 2*n)
+			// 1. Typical financial mixed-scale (exponents 0..-4, mag < 2^32, signed).
+			for i := range n {
+				exp := -int32(rng.IntN(5))
+				mag := rng.Uint64N(1 << 31)
+				pairs[2*i], pairs[2*i+1] = makePair(mag, exp, rng.IntN(2) == 1)
+			}
+			check("random-span4", pairs)
+
+			// 2. Full span 7 (exponents -9..-2).
+			for i := range n {
+				exp := int32(-9 + rng.IntN(8))
+				mag := rng.Uint64N(math.MaxUint32)
+				pairs[2*i], pairs[2*i+1] = makePair(mag, exp, rng.IntN(2) == 1)
+			}
+			check("random-span7", pairs)
+
+			if n > 0 {
+				// 3. Descending minExp drops across blocks (positive and negative totals).
+				for _, neg := range []bool{false, true} {
+					for i := range n {
+						exp := int32(0)
+						switch {
+						case i >= (3*n)/4:
+							exp = -7
+						case i >= n/2:
+							exp = -4
+						case i >= n/4:
+							exp = -2
+						}
+						pairs[2*i], pairs[2*i+1] = makePair(uint64(i*97+13), exp, neg)
+					}
+					check("late-minexp-drop", pairs)
+				}
+
+				// 4. Exact cancellation to zero (verifies neg=false and exact minExp).
+				half := n / 2
+				cancel := make([]uint64, 2*(2*half))
+				for i := range half {
+					exp := -int32(i % 8)
+					mag := uint64(i*1009 + 7)
+					cancel[2*i], cancel[2*i+1] = makePair(mag, exp, false)
+					cancel[2*(half+i)], cancel[2*(half+i)+1] = makePair(mag, exp, true)
+				}
+				check("exact-cancel", cancel)
+
+				// 5. Large magnitudes crossing 2^32, 2^33, MaxUint64 (scalar block fallback + 128-bit total).
+				vals := []uint64{0, 1, math.MaxUint32, 1 << 32, (1 << 33) - 1, 1 << 33, math.MaxInt64, math.MaxUint64}
+				for i := range n {
+					pairs[2*i], pairs[2*i+1] = makePair(vals[i%len(vals)], -int32(i%8), i%3 == 0)
+				}
+				check("large-mags-mixed", pairs)
+
+				// 6. All MaxUint64 positive and negative with span 7 (magHi > 0).
+				for _, neg := range []bool{false, true} {
+					for i := range n {
+						pairs[2*i], pairs[2*i+1] = makePair(math.MaxUint64, int32(i%8)-7, neg)
+					}
+					check("all-max-span7", pairs)
+				}
+
+				// 7. Single huge mag inside a fast block + late minExp drop in same block.
+				for i := range n {
+					pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1)*10, -2, i%2 == 1)
+				}
+				pairs[2*(n/2)], pairs[2*(n/2)+1] = makePair(1<<40, -5, true)
+				check("single-huge-and-drop", pairs)
+
+				// 8. Boundary int32 exponents near MinInt32 and MaxInt32.
+				for i := range n {
+					pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1), math.MinInt32+int32(i%8), i%2 == 0)
+				}
+				check("near-min-int32", pairs)
+				for i := range n {
+					pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1), math.MaxInt32-int32(i%8), i%2 == 1)
+				}
+				check("near-max-int32", pairs)
+
+				// 9. Wide-gap bailout (span == 8) and int32 wrap-around traps.
+				if n > 1 {
+					for i := range n {
+						pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1), -2, false)
+					}
+					for _, pos := range []int{0, n / 2, n - 1} {
+						orig := pairs[2*pos+1]
+						_, pairs[2*pos+1] = makePair(1, -10, false) // span 8
+						check("wide-gap-low", pairs)
+						_, pairs[2*pos+1] = makePair(1, 6, false) // span 8
+						check("wide-gap-high", pairs)
+						_, pairs[2*pos+1] = makePair(1, math.MinInt32, false)
+						check("wrap-min-int32", pairs)
+						_, pairs[2*pos+1] = makePair(1, math.MaxInt32, false)
+						check("wrap-max-int32", pairs)
+						pairs[2*pos+1] = orig
+					}
+					// Wrap trap: MaxInt32-1 mixed with MinInt32+1 (unsigned diff is small, signed span is huge!).
+					for i := range n {
+						pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1), math.MaxInt32-1, false)
+					}
+					_, pairs[2*(n-1)+1] = makePair(1, math.MinInt32+1, false)
+					check("wrap-trap-max-min", pairs)
+				}
+			}
+		}
+		// Exhaustive wide-gap detection at every position for n=67.
+		pairs := make([]uint64, 2*67)
+		for i := range 67 {
+			pairs[2*i], pairs[2*i+1] = makePair(uint64(i+1)*10, -2-int32(i%4), i%2 == 1)
+		}
+		for pos := range 67 {
+			orig := pairs[2*pos+1]
+			_, pairs[2*pos+1] = makePair(1, -10, false)
+			_, _, _, _, ok := k.sumDec64Mixed(pairs)
+			if ok {
+				t.Fatalf("%s SumDec64PairsMixed missed wide gap at pos=%d", k.name, pos)
+			}
+			pairs[2*pos+1] = orig
+		}
+	})
+
+	t.Run("SumDecimalQuadsMixed", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(115, 216))
+		check := func(label string, q []uint64) {
+			t.Helper()
+			gLo, gHi, gMin, gNeg, gOK := k.sumDecQuadsMixed(q)
+			wLo, wHi, wMin, wNeg, wOK := SumDecimalQuadsMixedScalar(q)
+			if gLo != wLo || gHi != wHi || gMin != wMin || gNeg != wNeg || gOK != wOK {
+				t.Fatalf("%s SumDecimalQuadsMixed %s (n=%d): got=(%d,%d,exp=%d,neg=%v,ok=%v) want=(%d,%d,exp=%d,neg=%v,ok=%v)",
+					k.name, label, len(q)/4, gLo, gHi, gMin, gNeg, gOK, wLo, wHi, wMin, wNeg, wOK)
+			}
+		}
+		const reducedHintBit uint64 = 1 << 61
+		for _, n := range arithTestLengths {
+			quads := make([]uint64, 4*n)
+			for i := range n {
+				exp := -int32(rng.IntN(5))
+				mag, meta := makePair(rng.Uint64N(1<<31), exp, rng.IntN(2) == 1)
+				if i%3 == 0 {
+					meta |= reducedHintBit // ensure non-sign upper meta bits do not affect exponent/sign
+				}
+				quads[4*i] = 0
+				quads[4*i+1] = mag
+				quads[4*i+2] = 0
+				quads[4*i+3] = meta
+			}
+			check("random-span4-hints", quads)
+
+			// Span 7 with mixed signs.
+			for i := range n {
+				exp := int32(-7 + rng.IntN(8))
+				mag, meta := makePair(rng.Uint64N(math.MaxUint32), exp, rng.IntN(2) == 1)
+				quads[4*i+1] = mag
+				quads[4*i+3] = meta
+			}
+			check("random-span7", quads)
+
+			if n > 0 {
+				// Late minExp drop with negative running accumulator.
+				for i := range n {
+					exp := int32(0)
+					if i >= n-1 {
+						exp = -6
+					} else if i >= n/2 {
+						exp = -3
+					}
+					mag, meta := makePair(uint64(i*53+11), exp, true)
+					quads[4*i+1] = mag
+					quads[4*i+3] = meta
+				}
+				check("late-drop-neg", quads)
+
+				// Large magnitude fallback (> 2^32, > 2^33, MaxUint64).
+				pos := n / 2
+				origMag := quads[4*pos+1]
+				quads[4*pos+1] = math.MaxUint64
+				check("huge-mag", quads)
+				quads[4*pos+1] = origMag
+
+				// Slow pointer bailout at start, mid, end.
+				for _, bpos := range []int{0, pos, n - 1} {
+					quads[4*bpos] = 0xdeadbeef
+					check("slow-ptr", quads)
+					quads[4*bpos] = 0
+				}
+
+				// Hi word non-zero bailout at start, mid, end.
+				for _, bpos := range []int{0, pos, n - 1} {
+					quads[4*bpos+2] = 1
+					check("hi-nonzero", quads)
+					quads[4*bpos+2] = 0
+				}
+
+				// Wide-gap bailout (span == 8) & int32 wrap trap.
+				if n > 1 {
+					origMeta := quads[4*(n-1)+3]
+					_, quads[4*(n-1)+3] = makePair(1, -10, false)
+					check("wide-gap", quads)
+					_, quads[4*(n-1)+3] = makePair(1, math.MinInt32, false)
+					check("wrap-min-int32", quads)
+					quads[4*(n-1)+3] = origMeta
 				}
 			}
 		}
@@ -463,23 +682,25 @@ func runArithDifferentialSuite(t *testing.T, k arithKernelSet) {
 func TestArithDispatchMatchesScalar(t *testing.T) {
 	t.Parallel()
 	runArithDifferentialSuite(t, arithKernelSet{
-		name:           "dispatch(" + ActiveTier() + ")",
-		sumDec64:       SumDec64Pairs,
-		sumDecQuads:    SumDecimalQuads,
-		addDec64:       AddDec64Pairs,
-		subDec64:       SubDec64Pairs,
-		cmpDec64:       CmpDec64Pairs,
-		sumInt64:       SumInt64,
-		addInt64:       AddSliceInt64,
-		subInt64:       SubSliceInt64,
-		cmpInt64:       CmpSliceInt64,
-		scaleAccumU32:  ScaleAccumUint32,
-		scaleU32ToU64:  ScaleUint32ToUint64,
-		limbAdd18:      LimbAddBase18,
-		limbSub18:      LimbSubBase18,
-		limbCmp18:      LimbCmpBase18,
-		limbMulSmall18: LimbMulSmallBase18,
-		limbMulAdd9:    LimbMulAddBase9,
+		name:             "dispatch(" + ActiveTier() + ")",
+		sumDec64:         SumDec64Pairs,
+		sumDec64Mixed:    SumDec64PairsMixed,
+		sumDecQuads:      SumDecimalQuads,
+		sumDecQuadsMixed: SumDecimalQuadsMixed,
+		addDec64:         AddDec64Pairs,
+		subDec64:         SubDec64Pairs,
+		cmpDec64:         CmpDec64Pairs,
+		sumInt64:         SumInt64,
+		addInt64:         AddSliceInt64,
+		subInt64:         SubSliceInt64,
+		cmpInt64:         CmpSliceInt64,
+		scaleAccumU32:    ScaleAccumUint32,
+		scaleU32ToU64:    ScaleUint32ToUint64,
+		limbAdd18:        LimbAddBase18,
+		limbSub18:        LimbSubBase18,
+		limbCmp18:        LimbCmpBase18,
+		limbMulSmall18:   LimbMulSmallBase18,
+		limbMulAdd9:      LimbMulAddBase9,
 	})
 }
 
@@ -514,7 +735,9 @@ func TestArithZeroAllocs(t *testing.T) {
 		fn   func()
 	}{
 		{"SumDec64Pairs", func() { _, _, _, _ = SumDec64Pairs(pairsA) }},
+		{"SumDec64PairsMixed", func() { _, _, _, _, _ = SumDec64PairsMixed(pairsA) }},
 		{"SumDecimalQuads", func() { _, _, _, _ = SumDecimalQuads(quads) }},
+		{"SumDecimalQuadsMixed", func() { _, _, _, _, _ = SumDecimalQuadsMixed(quads) }},
 		{"AddDec64Pairs", func() { _ = AddDec64Pairs(pairsDst, pairsA, pairsB) }},
 		{"SubDec64Pairs", func() { _ = SubDec64Pairs(pairsDst, pairsA, pairsB) }},
 		{"CmpDec64Pairs", func() { _ = CmpDec64Pairs(cmpDst, pairsA, pairsB) }},
@@ -556,6 +779,54 @@ func BenchmarkSumDec64Pairs1k(b *testing.B) {
 		var sink uint64
 		for b.Loop() {
 			lo, _, _, _ := SumDec64PairsScalar(pairs)
+			sink ^= lo
+		}
+		_ = sink
+	})
+}
+
+func BenchmarkSumDec64PairsMixed1k(b *testing.B) {
+	const n = 1000
+	pairs := make([]uint64, 2*n)
+	for i := range n {
+		pairs[2*i], pairs[2*i+1] = makePair(uint64(i*9973+123456), -int32(i%4), i%3 == 0)
+	}
+	b.Run("dispatch", func(b *testing.B) {
+		var sink uint64
+		for b.Loop() {
+			lo, _, _, _, _ := SumDec64PairsMixed(pairs)
+			sink ^= lo
+		}
+		_ = sink
+	})
+	b.Run("scalar", func(b *testing.B) {
+		var sink uint64
+		for b.Loop() {
+			lo, _, _, _, _ := SumDec64PairsMixedScalar(pairs)
+			sink ^= lo
+		}
+		_ = sink
+	})
+}
+
+func BenchmarkSumDecimalQuadsMixed1k(b *testing.B) {
+	const n = 1000
+	quads := make([]uint64, 4*n)
+	for i := range n {
+		quads[4*i+1], quads[4*i+3] = makePair(uint64(i*9973+123456), -int32(i%4), i%3 == 0)
+	}
+	b.Run("dispatch", func(b *testing.B) {
+		var sink uint64
+		for b.Loop() {
+			lo, _, _, _, _ := SumDecimalQuadsMixed(quads)
+			sink ^= lo
+		}
+		_ = sink
+	})
+	b.Run("scalar", func(b *testing.B) {
+		var sink uint64
+		for b.Loop() {
+			lo, _, _, _, _ := SumDecimalQuadsMixedScalar(quads)
 			sink ^= lo
 		}
 		_ = sink
