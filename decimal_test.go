@@ -787,7 +787,7 @@ func TestDecimalRepresentationRejectsInvalidBands(t *testing.T) {
 	}
 }
 
-// TestDecimalLayout verifies the Wave 3 single-alloc noscan layout invariants:
+// TestDecimalLayout verifies the single-alloc noscan layout invariants:
 // sizeof(Decimal) == 32, PtrBytes == 8 (pointer field at offset 0, followed
 // exclusively by pointer-free fields), sizeof(SumShape) == 32, and 1 alloc for
 // >81-digit slow values under the default (!purego) build.

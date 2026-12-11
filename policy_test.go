@@ -433,7 +433,7 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 		t.Errorf("Must functions %v, want [MustNewContext MustParse]", musts)
 	}
 	// There is no bare Decimal.FMA: Mul then Add is as fast. FMA lives only on
-	// Context and Session (no legacy *WithContext/*WithBudget wrappers).
+	// Context and Session (no *WithContext/*WithBudget wrappers).
 	s := parseExportedSurface(t)
 	if s.funcs["Decimal.FMA"] != nil {
 		t.Error("Decimal.FMA must not exist: FMA has only Context/Session forms")
@@ -446,7 +446,7 @@ func TestOutOfScopeOperationsAreNotExported(t *testing.T) {
 			continue
 		}
 		if strings.HasSuffix(name, "WithContext") || strings.HasSuffix(name, "WithBudget") {
-			t.Errorf("legacy wrapper %s must not exist in greenfield v1", name)
+			t.Errorf("disallowed wrapper %s must not exist in v1", name)
 		}
 	}
 }
@@ -941,11 +941,11 @@ func TestValueTypeHasNoMathBigCoupling(t *testing.T) {
 	}
 }
 
-// TestWave2APIGates verifies Wave 2/4/6 structural invariants:
+// TestAPIStructuralInvariants verifies API structural invariants:
 //   - Context fits in <= 24 bytes (compact ABI value)
 //   - Decimal exposes <= 54 exported methods (value + pointer receivers, incl. Key, Binary*, JSON v2, AppendJSON*, Float64Approx)
 //   - Budget is a pure data alias with 0 methods
-func TestWave2APIGates(t *testing.T) {
+func TestAPIStructuralInvariants(t *testing.T) {
 	t.Parallel()
 	if sz := reflect.TypeFor[decimal.Context]().Size(); sz > 24 {
 		t.Errorf("sizeof(Context) = %d, want <= 24", sz)

@@ -977,8 +977,7 @@ func samePathOutcome(t *testing.T, what string, a Decimal, ac Conditions, ae err
 	}
 }
 
-// TestInlineBudgetBoundsDominateEstimates checks the constant bounds of the
-// sameFastBudgetOutcome verifies Wave 2's fast-path budget invariant:
+// sameFastBudgetOutcome verifies the fast-path budget invariant:
 //   - If the general path admits the call (or fails for a non-budget reason),
 //     the fast path must match it in value, cohort, conditions, and error.
 //   - If the general path refuses for budget, the fast path may either also

@@ -1264,7 +1264,7 @@ func TestSQLScanFastPathsMatchGeneral(t *testing.T) {
 	}
 }
 
-func TestScanWave3HotPaths(t *testing.T) {
+func TestScanHotPaths(t *testing.T) {
 	// Zero-box *SQLDecimal pointer binding, uint64, int, small exact float64,
 	// and direct budgeted SQLDecimal shape check (no Decompose/Compose round-trip).
 	sd := SQLDecimal{Decimal: MustParse("1234567890.123456")}

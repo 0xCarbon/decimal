@@ -594,7 +594,7 @@ func SumDec128(vals []Dec128) (Dec128, error) {
 	if n == 1 {
 		return vals[0], nil
 	}
-	// Same-scale fast path (hook point for Wave 4 SIMD batch summation).
+	// Same-scale fast path.
 	// Accumulating into unsigned 256-bit pos/neg totals cannot overflow for any
 	// Go slice (len <= 2^63-1 => sum < 2^191 < 2^256).
 	exp0 := vals[0].Exponent()

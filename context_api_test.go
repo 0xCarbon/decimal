@@ -216,7 +216,7 @@ func TestErrorResourceAndLimitAcrossAllBudgetAxes(t *testing.T) {
 	}
 }
 
-func TestWave2ErgonomicAPIs(t *testing.T) {
+func TestErgonomicAPIs(t *testing.T) {
 	t.Parallel()
 
 	// Round(places, mode) and Context.Round(d, places).

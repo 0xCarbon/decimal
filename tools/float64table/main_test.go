@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -100,14 +99,11 @@ func TestFlagsPkgAndOut(t *testing.T) {
 }
 
 // TestGeneratedTableIsCurrent keeps internal/tables/float64_table.go equal to
-// this generator's output once committed.
+// this generator's output.
 func TestGeneratedTableIsCurrent(t *testing.T) {
 	t.Parallel()
 	target := filepath.Join("..", "..", "internal", "tables", "float64_table.go")
 	committed, err := os.ReadFile(target)
-	if errors.Is(err, os.ErrNotExist) {
-		t.Skip("internal/tables/float64_table.go not yet present (created by internal stage)")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
