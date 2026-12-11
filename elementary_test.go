@@ -3,11 +3,15 @@
 package decimal
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
-	"math/rand/v2"
 	"sync"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/ball"
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // The independent evaluation oracle. It shares no code
@@ -385,199 +389,421 @@ func TestOracleSelfChecks(t *testing.T) {
 	check("log10 2", lo, hi, "+30102999566398119521E-20")
 }
 
-// TestLogConstantTables certifies the ln 10, ln 2 and π
-// tables: at every table length each directed enclosure contains the
-// oracle's value and agrees with the series fallback's enclosure.
-func TestLogConstantTables(t *testing.T) {
+// TestBallConstantsEncloseOracle certifies core/ball's Pi, Ln2 and Ln10
+// enclosures (both precomputed tables and high-precision AGM/Chudnovsky
+// computations) against the independent oracle.
+func TestBallConstantsEncloseOracle(t *testing.T) {
 	t.Parallel()
-	c10lo, c10hi := oracleLnTen(4000)
-	c2lo, c2hi := oracleLnMantissa(big.NewRat(2, 1), 4000)
-	pilo, pihi := trigOraclePi(4000)
-	ev := newEvaluator(Budget{})
-	size := 3*(evalConstantLimbs+8) + 64
-	st := evalStage{ar: ev.arena(uint64(size * 40)), L: evalConstantLimbs, size: size}
-	for L := 1; L < evalConstantLimbs; L++ {
-		for _, up := range []bool{false, true} {
-			mark := st.scope()
-			for _, tc := range []struct {
-				name   string
-				got    evalNum
-				lo, hi *big.Rat
-			}{
-				{"ln10", ev.ln10(&st, st.buf(&ev), L, up), c10lo, c10hi},
-				{"ln2", ev.ln2(&st, st.buf(&ev), L, up), c2lo, c2hi},
-				{"pi", ev.pi(&st, st.buf(&ev), L, up), pilo, pihi},
-			} {
-				g := enclosureRat(tc.got)
-				if up && g.Cmp(tc.hi) < 0 || !up && g.Cmp(tc.lo) > 0 {
-					t.Fatalf("%s L=%d up=%v excludes the oracle value", tc.name, L, up)
+	c10lo, c10hi := oracleLnTen(4400)
+	c2lo, c2hi := oracleLnMantissa(big.NewRat(2, 1), 4400)
+	pilo, pihi := trigOraclePi(4400)
+	ballToRatBounds := func(b ball.Ball) (lo, hi *big.Rat) {
+		midInt := new(big.Int)
+		for i := len(b.Mid) - 1; i >= 0; i-- {
+			midInt.Lsh(midInt, 64).Or(midInt, new(big.Int).SetUint64(b.Mid[i]))
+		}
+		if b.Negative {
+			midInt.Neg(midInt)
+		}
+		scale := func(v *big.Int, e int64) *big.Rat {
+			r := new(big.Rat).SetInt(v)
+			if e >= 0 {
+				return r.Mul(r, new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(e))))
+			}
+			return r.Quo(r, new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(-e))))
+		}
+		mid := scale(midInt, b.Exp)
+		rad := scale(new(big.Int).SetUint64(uint64(b.RadMant)), b.RadExp)
+		return new(big.Rat).Sub(mid, rad), new(big.Rat).Add(mid, rad)
+	}
+	ws := ball.NewWorkspace(0)
+	for _, precBits := range []int{128, 256, 1024, 4200} {
+		ws.Reset()
+		for _, tc := range []struct {
+			name   string
+			got    ball.Ball
+			lo, hi *big.Rat
+		}{
+			{"ln10", ball.Ln10(ws, precBits), c10lo, c10hi},
+			{"ln2", ball.Ln2(ws, precBits), c2lo, c2hi},
+			{"pi", ball.Pi(ws, precBits), pilo, pihi},
+		} {
+			glo, ghi := ballToRatBounds(tc.got)
+			if glo.Cmp(tc.lo) > 0 || ghi.Cmp(tc.hi) < 0 {
+				t.Fatalf("%s precBits=%d excludes the oracle value", tc.name, precBits)
+			}
+		}
+	}
+}
+
+// TestEvaluationRefinesAmbiguousStages checks that TMD boundary inputs refine
+// without a hidden cap: e^x within 10^-60 of 2.5 (and 2.5E-398 subnormal under
+// Decimal64) must certify in the exact direction proved by the oracle.
+func TestEvaluationRefinesAmbiguousStages(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		x    string
+		want string
+		c    Conditions
+	}{
+		{"-915.5125762797560271739770717526089435537882912543433819934725367031", "3E-398", Subnormal | Underflow | Inexact | Rounded | Increased},
+		{"-915.5125762797560271739770717526089435537882912543433819934725367032", "2E-398", Subnormal | Underflow | Inexact | Rounded | Decreased},
+	} {
+		x, _ := Parse(tc.x)
+		got, c, err := Decimal64().WithBudget(Budget{MaxWork: 1 << 26}).Exp(x)
+		if err != nil || got.String() != tc.want || c != tc.c {
+			t.Fatalf("exp(%s) = %s %v %v, want %s %v", tc.x, got, c, err, tc.want, tc.c)
+		}
+	}
+	for _, tc := range []struct {
+		x    string
+		want string
+	}{
+		{"0.916290731874155065183527211768011071450101219908262467791967881981", "3"},
+		{"0.916290731874155065183527211768011071450101219908262467791967881980", "2"},
+	} {
+		x, _ := Parse(tc.x)
+		got, c, err := mustContext(t, 1, TiesToEven).Exp(x)
+		if err != nil || got.String() != tc.want || c&Inexact == 0 {
+			t.Fatalf("exp(%s) = %s %v %v, want %s", tc.x, got, c, err, tc.want)
+		}
+	}
+}
+
+// TestEvaluationBudgetBoundsWholeCall checks the bounded attempt:
+// with finite units W every call either succeeds or refuses with
+// *Error, and its cumulative allocation stays within BoundEvaluation(W).HeapBytes.
+func TestEvaluationBudgetBoundsWholeCall(t *testing.T) {
+	two, _ := Parse("2")
+	half, _ := Parse("0.5")
+	tie, _ := Parse("5.0625")
+	near, _ := Parse("1.000000000000000000000000000001")
+	refined, _ := Parse("0.916290731874155065183527211768011071450101219908262467791967881981")
+	calls := []struct {
+		name string
+		run  func(Budget) (Decimal, error)
+	}{
+		{"Exp p16", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 16, TiesToEven).WithBudget(b).Exp(New(15, -1))
+			return r, err
+		}},
+		{"Exp p120", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 120, TowardZero).WithBudget(b).Exp(New(-37, -1))
+			return r, err
+		}},
+		{"Exp 0", func(b Budget) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(b)).Exp(Zero())
+			return res, resErr
+		}},
+		{"Ln near one", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 30, TiesToEven).WithBudget(b).Ln(near)
+			return r, err
+		}},
+		{"Log10", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 25, AwayFromZero).WithBudget(b).Log10(New(3, 0))
+			return r, err
+		}},
+		{"Log10 exact", func(b Budget) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(b)).Log10(New(1, 40))
+			return res, resErr
+		}},
+		{"Pow irrational", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 20, TiesToEven).WithBudget(b).PowDecimal(two, half)
+			return r, err
+		}},
+		{"Pow tie", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 2, TiesToEven).WithBudget(b).PowDecimal(tie, half)
+			return r, err
+		}},
+		{"Pow exact bare", func(b Budget) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(b)).PowDecimal(tie, half)
+			return res, resErr
+		}},
+		{"Pow int32", func(b Budget) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(b)).PowDecimal(New(123, -2), New(7, 0))
+			return res, resErr
+		}},
+		{"Exp refined", func(b Budget) (Decimal, error) {
+			r, _, err := mustContext(t, 1, TiesToEven).WithBudget(b).Exp(refined)
+			return r, err
+		}},
+	}
+	for _, call := range calls {
+		minimal := uint64(1)
+		for hi := uint64(1); ; hi *= 2 {
+			if _, err := call.run(Budget{MaxWork: hi}); err == nil {
+				lo := hi / 2
+				for lo+1 < hi {
+					mid := lo + (hi-lo)/2
+					if _, err := call.run(Budget{MaxWork: mid}); err == nil {
+						hi = mid
+					} else {
+						lo = mid
+					}
 				}
+				minimal = hi
+				break
 			}
-			st.restore(mark)
+			if hi > 1<<28 {
+				t.Fatalf("%s: no finite budget succeeds", call.name)
+			}
 		}
-	}
-	// The series fallback beyond the table encloses the same constants.
-	lo := ev.ln10(&st, st.buf(&ev), evalConstantLimbs+2, false)
-	hi := ev.ln10(&st, st.buf(&ev), evalConstantLimbs+2, true)
-	if !ev.ok() || enclosureRat(lo).Cmp(c10lo) > 0 || enclosureRat(hi).Cmp(c10hi) < 0 {
-		t.Fatalf("ln10 series excludes the oracle value: %+v", ev.status)
-	}
-	lo = ev.pi(&st, st.buf(&ev), evalConstantLimbs+2, false)
-	hi = ev.pi(&st, st.buf(&ev), evalConstantLimbs+2, true)
-	if !ev.ok() || enclosureRat(lo).Cmp(pilo) > 0 || enclosureRat(hi).Cmp(pihi) < 0 {
-		t.Fatalf("Machin π excludes the oracle value: %+v", ev.status)
+		for _, w := range []uint64{minimal, minimal - 1, minimal / 2, minimal / 7, 1} {
+			if w == 0 {
+				continue
+			}
+			bound, err := cost.BoundEvaluation(Budget{MaxWork: w})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got error
+			used := coldAllocatedWithin(func() { _, got = call.run(Budget{MaxWork: w}) }, bound.HeapBytes)
+			if used > bound.HeapBytes {
+				t.Fatalf("%s W=%d: allocated %d > bound %d", call.name, w, used, bound.HeapBytes)
+			}
+			var limit *Error
+			if w < minimal && (!errors.As(got, &limit) || limit.Resource == 0 || limit.Resource != AxisWork || limit.Limit != w || !errors.Is(got, ErrInsufficientStorage)) {
+				t.Fatalf("%s W=%d: %v, want a unit refusal", call.name, w, got)
+			}
+			if w == minimal && got != nil {
+				t.Fatalf("%s W=%d: %v", call.name, w, got)
+			}
+		}
 	}
 }
 
-// TestSeriesKernelsEncloseOracle checks the directed series kernels at one
-// and two limbs, where an omitted analytic tail or a reversed direction is
-// a visible fraction of the last place: expPositive, expDirected and
-// atanhDirected must enclose the oracle's exp and atanh from the requested
-// side.
-func TestSeriesKernelsEncloseOracle(t *testing.T) {
+// TestEvaluationDigitCapRefusal checks the result digit axis: the cap
+// counts stored digits and refuses with its own resource identity.
+func TestEvaluationDigitCapRefusal(t *testing.T) {
 	t.Parallel()
-	rng := rand.New(rand.NewPCG(66, 7))
-	ev := newEvaluator(Budget{})
-	size := 64
-	st := evalStage{ar: ev.arena(uint64(size * 64)), L: 2, size: size}
-	for i := range 3000 {
-		L := 1 + i%2
-		// a = n/10^k in (0, 1.2] and z in (−0.52, 0.52) with a few digits.
-		k := 1 + rng.IntN(12)
-		n := 1 + rng.Int64N(int64(12*evalPowers[min(k, 8)]/10))
-		a := New(n, -int32(k))
-		if a.Compare(New(12, -1)) > 0 {
-			continue
+	ctx := mustContext(t, 20, TiesToEven)
+	for _, run := range []func(Budget) error{
+		func(b Budget) error { _, _, err := ctx.WithBudget(b).Exp(New(2, 0)); return err },
+		func(b Budget) error { _, _, err := ctx.WithBudget(b).Ln(New(2, 0)); return err },
+		func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Log10(New(1, 25)); return err },
+		func(b Budget) error {
+			_, _, err := (Context{}.WithBudget(b)).PowDecimal(New(4, 0), New(25, 0))
+			return err
+		},
+		func(b Budget) error {
+			_, _, err := (Context{}.WithBudget(b)).PowDecimal(New(4, 0), New(10000000000005, -1))
+			return err
+		},
+	} {
+		var limit *Error
+		if err := run(Budget{MaxDigits: 1}); !errors.As(err, &limit) || limit.Resource == 0 || limit.Resource != AxisDigits || limit.Limit != 1 {
+			t.Fatalf("digit cap: %v", err)
 		}
-		av := coefficientViewOf(a)
-		ad, _ := arithmeticDigits(&av)
-		mark := st.scope()
-		ab := st.buf(&ev)
-		x := ev.load(ab, &av, ad, int64(a.exponent()), rng.IntN(2) == 0, 8, false)
-		xr := enclosureRat(x)
-		elo, ehi := oracleExp(xr, 200)
-		lo := ev.expDirected(&st, st.buf(&ev), x, L, false)
-		hi := ev.expDirected(&st, st.buf(&ev), x, L, true)
-		if enclosureRat(lo).Cmp(elo) > 0 || enclosureRat(hi).Cmp(ehi) < 0 {
-			t.Fatalf("exp(%s) at L=%d: [%s, %s] excludes the oracle", xr.FloatString(20), L, enclosureRat(lo).FloatString(20), enclosureRat(hi).FloatString(20))
+		err := run(Budget{MaxDigits: 1 << 20})
+		if err != nil && !errors.Is(err, ErrInexact) && !(errors.As(err, &limit) && limit.Limit == 1<<20) {
+			t.Fatalf("admitted cap: %v", err)
 		}
-		if a.Compare(New(52, -2)) < 0 {
-			// atanh z = ln((1+z)/(1−z))/2 from the oracle's logarithm.
-			one := big.NewRat(1, 1)
-			m := new(big.Rat).Quo(new(big.Rat).Add(one, new(big.Rat).Abs(xr)), new(big.Rat).Sub(one, new(big.Rat).Abs(xr)))
-			llo, lhi := oracleLnMantissa(m, 200)
-			alo, ahi := new(big.Rat).Quo(llo, big.NewRat(2, 1)), new(big.Rat).Quo(lhi, big.NewRat(2, 1))
-			if x.neg {
-				alo, ahi = ahi.Neg(ahi), alo.Neg(alo)
-			}
-			lo := ev.atanhDirected(&st, st.buf(&ev), x, L, false)
-			hi := ev.atanhDirected(&st, st.buf(&ev), x, L, true)
-			if enclosureRat(lo).Cmp(alo) > 0 || enclosureRat(hi).Cmp(ahi) < 0 {
-				t.Fatalf("atanh(%s) at L=%d: [%s, %s] excludes the oracle", xr.FloatString(20), L, enclosureRat(lo).FloatString(20), enclosureRat(hi).FloatString(20))
-			}
-		}
-		st.restore(mark)
-	}
-	if !ev.ok() {
-		t.Fatalf("status %+v", ev.status)
 	}
 }
 
-// TestExpSeriesEnclosesTailCriticalArguments checks certification at the Taylor
-// kernel. For
-// u = ⌊√(2·10^(9(L−1)))⌋·10^(−9(L−1)) no halving applies, 1 + u and u²/2
-// are exact at L limbs and u²/2 lies just below one unit 10^(−9(L−1)) of
-// the sum, so the loop stops there and rounds the sum up by that unit; the
-// tail u³/6 + … alone decides whether exp(u) lies above it. expPositive
-// must enclose exp(u) from both sides. At L = 7 and 13 the upper bound lies
-// within one unit of exp(u), so a bound without the tail excludes it.
-func TestExpSeriesEnclosesTailCriticalArguments(t *testing.T) {
+// TestEvaluationFailureIdentities checks physical versus quota refusal.
+func TestEvaluationFailureIdentities(t *testing.T) {
 	t.Parallel()
 	ev := newEvaluator(Budget{})
-	size := 64
-	st := evalStage{ar: ev.arena(uint64(size * 16)), L: 16, size: size}
-	critical := 0
-	for L := 2; L <= 16; L++ {
-		E := int64(L - 1)
-		m := new(big.Int).Sqrt(new(big.Int).Mul(big.NewInt(2), enclosurePow10(E)))
-		mark := st.scope()
-		u := enclosureNum(st.buf(&ev), m, -E)
-		lo, hi := oracleExp(enclosureRat(u), uint(64*L+128))
-		gl := ev.expPositive(&st, st.buf(&ev), u, L, false)
-		gh := ev.expPositive(&st, st.buf(&ev), u, L, true)
-		if !ev.ok() || enclosureRat(gl).Cmp(lo) > 0 || enclosureRat(gh).Cmp(hi) < 0 {
-			t.Fatalf("exp(%s·10^-%d) at L=%d: [%s, %s] excludes the oracle (%+v)", m, 9*E, L, enclosureRat(gl).FloatString(9*L), enclosureRat(gh).FloatString(9*L), ev.status)
-		}
-		if new(big.Rat).Sub(enclosureRat(gh), enclosureUnit(gh, L)).Cmp(lo) < 0 {
-			critical++
-		}
-		st.restore(mark)
+	_ = ev.arena(math.MaxUint64 / 4)
+	_, _, err := ev.failure("Context.Exp")
+	var op *Error
+	if !errors.As(err, &op) || op.Resource != 0 || !errors.Is(err, ErrInsufficientStorage) || op.Op != "Context.Exp" {
+		t.Fatalf("physical refusal: %v", err)
 	}
-	if critical < 2 {
-		t.Fatalf("%d tail-critical arguments, want the L = 7 and 13 witnesses", critical)
+	var limit *Error
+	for i, s := range []string{"Exp", "Ln", "Log10", "PowDecimal"} {
+		var err error
+		b := Budget{MaxWork: 1}
+		switch i {
+		case 0:
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Exp(New(2, 0))
+		case 1:
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Ln(New(2, 0))
+		case 2:
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).Log10(New(2, 0))
+		default:
+			_, _, err = mustContext(t, 9, TiesToEven).WithBudget(b).PowDecimal(New(2, 0), New(5, -1))
+		}
+		if !errors.As(err, &limit) || limit.Resource == 0 || limit.Op != fmt.Sprintf("Context.%s", s) {
+			t.Fatalf("%s: %v", s, err)
+		}
 	}
 }
 
-// oracleAtanhSeries encloses atanh z for a rational 0 < z ≤ 1/2 by eight
-// exact terms and the geometric remainder z^17/(17·(1 − z²)).
-func oracleAtanhSeries(z *big.Rat) (lo, hi *big.Rat) {
-	lo = new(big.Rat)
-	p, z2 := new(big.Rat).Set(z), new(big.Rat).Mul(z, z)
-	for k := range int64(8) {
-		lo.Add(lo, new(big.Rat).Quo(p, big.NewRat(2*k+1, 1)))
-		p.Mul(p, z2)
+// TestEvaluationFinalizationOrder checks the evaluation domain and finalization order.
+func TestEvaluationFinalizationOrder(t *testing.T) {
+	tiny := Budget{MaxWork: 1}
+	half, _ := Parse("0.5")
+	ctx := mustContext(t, 9, TiesToEven)
+	if _, _, err := ctx.WithBudget(tiny).Ln(New(-1, 0)); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("Ln(-1): %v", err)
 	}
-	rest := new(big.Rat).Quo(p, new(big.Rat).Mul(big.NewRat(17, 1), new(big.Rat).Sub(big.NewRat(1, 1), z2)))
-	return lo, new(big.Rat).Add(lo, rest)
+	if _, _, err := ctx.WithBudget(tiny).PowDecimal(Zero(), half.Neg()); !errors.Is(err, ErrDivisionByZero) {
+		t.Fatalf("0^-0.5: %v", err)
+	}
+	var limit *Error
+	if _, _, err := ctx.WithBudget(tiny).PowDecimal(New(-4, 0), half); !errors.As(err, &limit) || limit.Resource == 0 {
+		t.Fatalf("(-4)^0.5 at W=1: %v", err)
+	}
+	if _, _, err := ctx.WithBudget(Budget{MaxWork: 1 << 20}).PowDecimal(New(-4, 0), half); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("(-4)^0.5: %v", err)
+	}
+	exact := mustContext(t, 9, Exact)
+	if _, _, err := exact.WithBudget(tiny).Exp(New(2, 0)); !errors.Is(err, ErrInexact) {
+		t.Fatalf("Exp(2) Exact: %v", err)
+	}
+	trap, err := ctx.WithTraps(Inexact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := uint64(1 << 20)
+	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
+	var got Decimal
+	var c Conditions
+	used := coldAllocatedWithin(func() { got, c, err = trap.WithBudget(Budget{MaxWork: w}).Ln(New(2, 0)) }, bound.HeapBytes)
+	var ce *Error
+	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || got.String() != "0.693147181" || c != Rounded|Increased || used > bound.HeapBytes {
+		t.Fatalf("trapped Ln(2): %s %v %v, %d > %d", got, c, err, used, bound.HeapBytes)
+	}
 }
 
-// TestAtanhSeriesEnclosesTailCriticalArguments checks certification at the
-// guard-limb atanh sum. On the grid
-// u = 10^(9(T−W)) of a sum whose top limb lies below 10^(9T), z = m·u with
-// m the largest integer such that z³/3 ≤ K·u, for the few K at which z⁵/5
-// approaches u: z + z³/3 rounds up to z + K·u with almost no slack, z⁵/5
-// lies below u, and the loop stops there with the sum z + (K+1)·u. The
-// omitted z⁷/7 + … then decides the bound, and at (L, T) = (12, −2) and
-// (14, −3) it carries atanh z past that sum. atanhSeries and atanhDirected
-// must enclose atanh z from both sides.
-func TestAtanhSeriesEnclosesTailCriticalArguments(t *testing.T) {
+// TestEvaluationEasyExactAtHugePrecision checks exact results at precision 2^32-1.
+func TestEvaluationEasyExactAtHugePrecision(t *testing.T) {
+	ctx := mustContext(t, math.MaxUint32, TiesToEven)
+	half, _ := Parse("0.5")
+	for _, tc := range []struct {
+		name string
+		run  func() (Decimal, Conditions, error)
+		want string
+	}{
+		{"Exp(0)", func() (Decimal, Conditions, error) { return ctx.Exp(Zero()) }, "1"},
+		{"Ln(1)", func() (Decimal, Conditions, error) { return ctx.Ln(One()) }, "0"},
+		{"Log10(1E+5)", func() (Decimal, Conditions, error) { return ctx.Log10(New(1, 5)) }, "5"},
+		{"4^0.5", func() (Decimal, Conditions, error) { return ctx.PowDecimal(New(4, 0), half) }, "2"},
+		{"1^1E+300", func() (Decimal, Conditions, error) { return ctx.PowDecimal(One(), New(1, 300)) }, "1"},
+	} {
+		var got Decimal
+		var c Conditions
+		var err error
+		used := coldAllocatedWithin(func() { got, c, err = tc.run() }, 4096)
+		if err != nil || got.String() != tc.want || c != 0 || used > 4096 {
+			t.Fatalf("%s: %s %v %v after %d bytes", tc.name, got, c, err, used)
+		}
+	}
+}
+
+// TestEvaluationLongScanExhaustsUnits checks that scanning a near-1 operand
+// charges its digit scan and settles accurately without giant precision.
+func TestEvaluationLongScanExhaustsUnits(t *testing.T) {
+	x, err := Parse("1." + fmt.Sprintf("%0100000d", 0) + "123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := mustContext(t, 5, TiesToEven)
+	w := uint64(20000)
+	bound, _ := cost.BoundEvaluation(Budget{MaxWork: w})
+	var limit *Error
+	used := coldAllocatedWithin(func() { _, _, err = ctx.WithBudget(Budget{MaxWork: w}).Ln(x) }, bound.HeapBytes)
+	if !errors.As(err, &limit) || limit.Resource == 0 || used > bound.HeapBytes {
+		t.Fatalf("long scan: %v after %d > %d bytes", err, used, bound.HeapBytes)
+	}
+	got, c, err := ctx.Ln(x)
+	if err != nil || got.String() != "1.2346E-100001" || c != Inexact|Rounded|Increased {
+		t.Fatalf("Ln(1+1.23456789E-100001) = %s %v %v", got, c, err)
+	}
+}
+
+// TestEvaluationScanIsCharged checks that exact Log10(10^100000) charges its scan.
+func TestEvaluationScanIsCharged(t *testing.T) {
 	t.Parallel()
-	ev := newEvaluator(Budget{})
-	size := 64
-	st := evalStage{ar: ev.arena(uint64(size * 32)), L: 15, size: size}
-	critical := 0
-	for _, c := range []struct{ L, T int64 }{{12, -2}, {14, -3}} {
-		W := c.L + 1
-		inv := enclosurePow10(W - c.T) // 1/u
-		inv2, inv4 := new(big.Int).Mul(inv, inv), new(big.Int).Exp(inv, big.NewInt(4), nil)
-		// z0 = m0·u with z0⁵/5 ≤ u, and K0 = ⌊z0³/(3u)⌋.
-		m0 := enclosureRoot(new(big.Int).Mul(big.NewInt(5), inv4), 5)
-		K0 := new(big.Int).Quo(new(big.Int).Exp(m0, big.NewInt(3), nil), new(big.Int).Mul(big.NewInt(3), inv2))
-		for dk := int64(-2); dk <= 2; dk++ {
-			K := new(big.Int).Add(K0, big.NewInt(dk))
-			m := enclosureRoot(new(big.Int).Mul(new(big.Int).Mul(big.NewInt(3), K), inv2), 3)
-			mark := st.scope()
-			z := enclosureNum(st.buf(&ev), m, c.T-W)
-			if z.top() != c.T {
-				t.Fatalf("construction: z = %s·10^%d has top %d, want %d", m, 9*(c.T-W), z.top(), c.T)
+	x, err := Parse("1" + fmt.Sprintf("%0100000d", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var limit *Error
+	if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 90000})).Log10(x); !errors.As(err, &limit) || limit.Resource == 0 {
+		t.Fatalf("scan below quota: %v", err)
+	}
+	got, _, err := (Context{}.WithBudget(Budget{MaxWork: 200000})).Log10(x)
+	if err != nil || got.String() != "100000" {
+		t.Fatalf("Log10(1E+100000) = %s %v", got, err)
+	}
+}
+
+// TestTranscendentalTier1ZeroAllocs verifies that all 17 transcendental
+// operations run with 0 heap allocations at both p=16 (Ball128) and p=34 (Ball256).
+func TestTranscendentalTier1ZeroAllocs(t *testing.T) {
+	x := MustParse("1.234567890123456")
+	u := MustParse("0.543210987654321")
+	y := MustParse("2.345678901234567")
+	for _, tc := range []struct {
+		name string
+		ctx  Context
+	}{
+		{"p16", Decimal64()},
+		{"p34", Decimal128()},
+	} {
+		ctx := tc.ctx
+		ops := []struct {
+			name string
+			fn   func() error
+		}{
+			{"Exp", func() error { _, _, err := ctx.Exp(x); return err }},
+			{"Ln", func() error { _, _, err := ctx.Ln(y); return err }},
+			{"Log10", func() error { _, _, err := ctx.Log10(y); return err }},
+			{"Sin", func() error { _, _, err := ctx.Sin(x); return err }},
+			{"Cos", func() error { _, _, err := ctx.Cos(x); return err }},
+			{"Tan", func() error { _, _, err := ctx.Tan(x); return err }},
+			{"Asin", func() error { _, _, err := ctx.Asin(u); return err }},
+			{"Acos", func() error { _, _, err := ctx.Acos(u); return err }},
+			{"Atan", func() error { _, _, err := ctx.Atan(x); return err }},
+			{"Atan2", func() error { _, _, err := ctx.Atan2(x, y); return err }},
+			{"Sinh", func() error { _, _, err := ctx.Sinh(x); return err }},
+			{"Cosh", func() error { _, _, err := ctx.Cosh(x); return err }},
+			{"Tanh", func() error { _, _, err := ctx.Tanh(x); return err }},
+			{"Asinh", func() error { _, _, err := ctx.Asinh(x); return err }},
+			{"Acosh", func() error { _, _, err := ctx.Acosh(y); return err }},
+			{"Atanh", func() error { _, _, err := ctx.Atanh(u); return err }},
+			{"PowDecimal", func() error { _, _, err := ctx.PowDecimal(y, x); return err }},
+		}
+		for _, op := range ops {
+			allocs := testing.AllocsPerRun(50, func() {
+				if err := op.fn(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Errorf("%s/%s allocated %g times, want 0", op.name, tc.name, allocs)
 			}
-			lo, hi := oracleAtanhSeries(enclosureRat(z))
-			sl := ev.atanhSeries(&st, z, int(W), false)
-			sh := ev.atanhSeries(&st, z, int(W), true)
-			dl := ev.atanhDirected(&st, st.buf(&ev), z, int(c.L), false)
-			dh := ev.atanhDirected(&st, st.buf(&ev), z, int(c.L), true)
-			if !ev.ok() || enclosureRat(sl).Cmp(lo) > 0 || enclosureRat(sh).Cmp(hi) < 0 || enclosureRat(dl).Cmp(lo) > 0 || enclosureRat(dh).Cmp(hi) < 0 {
-				t.Fatalf("atanh(%s·10^%d) at L=%d excludes the oracle: W sum [%s, %s], L bound [%s, %s] (%+v)", m, 9*(c.T-W), c.L,
-					enclosureRat(sl).FloatString(int(9*(W-c.T))), enclosureRat(sh).FloatString(int(9*(W-c.T))),
-					enclosureRat(dl).FloatString(int(9*(W-c.T))), enclosureRat(dh).FloatString(int(9*(W-c.T))), ev.status)
-			}
-			if new(big.Rat).Sub(enclosureRat(sh), enclosureUnit(sh, int(W))).Cmp(lo) < 0 {
-				critical++
-			}
-			st.restore(mark)
 		}
 	}
-	if critical < 2 {
-		t.Fatalf("%d tail-critical arguments, want the (12, −2) and (14, −3) witnesses", critical)
+}
+
+// TestSessionTranscendentalReuse verifies that Session reuses its internal
+// ball.Workspace across repeated high-precision calls.
+func TestSessionTranscendentalReuse(t *testing.T) {
+	ctx := mustContext(t, 100, TiesToEven)
+	s := ctx.NewSession()
+	x := MustParse("1.23456789")
+	// Warm up workspace capacity.
+	_ = s.Exp(x)
+	_ = s.Atan(x)
+	if s.Err() != nil {
+		t.Fatal(s.Err())
+	}
+	wantHolders := 1.0
+	if slowHolderBytes != 0 {
+		wantHolders = 2.0
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		s.Reset()
+		_ = s.Exp(x)
+		if s.Err() != nil {
+			t.Fatal(s.Err())
+		}
+	})
+	if allocs > wantHolders {
+		t.Fatalf("Session.Exp p=100 allocated %g times after warmup, want <= %g (published holder only)", allocs, wantHolders)
 	}
 }

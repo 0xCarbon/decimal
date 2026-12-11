@@ -12,12 +12,14 @@ import (
 	"github.com/0xCarbon/decimal/core/limbs"
 )
 
+const radixStackWords = 64 // stack cap in core/limbs/radix.go
+
 func fromWords64HeapBytes(t *costTally, nWords64 uint64) uint64 {
 	if nWords64 <= 32 || nWords64 > math.MaxInt/8 {
 		return 0
 	}
 	var heap uint64
-	if nWords64 > limbsStackScratch {
+	if nWords64 > radixStackWords {
 		heap = allocBound(t, t.mul(8, nWords64))
 	}
 	arena := uint64(limbs.FromWords64ArenaLimbs(int(nWords64)))
@@ -33,7 +35,7 @@ func toWords64HeapBytes(t *costTally, nLimbs uint64) uint64 {
 	}
 	var heap uint64
 	nWords64 := uint64(limbs.LimbsToWords64Len(int(nLimbs)))
-	if nWords64 > limbsStackScratch {
+	if nWords64 > radixStackWords {
 		heap = allocBound(t, t.mul(8, nWords64))
 	}
 	arena := uint64(limbs.ToWords64ArenaLimbs(int(nLimbs)))

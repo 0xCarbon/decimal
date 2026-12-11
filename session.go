@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 
+	"github.com/0xCarbon/decimal/core/ball"
 	"github.com/0xCarbon/decimal/core/limbs"
 )
 
@@ -23,9 +24,10 @@ type Session struct {
 	conditions Conditions
 	err        error
 
-	// Reusable scratch slices prepared for arena/limb buffer reuse in Waves 4–5.
+	// Reusable scratch buffers and Tier-2 ball workspace across calls.
 	limbScratch []uint32
 	wideScratch []uint64
+	ballWS      ball.Workspace
 }
 
 // NewSession creates a goroutine-local evaluation Session bound to c.
@@ -57,6 +59,7 @@ func (s *Session) Reset() {
 	s.err = nil
 	s.limbScratch = s.limbScratch[:0]
 	s.wideScratch = s.wideScratch[:0]
+	s.ballWS.Reset()
 }
 
 // ClearConditions clears the sticky Conditions without clearing any latched error.
@@ -259,7 +262,7 @@ func (s *Session) PowDecimal(x, y Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.PowDecimal(x, y))
+	return s.record(x.powDecimal(y, s.ctx, &s.ballWS, "Context.PowDecimal"))
 }
 
 // Exp returns e^x under the session's Context.
@@ -267,7 +270,7 @@ func (s *Session) Exp(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Exp(x))
+	return s.record(x.exp(s.ctx, &s.ballWS, "Context.Exp"))
 }
 
 // Ln returns the natural logarithm of x under the session's Context.
@@ -275,7 +278,7 @@ func (s *Session) Ln(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Ln(x))
+	return s.record(x.ln(s.ctx, &s.ballWS, false, "Context.Ln"))
 }
 
 // Log10 returns the base-10 logarithm of x under the session's Context.
@@ -283,7 +286,7 @@ func (s *Session) Log10(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Log10(x))
+	return s.record(x.ln(s.ctx, &s.ballWS, true, "Context.Log10"))
 }
 
 // Sin returns sin(x) (in radians) under the session's Context.
@@ -291,7 +294,7 @@ func (s *Session) Sin(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Sin(x))
+	return s.record(x.sin(s.ctx, &s.ballWS, "Context.Sin"))
 }
 
 // Cos returns cos(x) (in radians) under the session's Context.
@@ -299,7 +302,7 @@ func (s *Session) Cos(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Cos(x))
+	return s.record(x.cos(s.ctx, &s.ballWS, "Context.Cos"))
 }
 
 // Tan returns tan(x) (in radians) under the session's Context.
@@ -307,7 +310,7 @@ func (s *Session) Tan(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Tan(x))
+	return s.record(x.tan(s.ctx, &s.ballWS, "Context.Tan"))
 }
 
 // Asin returns arcsin(x) under the session's Context.
@@ -315,7 +318,7 @@ func (s *Session) Asin(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Asin(x))
+	return s.record(x.asin(s.ctx, &s.ballWS, "Context.Asin"))
 }
 
 // Acos returns arccos(x) under the session's Context.
@@ -323,7 +326,7 @@ func (s *Session) Acos(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Acos(x))
+	return s.record(x.acos(s.ctx, &s.ballWS, "Context.Acos"))
 }
 
 // Atan returns arctan(x) under the session's Context.
@@ -331,7 +334,7 @@ func (s *Session) Atan(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Atan(x))
+	return s.record(x.atan(s.ctx, &s.ballWS, "Context.Atan"))
 }
 
 // Atan2 returns atan2(y, x) under the session's Context.
@@ -339,7 +342,7 @@ func (s *Session) Atan2(y, x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Atan2(y, x))
+	return s.record(y.atan2(x, s.ctx, &s.ballWS, "Context.Atan2"))
 }
 
 // Sinh returns sinh(x) under the session's Context.
@@ -347,7 +350,7 @@ func (s *Session) Sinh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Sinh(x))
+	return s.record(x.sinh(s.ctx, &s.ballWS, "Context.Sinh"))
 }
 
 // Cosh returns cosh(x) under the session's Context.
@@ -355,7 +358,7 @@ func (s *Session) Cosh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Cosh(x))
+	return s.record(x.cosh(s.ctx, &s.ballWS, "Context.Cosh"))
 }
 
 // Tanh returns tanh(x) under the session's Context.
@@ -363,7 +366,7 @@ func (s *Session) Tanh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Tanh(x))
+	return s.record(x.tanh(s.ctx, &s.ballWS, "Context.Tanh"))
 }
 
 // Asinh returns asinh(x) under the session's Context.
@@ -371,7 +374,7 @@ func (s *Session) Asinh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Asinh(x))
+	return s.record(x.asinh(s.ctx, &s.ballWS, "Context.Asinh"))
 }
 
 // Acosh returns acosh(x) under the session's Context.
@@ -379,7 +382,7 @@ func (s *Session) Acosh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Acosh(x))
+	return s.record(x.acosh(s.ctx, &s.ballWS, "Context.Acosh"))
 }
 
 // Atanh returns atanh(x) under the session's Context.
@@ -387,7 +390,7 @@ func (s *Session) Atanh(x Decimal) Decimal {
 	if s.err != nil {
 		return Decimal{}
 	}
-	return s.record(s.ctx.Atanh(x))
+	return s.record(x.atanh(s.ctx, &s.ballWS, "Context.Atanh"))
 }
 
 // FromRat converts r under the session's Context.

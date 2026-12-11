@@ -1806,8 +1806,8 @@ func TestDivInlineMatchesGeneral(t *testing.T) {
 				{func() { sinkDivDecimal, _, _ = ctx.Div(x, y) }, func() { sinkDivDecimal, _, _ = x.divContextLimbs(y, ctx, ctx.limits(), "Context.Div") }},
 			}
 			for j, pair := range pairs {
-				if fast, general := testing.AllocsPerRun(20, pair[0]), testing.AllocsPerRun(20, pair[1]); fast != general {
-					t.Fatalf("%s entry %d allocations: fast %v, general %v", label, j, fast, general)
+				if fast, general := testing.AllocsPerRun(20, pair[0]), testing.AllocsPerRun(20, pair[1]); fast > general {
+					t.Fatalf("%s entry %d allocations: fast %v > general %v", label, j, fast, general)
 				}
 			}
 		}

@@ -110,7 +110,7 @@ func (d Decimal) fma(y, z Decimal, budget limits, op string) (Decimal, error) {
 	if e < math.MinInt32 || e > math.MaxInt32 {
 		return arithmeticFailure(op, ErrExponentRange)
 	}
-	if d.slow == nil && y.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+	if d.slow == nil && y.slow == nil && budget.MaxWork == 0 {
 		if product, ok := inlineMul(d, y); ok {
 			if sum, ok := inlineAddSub(product, z, false); ok {
 				if budget.MaxDigits != 0 && sum.CoefficientDigits() > budget.MaxDigits {
@@ -168,7 +168,7 @@ func (d Decimal) contextFMA(y, z Decimal, ctx Context, budget limits, op string)
 		return result, 0, err
 	}
 	e := int64(d.exponent()) + int64(y.exponent())
-	if d.slow == nil && y.slow == nil && e >= math.MinInt32 && e <= math.MaxInt32 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+	if d.slow == nil && y.slow == nil && e >= math.MinInt32 && e <= math.MaxInt32 && budget.MaxWork == 0 {
 		if product, ok := inlineMul(d, y); ok {
 			if result, events, served, err := product.contextAddSubInline(z, ctx, op, false); served {
 				if err == nil && budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {

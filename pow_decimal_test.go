@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -351,5 +352,592 @@ func TestPowDecimalMinInt32Cohort(t *testing.T) {
 	}
 	if zero, _, err := ExactContext().PowDecimal(MustParse("0E-1"), MustParse("2147483647")); err != nil || zero.Exponent() != -2147483647 {
 		t.Fatalf("PowDecimal(0E-1, 2147483647) = %v, %v", zero, err)
+	}
+}
+
+// TestPowDecimalHalfAllModesAndCohorts thoroughly checks y = ±0.5 across
+// cohorts (0.5, 0.500, 5E-1, 50E-2, 38-digit trailing-zero cohort, 39-digit
+// slow cohort), exact squares, irrational roots, exact ties, TMD near-ties,
+// guards, traps, extreme exponents, and all 8 rounding modes against the oracle.
+func TestPowDecimalHalfAllModesAndCohorts(t *testing.T) {
+	t.Parallel()
+
+	// 1. All cohorts of +0.5 and -0.5 agree identically.
+	posHalves := []string{
+		"0.5", "0.50", "0.500", "5E-1", "50E-2",
+		"0.50000000000000000000000000000000000000",  // e=-38 (max inline)
+		"0.500000000000000000000000000000000000000", // e=-39 (slow)
+	}
+	negHalves := []string{
+		"-0.5", "-0.50", "-0.500", "-5E-1", "-50E-2",
+		"-0.50000000000000000000000000000000000000",
+		"-0.500000000000000000000000000000000000000",
+	}
+	bases := []string{"4", "4.00", "100", "0.25", "5.0625", "6.25", "2.25", "2", "3.14159265358979", "0.00012345678901234567890123456789"}
+	ctxs := []Context{
+		ExactContext(),
+		mustContext(t, 1, TiesToEven),
+		mustContext(t, 2, TiesAwayFromZero),
+		mustContext(t, 16, TiesToEven),
+		mustContext(t, 34, TowardPositiveInfinity),
+		mustContext(t, 50, TowardNegativeInfinity),
+		mustContext(t, 16, Exact),
+		Decimal64(),
+	}
+	for _, bx := range bases {
+		x := MustParse(bx)
+		for _, ctx := range ctxs {
+			refP, refPC, refPE := ctx.PowDecimal(x, MustParse(posHalves[0]))
+			for _, ys := range posHalves[1:] {
+				got, gc, ge := ctx.PowDecimal(x, MustParse(ys))
+				if (ge == nil) != (refPE == nil) || (ge == nil && (got.String() != refP.String() || gc != refPC)) {
+					t.Fatalf("(%s)^(%s) %v = (%s, %v, %v), want (%s, %v, %v)", bx, ys, ctx, got, gc, ge, refP, refPC, refPE)
+				}
+			}
+			refN, refNC, refNE := ctx.PowDecimal(x, MustParse(negHalves[0]))
+			for _, ys := range negHalves[1:] {
+				got, gc, ge := ctx.PowDecimal(x, MustParse(ys))
+				if (ge == nil) != (refNE == nil) || (ge == nil && (got.String() != refN.String() || gc != refNC)) {
+					t.Fatalf("(%s)^(%s) %v = (%s, %v, %v), want (%s, %v, %v)", bx, ys, ctx, got, gc, ge, refN, refNC, refNE)
+				}
+			}
+		}
+	}
+
+	// 2. Exact cohort check: 100^0.5 at p=1 is 1E+1 with Conditions == 0 (no Rounded).
+	if got, c, err := mustContext(t, 1, TiesToEven).PowDecimal(New(100, 0), MustParse("0.5")); err != nil || got.String() != "1E+1" || c != 0 {
+		t.Fatalf("100^0.5 at p=1 = %s %v %v, want 1E+1 0 nil", got, c, err)
+	}
+	// Extreme exponent corner cases.
+	if got, c, err := ExactContext().PowDecimal(New(10, math.MaxInt32), MustParse("0.5")); err != nil || got.String() != "1E+1073741824" || c != 0 {
+		t.Fatalf("(10E+MaxInt32)^0.5 = %s %v %v", got, c, err)
+	}
+	if got, c, err := ExactContext().PowDecimal(New(1, math.MinInt32), MustParse("0.5")); err != nil || got.String() != "1E-1073741824" || c != 0 {
+		t.Fatalf("(1E-MinInt32)^0.5 = %s %v %v", got, c, err)
+	}
+	if got, c, err := ExactContext().PowDecimal(New(1, math.MinInt32), MustParse("-0.5")); err != nil || got.String() != "1E+1073741824" || c != 0 {
+		t.Fatalf("(1E-MinInt32)^-0.5 = %s %v %v", got, c, err)
+	}
+	// Exact root at huge precision allocates nothing.
+	hugeCtx := mustContext(t, math.MaxUint32, TiesToEven)
+	for _, tc := range []struct{ x, y, want string }{
+		{"4", "0.5", "2"},
+		{"4", "-0.5", "0.5"},
+		{"6.25", "-0.5", "0.4"},
+	} {
+		got, c, err := hugeCtx.PowDecimal(MustParse(tc.x), MustParse(tc.y))
+		if err != nil || got.String() != tc.want || c != 0 {
+			t.Fatalf("%s^%s at MaxUint32 = %s %v %v, want %s", tc.x, tc.y, got, c, err, tc.want)
+		}
+	}
+
+	// 3. Exact ties for y = -0.5 across all 8 rounding modes: 16^-0.5 = 0.25 at p=1.
+	allModes := append(slices.Clone(inexactModes), Exact)
+	for _, tc := range []struct {
+		mode RoundingMode
+		want string
+		c    Conditions
+		err  error
+	}{
+		{TiesToEven, "0.2", Inexact | Rounded | Decreased, nil},
+		{TiesAwayFromZero, "0.3", Inexact | Rounded | Increased, nil},
+		{TiesTowardZero, "0.2", Inexact | Rounded | Decreased, nil},
+		{TowardZero, "0.2", Inexact | Rounded | Decreased, nil},
+		{AwayFromZero, "0.3", Inexact | Rounded | Increased, nil},
+		{TowardPositiveInfinity, "0.3", Inexact | Rounded | Increased, nil},
+		{TowardNegativeInfinity, "0.2", Inexact | Rounded | Decreased, nil},
+		{Exact, "", 0, ErrInexact},
+	} {
+		got, c, err := mustContext(t, 1, tc.mode).PowDecimal(New(16, 0), MustParse("-0.5"))
+		if tc.err != nil {
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("16^-0.5 %v: err=%v, want %v", tc.mode, err, tc.err)
+			}
+			continue
+		}
+		if err != nil || got.String() != tc.want || c != tc.c {
+			t.Fatalf("16^-0.5 %v = %s %v %v, want %s %v", tc.mode, got, c, err, tc.want, tc.c)
+		}
+	}
+
+	// 4. TMD near-ties and near-integers for y = -0.5 verified against math/big oracle in all 8 modes.
+	tmdInputs := []string{
+		"1.77777777",                // just below 16/9 => 1/sqrt(x) just above 0.75
+		"1.77777778",                // just above 16/9 => 1/sqrt(x) just below 0.75
+		"1.77777777777777777777777", // 24 digits, TMD fallback triggers at p=1
+		"1.77777777777777777777778",
+		"4.000000000000000000001", // 1/sqrt(x) just below 0.5
+		"3.999999999999999999999", // 1/sqrt(x) just above 0.5
+		"2", "3", "7", "0.1234567890123456789012345678901234",
+	}
+	negHalf := MustParse("-0.5")
+	posHalf := MustParse("0.5")
+	for _, xs := range tmdInputs {
+		x := MustParse(xs)
+		for _, p := range []uint32{1, 2, 7, 16, 34} {
+			for _, mode := range allModes {
+				ctx := mustContext(t, p, mode)
+				if mode == Exact {
+					if _, _, err := ctx.PowDecimal(x, negHalf); !errors.Is(err, ErrInexact) {
+						t.Fatalf("%s^-0.5 p=%d Exact: err=%v", xs, p, err)
+					}
+					if _, _, err := ctx.PowDecimal(x, posHalf); !errors.Is(err, ErrInexact) {
+						t.Fatalf("%s^0.5 p=%d Exact: err=%v", xs, p, err)
+					}
+					continue
+				}
+				got, c, err := ctx.PowDecimal(x, negHalf)
+				want := oracleDecide(t, func(prec uint) (*big.Rat, *big.Rat) { return oraclePow(x, negHalf, prec) }, int64(p), mode)
+				oracleMatch(t, fmt.Sprintf("%s^-0.5 p=%d %v", xs, p, mode), got, c, err, want)
+
+				gotP, cP, errP := ctx.PowDecimal(x, posHalf)
+				wantP := oracleDecide(t, func(prec uint) (*big.Rat, *big.Rat) { return oraclePow(x, posHalf, prec) }, int64(p), mode)
+				oracleMatch(t, fmt.Sprintf("%s^0.5 p=%d %v", xs, p, mode), gotP, cP, errP, wantP)
+			}
+		}
+	}
+
+	// 5. Guarded subnormal, underflow, overflow, and carry-out overflow for y = ±0.5.
+	gctx := MustNewContext(ContextConfig{
+		Precision: 3,
+		Rounding:  TiesToEven,
+		Guards:    &ExponentGuards{Emin: -5, Emax: 5},
+	})
+	for _, tc := range []struct {
+		x, y string
+		mode RoundingMode
+		want string
+		c    Conditions
+	}{
+		{"2E+20", "-0.5", TiesToEven, "0E-7", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"2E+20", "-0.5", AwayFromZero, "1E-7", Subnormal | Underflow | Inexact | Rounded | Increased},
+		{"2E+14", "-0.5", TiesToEven, "1E-7", Subnormal | Underflow | Inexact | Rounded | Increased},
+		{"2E+14", "-0.5", TowardZero, "0E-7", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"2E-20", "-0.5", TiesToEven, "9.99E+5", Overflow | Inexact | Rounded | Decreased},
+		{"1.0000000001E-12", "-0.5", TiesToEven, "9.99E+5", Overflow | Inexact | Rounded | Decreased},
+		{"2E-20", "0.5", TiesToEven, "0E-7", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"2E+20", "0.5", TiesToEven, "9.99E+5", Overflow | Inexact | Rounded | Decreased},
+	} {
+		ctx := MustNewContext(ContextConfig{
+			Precision: 3,
+			Rounding:  tc.mode,
+			Guards:    &ExponentGuards{Emin: -5, Emax: 5},
+		})
+		got, c, err := ctx.PowDecimal(MustParse(tc.x), MustParse(tc.y))
+		if err != nil || got.String() != tc.want || c != tc.c {
+			t.Fatalf("guarded %s^%s %v = %s %v %v, want %s %v", tc.x, tc.y, tc.mode, got, c, err, tc.want, tc.c)
+		}
+	}
+	_ = gctx
+}
+
+// TestPowDecimalResidueMasksExhaustive proves every modular power-residue
+// bitmask constant in pow_decimal.go is exact against x^k mod m.
+func TestPowDecimalResidueMasksExhaustive(t *testing.T) {
+	t.Parallel()
+	check := func(name string, m, k uint64, got uint64) {
+		var want uint64
+		for x := range m {
+			r := uint64(1)
+			for range k {
+				r = (r * x) % m
+			}
+			want |= 1 << r
+		}
+		if got != want {
+			t.Fatalf("%s (k=%d, mod %d): mask = %#x, want %#x", name, k, m, got, want)
+		}
+	}
+	check("sqMask64", 64, 2, sqMask64)
+	check("sqMask5", 5, 2, sqMask5)
+	check("sqMask9", 9, 2, sqMask9)
+	check("sqMask7", 7, 2, sqMask7)
+	check("sqMask11", 11, 2, sqMask11)
+	check("sqMask13", 13, 2, sqMask13)
+	check("sqMask19", 19, 2, sqMask19)
+	check("sqMask37", 37, 2, sqMask37)
+	check("fifthMask25", 25, 5, fifthMask25)
+	check("fifthMask11", 11, 5, fifthMask11)
+	check("fifthMask31", 31, 5, fifthMask31)
+	check("fifthMask41", 41, 5, fifthMask41)
+	check("fifthMask61", 61, 5, fifthMask61)
+}
+
+// TestPowDecimalIntRootAndValuationLadder checks intRoot (prefilter, small
+// fast paths, math.Pow seed) and valuationLadder across wide exact and
+// non-exact powers and arbitrary limits.
+func TestPowDecimalIntRootAndValuationLadder(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(77, 9))
+
+	// Exact and perturbed roots across sizes from 1 to 120 digits.
+	for _, k := range []uint64{2, 5} {
+		for _, rootDigits := range []int{1, 3, 8, 12, 18, 25, 40, 80} {
+			// Build a random odd coprime-to-5 root of rootDigits digits.
+			digits := make([]byte, rootDigits)
+			digits[0] = byte('1' + rng.IntN(9))
+			for i := 1; i < rootDigits-1; i++ {
+				digits[i] = byte('0' + rng.IntN(10))
+			}
+			last := []byte{'1', '3', '7', '9'}[rng.IntN(4)]
+			digits[rootDigits-1] = last
+			rootBig, _ := new(big.Int).SetString(string(digits), 10)
+			powBig := new(big.Int).Exp(rootBig, big.NewInt(int64(k)), nil)
+
+			// Exact power must succeed and recover rootBig.
+			limbsIn := bigIntToEvalLimbs(powBig)
+			ev := newEvaluator(Budget{})
+			gotLimbs, ok := ev.intRoot(limbsIn, k)
+			if !ok {
+				t.Fatalf("intRoot(%d-digit^%d, %d) returned false", rootDigits, k, k)
+			}
+			gotBig := evalLimbsToBigInt(gotLimbs)
+			if gotBig.Cmp(rootBig) != 0 {
+				t.Fatalf("intRoot(%d-digit^%d, %d) = %s, want %s", rootDigits, k, k, gotBig, rootBig)
+			}
+
+			// Perturbed neighbors (±1, ±2, +40) must all be rejected.
+			for _, delta := range []int64{-2, -1, 1, 2, 40} {
+				bad := new(big.Int).Add(powBig, big.NewInt(delta))
+				if bad.Sign() <= 0 {
+					continue
+				}
+				badLimbs := bigIntToEvalLimbs(bad)
+				ev2 := newEvaluator(Budget{})
+				if _, ok := ev2.intRoot(badLimbs, k); ok {
+					t.Fatalf("intRoot(root^%d + %d, %d) falsely reported exact", k, delta, k)
+				}
+			}
+		}
+	}
+
+	// Valuation ladder across p ∈ {2, 5}, exact powers, mixed cofactors, and caps.
+	for _, p := range []uint64{2, 5} {
+		for _, exp := range []uint64{0, 1, 5, 9, 14, 18, 25, 34, 68, 120, 500, 2000, 4096} {
+			for _, cof := range []uint64{1, 3, 7, 987654321} {
+				nBig := new(big.Int).Mul(
+					new(big.Int).SetUint64(cof),
+					new(big.Int).Exp(big.NewInt(int64(p)), big.NewInt(int64(exp)), nil),
+				)
+				for _, limit := range []uint64{math.MaxUint64, 0, 1, 8, 20, 100, exp / 2, exp} {
+					wantV := min(exp, limit)
+					wantQ := new(big.Int).Mul(
+						new(big.Int).SetUint64(cof),
+						new(big.Int).Exp(big.NewInt(int64(p)), big.NewInt(int64(exp-wantV)), nil),
+					)
+					src := bigIntToEvalLimbs(nBig)
+					buf := make([]uint32, len(src)+1)
+					copy(buf, src)
+					tmp := make([]uint32, len(src)+1)
+					ev := newEvaluator(Budget{})
+					qLimbs, gotV := ev.valuation(buf[:len(src)], tmp, p, limit)
+					if gotV != wantV {
+						t.Fatalf("valuation(%d*%d^%d, p=%d, lim=%d) = %d, want %d", cof, p, exp, p, limit, gotV, wantV)
+					}
+					if gotQ := evalLimbsToBigInt(qLimbs); gotQ.Cmp(wantQ) != 0 {
+						t.Fatalf("valuation quotient(%d*%d^%d, p=%d, lim=%d) = %s, want %s", cof, p, exp, p, limit, gotQ, wantQ)
+					}
+				}
+			}
+		}
+	}
+}
+
+func evalLimbsToBigInt(s []uint32) *big.Int {
+	base := big.NewInt(1_000_000_000)
+	out := new(big.Int)
+	for i := len(s) - 1; i >= 0; i-- {
+		out.Mul(out, base)
+		out.Add(out, big.NewInt(int64(s[i])))
+	}
+	return out
+}
+
+// TestPowDecimalExponentNumeratorInline checks register exponentNumerator
+// against exact values including 3-word products and int64 overflow boundaries.
+func TestPowDecimalExponentNumeratorInline(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		y      string
+		n      uint64
+		want   int64
+		wantOK bool
+	}{
+		{"0.5", 2, 1, true},
+		{"-1.5", 2, -3, true},
+		{"0.7125", 80, 57, true},
+		{"0.50000000000000000000000000000000000000", 2, 1, true},
+		{"9223372036854775807", 1, math.MaxInt64, true},
+		{"-9223372036854775807", 1, -math.MaxInt64, true},
+		{"-9223372036854775808", 1, 0, false},
+		{"9223372036854775807.5", 2, 0, false},
+		{"6710886400000000000E-37", 1490116119384765625, 1, true}, // 5^-26 with 11 trailing zeros -> p2 != 0
+		{"10000000000005E-1", 2, 2000000000001, true},
+	} {
+		y := MustParse(tc.y)
+		ev := newEvaluator(Budget{})
+		got, ok := ev.exponentNumerator(y, tc.n)
+		if ok != tc.wantOK || (ok && got != tc.want) {
+			t.Fatalf("exponentNumerator(%s, %d) = (%d, %v), want (%d, %v)", tc.y, tc.n, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+// TestPowDecimalHalfZeroAllocs confirms PowDecimal(x, ±0.5) allocates 0 bytes
+// on inline inputs at p=16, p=34, and exact bare.
+func TestPowDecimalHalfZeroAllocs(t *testing.T) {
+	ctx16 := MustNewContext(ContextConfig{Precision: 16, Rounding: TiesToEven})
+	ctx34 := MustNewContext(ContextConfig{Precision: 34, Rounding: TiesToEven})
+	xIrr := MustParse("3.14159265358979")
+	xExact := MustParse("5.0625")
+	half := MustParse("0.5")
+	negHalf := MustParse("-0.5")
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"pos0.5/p16", func() { _, _, _ = ctx16.PowDecimal(xIrr, half) }},
+		{"pos0.5/p34", func() { _, _, _ = ctx34.PowDecimal(xIrr, half) }},
+		{"pos0.5/exact", func() { _, _, _ = ExactContext().PowDecimal(xExact, half) }},
+		{"neg0.5/p16", func() { _, _, _ = ctx16.PowDecimal(xIrr, negHalf) }},
+		{"neg0.5/p34", func() { _, _, _ = ctx34.PowDecimal(xIrr, negHalf) }},
+		{"neg0.5/exact", func() { _, _, _ = ExactContext().PowDecimal(MustParse("6.25"), negHalf) }},
+	} {
+		if n := testing.AllocsPerRun(50, tc.fn); n != 0 {
+			t.Fatalf("%s: got %v allocs/op, want 0", tc.name, n)
+		}
+	}
+}
+
+func BenchmarkPowDecimalHalf(b *testing.B) {
+	ctx16 := MustNewContext(ContextConfig{Precision: 16, Rounding: TiesToEven})
+	ctx34 := MustNewContext(ContextConfig{Precision: 34, Rounding: TiesToEven})
+	xIrr := MustParse("3.14159265358979")
+	xExact := MustParse("5.0625")
+	xNegExact := MustParse("6.25")
+	half := MustParse("0.5")
+	halfCohort := MustParse("0.500")
+	negHalf := MustParse("-0.5")
+	var sink Decimal
+
+	b.Run("pos0.5/irr/p16", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx16.PowDecimal(xIrr, half)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("pos0.500/irr/p16", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx16.PowDecimal(xIrr, halfCohort)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("pos0.5/irr/p34", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx34.PowDecimal(xIrr, half)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("pos0.5/exact/p16", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx16.PowDecimal(xExact, half)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("pos0.5/exact/bare", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ExactContext().PowDecimal(xExact, half)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("neg0.5/irr/p16", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx16.PowDecimal(xIrr, negHalf)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("neg0.5/irr/p34", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx34.PowDecimal(xIrr, negHalf)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	b.Run("neg0.5/exact/p16", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			d, _, err := ctx16.PowDecimal(xNegExact, negHalf)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sink = d
+		}
+	})
+	_ = sink
+}
+
+func bigIntToEvalLimbs(n *big.Int) []uint32 {
+	base := big.NewInt(1_000_000_000)
+	cur := new(big.Int).Set(n)
+	rem := new(big.Int)
+	var out []uint32
+	for cur.Sign() > 0 {
+		cur.QuoRem(cur, base, rem)
+		out = append(out, uint32(rem.Uint64()))
+	}
+	return out
+}
+
+func BenchmarkPowDecimalIntRoot(b *testing.B) {
+	// 200-digit exact square and non-square (odd, coprime to 5).
+	rootSq, _ := new(big.Int).SetString("1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567893", 10)
+	exactSqBig := new(big.Int).Mul(rootSq, rootSq)
+	nonSqBig := new(big.Int).Add(exactSqBig, big.NewInt(2)) // ends in 1 (odd, coprime to 5), non-square mod 8 (3 mod 8)
+	// Non-square passing mod 8 & mod 5 (e.g., +40 => still 1 mod 8 and 9 mod 10, fails mod 7/9/11/13)
+	nonSqModBig := new(big.Int).Add(exactSqBig, big.NewInt(40))
+
+	// 200-digit exact 5th power and non-5th-power.
+	root5, _ := new(big.Int).SetString("1234567890123456789012345678901234567893", 10)
+	exact5Big := new(big.Int).Exp(root5, big.NewInt(5), nil)
+	non5Big := new(big.Int).Add(exact5Big, big.NewInt(4))
+
+	exactSq := bigIntToEvalLimbs(exactSqBig)
+	nonSq := bigIntToEvalLimbs(nonSqBig)
+	nonSqMod := bigIntToEvalLimbs(nonSqModBig)
+	exact5 := bigIntToEvalLimbs(exact5Big)
+	non5 := bigIntToEvalLimbs(non5Big)
+
+	b.Run("reject/k=2/mod8", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(nonSq))
+		for b.Loop() {
+			copy(buf, nonSq)
+			ev := newEvaluator(Budget{})
+			_, ok := ev.intRoot(buf, 2)
+			if ok {
+				b.Fatal("unexpected exact square")
+			}
+		}
+	})
+	b.Run("reject/k=2/multiPrime", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(nonSqMod))
+		for b.Loop() {
+			copy(buf, nonSqMod)
+			ev := newEvaluator(Budget{})
+			_, ok := ev.intRoot(buf, 2)
+			if ok {
+				b.Fatal("unexpected exact square")
+			}
+		}
+	})
+	b.Run("reject/k=5", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(non5))
+		for b.Loop() {
+			copy(buf, non5)
+			ev := newEvaluator(Budget{})
+			_, ok := ev.intRoot(buf, 5)
+			if ok {
+				b.Fatal("unexpected exact 5th power")
+			}
+		}
+	})
+	b.Run("exact/k=2/200d", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(exactSq))
+		for b.Loop() {
+			copy(buf, exactSq)
+			ev := newEvaluator(Budget{})
+			_, ok := ev.intRoot(buf, 2)
+			if !ok {
+				b.Fatal("expected exact square")
+			}
+		}
+	})
+	b.Run("exact/k=5/200d", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(exact5))
+		for b.Loop() {
+			copy(buf, exact5)
+			ev := newEvaluator(Budget{})
+			_, ok := ev.intRoot(buf, 5)
+			if !ok {
+				b.Fatal("expected exact 5th power")
+			}
+		}
+	})
+}
+
+func BenchmarkPowDecimalValuation(b *testing.B) {
+	pow2Big := new(big.Int).Lsh(big.NewInt(3), 4000)
+	pow5Big := new(big.Int).Mul(big.NewInt(3), new(big.Int).Exp(big.NewInt(5), big.NewInt(2000), nil))
+	pow2Limbs := bigIntToEvalLimbs(pow2Big)
+	pow5Limbs := bigIntToEvalLimbs(pow5Big)
+
+	b.Run("pow2_4000", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(pow2Limbs)+1)
+		tmp := make([]uint32, len(pow2Limbs)+1)
+		for b.Loop() {
+			copy(buf, pow2Limbs)
+			ev := newEvaluator(Budget{})
+			_, v := ev.valuation(buf[:len(pow2Limbs)], tmp, 2, math.MaxUint64)
+			if v != 4000 {
+				b.Fatalf("got %d, want 4000", v)
+			}
+		}
+	})
+	b.Run("pow5_2000", func(b *testing.B) {
+		b.ReportAllocs()
+		buf := make([]uint32, len(pow5Limbs)+1)
+		tmp := make([]uint32, len(pow5Limbs)+1)
+		for b.Loop() {
+			copy(buf, pow5Limbs)
+			ev := newEvaluator(Budget{})
+			_, v := ev.valuation(buf[:len(pow5Limbs)], tmp, 5, math.MaxUint64)
+			if v != 2000 {
+				b.Fatalf("got %d, want 2000", v)
+			}
+		}
+	})
+}
+
+func BenchmarkPowDecimalExponentNumerator(b *testing.B) {
+	y := MustParse("0.7125")
+	b.ReportAllocs()
+	for b.Loop() {
+		ev := newEvaluator(Budget{})
+		m, ok := ev.exponentNumerator(y, 80)
+		if !ok || m != 57 {
+			b.Fatalf("got %d %v", m, ok)
+		}
 	}
 }
