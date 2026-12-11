@@ -1048,3 +1048,70 @@ func TestTier2EdgeCasesAndHugeTrigAndHighPrecConstants(t *testing.T) {
 
 	_ = ws
 }
+
+// TestChudnovskyPiHighPrec verifies workspace-backed binary-splitting Chudnovsky
+// accuracy from 5000 to 10000 bits, zero off-workspace scratch allocations,
+// cache reuse, and MaxSteps fuel abort.
+func TestChudnovskyPiHighPrec(t *testing.T) {
+	const maxOracleBits = 10400
+	refPi := bfPi(maxOracleBits)
+
+	for _, precBits := range []int{4200, 5000, 6400, 8192, 10000} {
+		t.Run(fmt.Sprintf("Pi_%d", precBits), func(t *testing.T) {
+			ws := ball.NewWorkspace(4096)
+			pi := ball.Pi(ws, precBits)
+			if pi.IsWide() || ws.Aborted() {
+				t.Fatalf("Pi(%d) unexpectedly wide/aborted", precBits)
+			}
+			assertEnclosesTier2(t, fmt.Sprintf("ChudnovskyPi(%d)", precBits), pi, refPi, maxOracleBits)
+
+			// Verify cached Pi(precBits) encloses identically with 0 extra allocs.
+			allocs := testing.AllocsPerRun(5, func() {
+				ws.Reset()
+				cached := ball.Pi(ws, precBits)
+				if cached.IsWide() {
+					t.Fatalf("cached Pi(%d) wide", precBits)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("cached Pi(%d) allocated %g times, want 0", precBits, allocs)
+			}
+		})
+	}
+
+	t.Run("ZeroOffWorkspaceAllocs", func(t *testing.T) {
+		// Cold 5000-bit Chudnovsky pi inside a pre-sized slab workspace allocates
+		// only the workspace slab (1) + cached pi slice (1) = 2 allocs total
+		// (0 off-workspace binary-splitting allocations).
+		allocs := testing.AllocsPerRun(3, func() {
+			ws := ball.NewWorkspace(4096)
+			pi := ball.Pi(ws, 5000)
+			if pi.IsWide() {
+				t.Fatalf("Pi(5000) wide")
+			}
+		})
+		if allocs > 2 {
+			t.Fatalf("cold Pi(5000) allocated %g times, want <= 2 (workspace slab + piCache)", allocs)
+		}
+	})
+
+	t.Run("TrigAbove4096Bits", func(t *testing.T) {
+		const precBits = 5000
+		const ob = 5400
+		ws := ball.NewWorkspace(0)
+		x := ball.DecimalToBall(ws, []uint64{125}, -2, false, precBits+64)
+		s, c := ball.SinCos(ws, x, precBits)
+		sT, cT := bfSinCos(ob, bfParse(ob, "1.25"))
+		assertEnclosesTier2(t, "Sin(1.25)@5000", s, sT, ob)
+		assertEnclosesTier2(t, "Cos(1.25)@5000", c, cT, ob)
+	})
+
+	t.Run("ChudnovskyMaxStepsAbort", func(t *testing.T) {
+		ws := ball.NewWorkspace(1024)
+		ws.MaxSteps = 20
+		pi := ball.Pi(ws, 6000)
+		if !ws.Aborted() || !pi.IsWide() {
+			t.Fatalf("expected MaxSteps abort in Chudnovsky Pi: aborted=%v wide=%v steps=%d", ws.Aborted(), pi.IsWide(), ws.Steps)
+		}
+	})
+}

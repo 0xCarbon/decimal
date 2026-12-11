@@ -807,3 +807,126 @@ func TestSessionTranscendentalReuse(t *testing.T) {
 		t.Fatalf("Session.Exp p=100 allocated %g times after warmup, want <= %g (published holder only)", allocs, wantHolders)
 	}
 }
+
+// TestChudnovskyPiBudgeted verifies that >4096-bit Pi, Sin, and Cos calls
+// (which invoke workspace-backed chudnovskyPi) strictly obey BoundEvaluation
+// under MaxWork and enforce MaxAllocBytes without off-workspace heap leaks.
+func TestChudnovskyPiBudgeted(t *testing.T) {
+	ctx1300 := mustContext(t, 1300, TiesToEven)
+	ctx100 := mustContext(t, 100, TiesToEven)
+	x := New(125, -2) // 1.25
+	huge := New(1, 1500)
+	negOne := New(-1, 0)
+
+	calls := []struct {
+		name string
+		run  func(Budget) (Decimal, error)
+	}{
+		{"Pi p1300", func(b Budget) (Decimal, error) {
+			r, _, err := ctx1300.WithBudget(b).Acos(negOne)
+			return r, err
+		}},
+		{"Sin p1300", func(b Budget) (Decimal, error) {
+			r, _, err := ctx1300.WithBudget(b).Sin(x)
+			return r, err
+		}},
+		{"Cos p1300", func(b Budget) (Decimal, error) {
+			r, _, err := ctx1300.WithBudget(b).Cos(x)
+			return r, err
+		}},
+		{"Sin 1e1500 p100", func(b Budget) (Decimal, error) {
+			r, _, err := ctx100.WithBudget(b).Sin(huge)
+			return r, err
+		}},
+		{"Cos 1e1500 p100", func(b Budget) (Decimal, error) {
+			r, _, err := ctx100.WithBudget(b).Cos(huge)
+			return r, err
+		}},
+	}
+
+	for _, call := range calls {
+		minimal := uint64(1)
+		for hi := uint64(1024); ; hi *= 2 {
+			if _, err := call.run(Budget{MaxWork: hi}); err == nil {
+				lo := hi / 2
+				for lo+1 < hi {
+					mid := lo + (hi-lo)/2
+					if _, err := call.run(Budget{MaxWork: mid}); err == nil {
+						hi = mid
+					} else {
+						lo = mid
+					}
+				}
+				minimal = hi
+				break
+			}
+			if hi > 1<<28 {
+				t.Fatalf("%s: no finite MaxWork succeeds", call.name)
+			}
+		}
+
+		for _, w := range []uint64{minimal, minimal - 1, minimal / 2, minimal / 7, 1} {
+			if w == 0 {
+				continue
+			}
+			bound, err := cost.BoundEvaluation(Budget{MaxWork: w})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got error
+			used := coldAllocatedWithin(func() { _, got = call.run(Budget{MaxWork: w}) }, bound.HeapBytes)
+			if used > bound.HeapBytes {
+				t.Fatalf("%s W=%d: allocated %d > bound %d", call.name, w, used, bound.HeapBytes)
+			}
+			var limit *Error
+			if w < minimal && (!errors.As(got, &limit) || limit.Resource != AxisWork || limit.Limit != w || !errors.Is(got, ErrInsufficientStorage)) {
+				t.Fatalf("%s W=%d: %v, want AxisWork refusal", call.name, w, got)
+			}
+			if w == minimal && got != nil {
+				t.Fatalf("%s W=%d: unexpected error %v", call.name, w, got)
+			}
+		}
+
+		// Verify strict MaxAllocBytes refusal on tight cap and compliance on admitted cap.
+		for _, capBytes := range []uint64{1024, 16384} {
+			var got error
+			used := coldAllocatedWithin(func() { _, got = call.run(Budget{MaxAllocBytes: capBytes}) }, capBytes)
+			var limit *Error
+			if !errors.As(got, &limit) || limit.Resource != AxisAllocBytes || limit.Limit != capBytes || !errors.Is(got, ErrInsufficientStorage) {
+				t.Fatalf("%s MaxAllocBytes=%d: got %v, want AxisAllocBytes refusal", call.name, capBytes, got)
+			}
+			if used > capBytes {
+				t.Fatalf("%s MaxAllocBytes=%d: refused call allocated %d > %d", call.name, capBytes, used, capBytes)
+			}
+		}
+
+		// Binary search minimal MaxAllocBytes and verify actual allocation stays within cap.
+		minAlloc := uint64(0)
+		for hi := uint64(32 << 10); ; hi *= 2 {
+			if _, err := call.run(Budget{MaxAllocBytes: hi}); err == nil {
+				lo := hi / 2
+				for lo+1 < hi {
+					mid := lo + (hi-lo)/2
+					if _, err := call.run(Budget{MaxAllocBytes: mid}); err == nil {
+						hi = mid
+					} else {
+						lo = mid
+					}
+				}
+				minAlloc = hi
+				break
+			}
+			if hi > 1<<28 {
+				t.Fatalf("%s: no finite MaxAllocBytes succeeds", call.name)
+			}
+		}
+		var got error
+		used := coldAllocatedWithin(func() { _, got = call.run(Budget{MaxAllocBytes: minAlloc}) }, minAlloc)
+		if got != nil {
+			t.Fatalf("%s MaxAllocBytes=%d: unexpected error %v", call.name, minAlloc, got)
+		}
+		if used > minAlloc {
+			t.Fatalf("%s MaxAllocBytes=%d: allocated %d > cap %d", call.name, minAlloc, used, minAlloc)
+		}
+	}
+}

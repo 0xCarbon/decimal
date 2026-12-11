@@ -3,7 +3,6 @@
 package ball
 
 import (
-	"math/big"
 	"math/bits"
 
 	"github.com/0xCarbon/decimal/internal/tables"
@@ -48,70 +47,228 @@ func PiHalf(ws *Workspace, precBits int) Ball {
 	return Pi(ws, precBits).ScalePow2(-1)
 }
 
-// chudnovskyPi computes pi to precBits bits via binary-splitting Chudnovsky.
-func chudnovskyPi(ws *Workspace, precBits int) Ball {
-	const (
-		chudA    = 13591409
-		chudB    = 545140134
-		chudC324 = 10939058860032000 // 640320^3 / 24
-	)
-	// Each term adds ~47.11 bits. Add margin so tail < 2^(-precBits - 32).
-	nTerms := int64(precBits)/47 + 4
+// wsInt is a signed exact binary integer whose little-endian magnitude limbs
+// live inside a Workspace scratch arena.
+type wsInt struct {
+	w   []uint64
+	neg bool
+}
 
-	var split func(a, b int64) (P, Q, T *big.Int, ok bool)
-	split = func(a, b int64) (*big.Int, *big.Int, *big.Int, bool) {
-		if !ws.Charge(uint64(b - a)) {
-			return nil, nil, nil, false
+// binMulUint64 multiplies trimmed unsigned slice a by k into dst (len >= len(a)+1)
+// and returns the trimmed product slice.
+func binMulUint64(dst, a []uint64, k uint64) []uint64 {
+	if k == 0 || len(a) == 0 {
+		return nil
+	}
+	var carry uint64
+	for i, w := range a {
+		hi, lo := bits.Mul64(w, k)
+		var c uint64
+		dst[i], c = bits.Add64(lo, carry, 0)
+		carry = hi + c
+	}
+	if carry != 0 {
+		dst[len(a)] = carry
+		return dst[:len(a)+1]
+	}
+	return trimWords(dst[:len(a)])
+}
+
+// binMulWords computes a * b inside ws using binMul (schoolbook / Karatsuba).
+func binMulWords(ws *Workspace, a, b []uint64) []uint64 {
+	a = trimWords(a)
+	b = trimWords(b)
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	dst := ws.reserveRaw(len(a) + len(b))
+	return binMul(ws, dst, a, b)
+}
+
+// wsIntAdd returns signed a + b backed by freshly reserved limbs in ws.
+func wsIntAdd(ws *Workspace, a, b wsInt) wsInt {
+	aw := trimWords(a.w)
+	bw := trimWords(b.w)
+	if len(aw) == 0 {
+		if len(bw) == 0 {
+			return wsInt{}
 		}
-		if b-a == 1 {
-			if a == 0 {
-				return big.NewInt(1), big.NewInt(1), big.NewInt(chudA), true
+		dst := ws.reserveRaw(len(bw))
+		copy(dst, bw)
+		return wsInt{w: dst, neg: b.neg}
+	}
+	if len(bw) == 0 {
+		dst := ws.reserveRaw(len(aw))
+		copy(dst, aw)
+		return wsInt{w: dst, neg: a.neg}
+	}
+	if a.neg == b.neg {
+		dst := ws.reserveRaw(max(len(aw), len(bw)) + 1)
+		return wsInt{w: binAddSlices(dst, aw, bw), neg: a.neg}
+	}
+	cmp := compareWords(aw, bw)
+	switch {
+	case cmp == 0:
+		return wsInt{}
+	case cmp > 0:
+		dst := ws.reserveRaw(len(aw))
+		return wsInt{w: binSubSlices(dst, aw, bw), neg: a.neg}
+	default:
+		dst := ws.reserveRaw(len(bw))
+		return wsInt{w: binSubSlices(dst, bw, aw), neg: b.neg}
+	}
+}
+
+const (
+	chudA    = 13591409
+	chudB    = 545140134
+	chudC324 = 10939058860032000 // 640320^3 / 24
+)
+
+// chudnovskySplit evaluates the binary-splitting Chudnovsky product over [a, b)
+// using only Workspace scratch memory and compacting intermediate buffers on
+// return.
+func chudnovskySplit(ws *Workspace, a, b int64, needP bool) (P, Q []uint64, T wsInt, ok bool) {
+	if !ws.Charge(uint64(b - a)) {
+		return nil, nil, wsInt{}, false
+	}
+	if b-a == 1 {
+		if a == 0 {
+			var p []uint64
+			if needP {
+				p = ws.reserveRaw(1)
+				p[0] = 1
 			}
-			// P = (6a - 5)(2a - 1)(6a - 1)
-			p := big.NewInt(6*a - 5)
-			p.Mul(p, big.NewInt(2*a-1))
-			p.Mul(p, big.NewInt(6*a-1))
-			// Q = a^3 * (640320^3 / 24)
-			qa := big.NewInt(a)
-			q := new(big.Int).Mul(qa, qa)
-			q.Mul(q, qa)
-			q.Mul(q, new(big.Int).SetUint64(chudC324))
-			// T = (-1)^a * P * (13591409 + 545140134 * a)
-			lin := new(big.Int).Mul(big.NewInt(chudB), qa)
-			lin.Add(lin, big.NewInt(chudA))
-			t := new(big.Int).Mul(p, lin)
-			if a&1 != 0 {
-				t.Neg(t)
-			}
-			return p, q, t, true
+			q := ws.reserveRaw(1)
+			q[0] = 1
+			t := ws.reserveRaw(1)
+			t[0] = chudA
+			return p, q, wsInt{w: t}, true
 		}
-		m := (a + b) / 2
-		p1, q1, t1, ok := split(a, m)
-		if !ok {
-			return nil, nil, nil, false
+		ua := uint64(a)
+		// P = (6a - 5)(2a - 1)(6a - 1)
+		var p12 [2]uint64
+		p12[1], p12[0] = bits.Mul64(6*ua-5, 2*ua-1)
+		var pBuf [4]uint64
+		pSlice := binMulUint64(pBuf[:], trimWords(p12[:]), 6*ua-1)
+
+		// Q = a^3 * (640320^3 / 24)
+		var q2 [2]uint64
+		q2[1], q2[0] = bits.Mul64(ua, ua)
+		var q3 [4]uint64
+		q3Slice := binMulUint64(q3[:], trimWords(q2[:]), ua)
+		var qBuf [5]uint64
+		qSlice := binMulUint64(qBuf[:], q3Slice, chudC324)
+
+		// T = (-1)^a * P * (13591409 + 545140134 * a)
+		lhi, llo := bits.Mul64(chudB, ua)
+		llo, lc := bits.Add64(llo, chudA, 0)
+		lhi += lc
+		var linBuf [2]uint64
+		linBuf[0], linBuf[1] = llo, lhi
+		linSlice := trimWords(linBuf[:])
+		var tBuf [6]uint64
+		binMulSchoolbook(tBuf[:], pSlice, linSlice)
+		tSlice := trimWords(tBuf[:len(pSlice)+len(linSlice)])
+
+		pLen := 0
+		if needP {
+			pLen = len(pSlice)
 		}
-		p2, q2, t2, ok := split(m, b)
-		if !ok {
-			return nil, nil, nil, false
+		dst := ws.reserveRaw(pLen + len(qSlice) + len(tSlice))
+		if needP {
+			copy(dst, pSlice)
+			P = dst[:pLen:pLen]
 		}
-		P := new(big.Int).Mul(p1, p2)
-		Q := new(big.Int).Mul(q1, q2)
-		// T = t1*q2 + p1*t2
-		t1q2 := new(big.Int).Mul(t1, q2)
-		p1t2 := new(big.Int).Mul(p1, t2)
-		T := t1q2.Add(t1q2, p1t2)
+		copy(dst[pLen:], qSlice)
+		Q = dst[pLen : pLen+len(qSlice) : pLen+len(qSlice)]
+		copy(dst[pLen+len(qSlice):], tSlice)
+		T = wsInt{w: dst[pLen+len(qSlice):], neg: a&1 != 0}
 		return P, Q, T, true
 	}
 
-	_, Q, T, ok := split(0, nTerms)
+	mark := ws.Mark()
+	m := a + (b-a)/2
+	p1, q1, t1, ok := chudnovskySplit(ws, a, m, true)
 	if !ok {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	p2, q2, t2, ok := chudnovskySplit(ws, m, b, needP)
+	if !ok {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	if !ws.Charge(uint64(len(q1) + len(q2) + 1)) {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	if needP {
+		P = binMulWords(ws, p1, p2)
+		if ws.Aborted() {
+			ws.Release(mark)
+			return nil, nil, wsInt{}, false
+		}
+	}
+	Q = binMulWords(ws, q1, q2)
+	if ws.Aborted() {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	// T = t1*q2 + p1*t2
+	t1q2 := binMulWords(ws, t1.w, q2)
+	if ws.Aborted() {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	p1t2 := binMulWords(ws, p1, t2.w)
+	if ws.Aborted() {
+		ws.Release(mark)
+		return nil, nil, wsInt{}, false
+	}
+	T = wsIntAdd(ws, wsInt{w: t1q2, neg: t1.neg}, wsInt{w: p1t2, neg: t2.neg})
+
+	// Reclaim child and intermediate scratch by compacting (P, Q, T) to mark.
+	nP, nQ, nT := len(P), len(Q), len(T.w)
+	ws.Release(mark)
+	dst := ws.reserveRaw(nP + nQ + nT)
+	copy(dst, P)
+	copy(dst[nP:], Q)
+	copy(dst[nP+nQ:], T.w)
+	if nP > 0 {
+		P = dst[:nP:nP]
+	} else {
+		P = nil
+	}
+	if nQ > 0 {
+		Q = dst[nP : nP+nQ : nP+nQ]
+	} else {
+		Q = nil
+	}
+	if nT > 0 {
+		T.w = dst[nP+nQ : nP+nQ+nT : nP+nQ+nT]
+	} else {
+		T = wsInt{}
+	}
+	return P, Q, T, true
+}
+
+// chudnovskyPi computes pi to precBits bits via workspace-backed binary-splitting
+// Chudnovsky with zero off-workspace heap allocations.
+func chudnovskyPi(ws *Workspace, precBits int) Ball {
+	// Each term adds ~47.11 bits. Add margin so tail < 2^(-precBits - 32).
+	nTerms := int64(precBits)/47 + 4
+
+	mark := ws.Mark()
+	_, Q, T, ok := chudnovskySplit(ws, 0, nTerms, false)
+	if !ok || ws.Aborted() {
+		ws.Release(mark)
 		return WideBall()
 	}
 
-	mark := ws.Mark()
 	workP := precBits + 32
-	qBall := ballFromBigInt(ws, Q, workP)
-	tBall := ballFromBigInt(ws, T, workP)
+	qBall := Round(ws, Ball{Mid: trimWords(Q)}, workP)
+	tBall := Round(ws, Ball{Mid: trimWords(T.w), Negative: T.neg}, workP)
 	rt10005 := Sqrt(ws, FromUint64(ws, 10005, false), workP)
 	num := MulUint64(ws, Mul(ws, qBall, rt10005, workP), 426880, workP)
 	pi := Div(ws, num, tBall, workP)
@@ -122,34 +279,6 @@ func chudnovskyPi(ws *Workspace, precBits int) Ball {
 	// Certified Chudnovsky truncation tail: |pi - pi_N| < 2^(-47*nTerms + 8).
 	pi.RadMant, pi.RadExp = radAdd(pi.RadMant, pi.RadExp, 1, -47*nTerms+8)
 	return ws.returnBall(mark, Round(ws, pi, precBits))
-}
-
-func ballFromBigInt(ws *Workspace, x *big.Int, precBits int) Ball {
-	if x.Sign() == 0 {
-		return Ball{}
-	}
-	neg := x.Sign() < 0
-	bitsBig := x.Bits()
-	// Convert big.Word slice portably (32-bit or 64-bit targets) into little-endian []uint64.
-	if ^big.Word(0) == ^big.Word(uint64(0)) {
-		m := ws.reserveRaw(len(bitsBig))
-		for i, w := range bitsBig {
-			m[i] = uint64(w)
-		}
-		return Round(ws, Ball{Mid: trimWords(m), Negative: neg}, precBits)
-	}
-	// 32-bit target: pack pairs of 32-bit big.Words into uint64.
-	n64 := (len(bitsBig) + 1) / 2
-	m := ws.reserveRaw(n64)
-	for i := range n64 {
-		lo := uint64(bitsBig[2*i])
-		var hi uint64
-		if 2*i+1 < len(bitsBig) {
-			hi = uint64(bitsBig[2*i+1])
-		}
-		m[i] = hi<<32 | lo
-	}
-	return Round(ws, Ball{Mid: trimWords(m), Negative: neg}, precBits)
 }
 
 // AGM computes a certified Ball enclosing the Arithmetic-Geometric Mean

@@ -15,7 +15,7 @@ DECTEST_DIR := $(CURDIR)/.cache/dectest
 
 # Every fuzz target of the library package; TestFuzzCorpusPromotion keeps
 # this list complete.
-FUZZ_TARGETS := FuzzScanDecimal FuzzParse FuzzRoundtrip FuzzArithmetic FuzzDivision FuzzFromRat FuzzFloat64Egress FuzzCompareFloat64 FuzzFromFloat64 FuzzParseToExponent FuzzScan FuzzTwosComplement FuzzQuoRem FuzzQuantize FuzzJSON FuzzEqualityScaleInvariant
+FUZZ_TARGETS := FuzzScanDecimal FuzzParse FuzzRoundtrip FuzzArithmetic FuzzDivision FuzzFromRat FuzzFloat64Egress FuzzCompareFloat64 FuzzFromFloat64 FuzzParseToExponent FuzzScan FuzzTwosComplement FuzzQuoRem FuzzQuantize FuzzJSON FuzzEqualityScaleInvariant FuzzBinaryRoundtrip FuzzJSONv2 FuzzParsePrefix FuzzBallTranscendentals
 FUZZ_TIME ?= 20s
 FUZZ_TARGET ?=
 FUZZ_JOBS ?= 4

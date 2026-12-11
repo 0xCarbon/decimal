@@ -14,6 +14,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -30,6 +32,7 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/core/text"
 )
 
 // requireFuzzRepresentation checks the representation invariant on every
@@ -755,16 +758,26 @@ func FuzzParseToExponent(f *testing.F) {
 		// Budgeted calls: an unbudgeted pad toward MinInt32 would demand
 		// about 2^31 digits per fuzz worker.
 		limit := decimal.Budget{MaxDigits: 1 << 20}
-		a, ac, ae := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode, Budget: limit}), s, target)
+		ctx, ctxErr := decimal.NewContext(decimal.ContextConfig{Rounding: mode, Budget: limit})
+		if mode > decimal.Exact {
+			if !errors.Is(ctxErr, decimal.ErrInvalidContext) {
+				t.Fatalf("NewContext(invalid mode %d) = %v, want ErrInvalidContext", mode, ctxErr)
+			}
+			return
+		}
+		if ctxErr != nil {
+			t.Fatalf("NewContext(mode %v): %v", mode, ctxErr)
+		}
+		a, ac, ae := decimal.ParseToExponent(ctx, s, target)
 		requireFuzzRepresentation(t, a)
-		b, bc, be := decimal.ParseToExponent(decimal.MustNewContext(decimal.ContextConfig{Rounding: mode, Budget: limit}), []byte(s), target)
+		b, bc, be := decimal.ParseToExponent(ctx, []byte(s), target)
 		requireFuzzRepresentation(t, b)
 		if (ae == nil) != (be == nil) || ae == nil && (!a.Equal(b) || a.Exponent() != b.Exponent() || ac != bc) {
 			t.Fatalf("%q: string (%v, %v, %v) vs bytes (%v, %v, %v)", s, a, ac, ae, b, bc, be)
 		}
 		parsed, err := decimal.Parse(s)
 		requireFuzzRepresentation(t, parsed)
-		if err != nil || mode > decimal.Exact {
+		if err != nil {
 			return
 		}
 		if d := int64(parsed.Exponent()) - int64(target); d > 100000 || d < -100000 {
@@ -1147,6 +1160,1004 @@ func FuzzJSON(f *testing.F) {
 			requireFuzzRepresentation(t, back)
 			if err != nil || back.String() != d.String() {
 				t.Fatalf("JSON round trip of %q: %q -> %v, %v", raw, out, back, err)
+			}
+		}
+	})
+}
+
+// FuzzBinaryRoundtrip checks Decimal and NullDecimal compact binary wire
+// encoding (AppendBinary, MarshalBinary, UnmarshalBinary) and budgeted
+// Context.UnmarshalBinary / Context.UnmarshalBinaryNull over both arbitrary
+// byte payloads and parsed decimals. Valid wire encodings must be strictly
+// canonical, preserve exact cohort/sign/exponent, never alias caller buffers,
+// and failed decodes must never mutate the receiver or panic.
+func FuzzBinaryRoundtrip(f *testing.F) {
+	for _, seed := range []struct {
+		text  string
+		raw   []byte
+		valid bool
+		b     uint8
+	}{
+		{"0", []byte{0x00}, true, 16},
+		{"0.00", []byte{0x20}, true, 8},
+		{"-0.0000", []byte{0x40}, false, 4},
+		{"123.45", []byte{0x22, 0x39, 0x30}, true, 32},
+		{"-123.45", []byte{0xA2, 0x39, 0x30}, true, 3},
+		{"12.3400", []byte{0xFC}, false, 1},
+		{"340282366920938463463374607431768211455", []byte{0xFC, 0x00}, true, 64},
+		{"340282366920938463463374607431768211456", []byte{0xFE}, true, 20},
+		{"-99999999999999999999999999999999999999999999999999.00", []byte{0xFF}, true, 5},
+		{"0E+2147483647", []byte{0x80}, true, 10},
+		{"0E-2147483648", []byte{0x60, 0x00}, false, 12},
+		{"1E-100", []byte{0x01, 0x00}, true, 2},
+		{"", []byte{}, false, 1},
+	} {
+		f.Add(seed.text, seed.raw, seed.valid, seed.b)
+	}
+	sameCohort := func(a, b decimal.Decimal) bool {
+		return a.Equal(b) && a.Exponent() == b.Exponent() && a.Sign() == b.Sign() && a.String() == b.String()
+	}
+	f.Fuzz(func(t *testing.T, textIn string, raw []byte, valid bool, budgetByte uint8) {
+		if len(textIn) > 2048 || len(raw) > 2048 {
+			return
+		}
+		prior := decimal.MustParse("-7.25")
+		priorNull := decimal.NullOf(prior)
+
+		// Part A: arbitrary / corrupt byte slice decoding.
+		d := prior
+		err := d.UnmarshalBinary(raw)
+		requireFuzzRepresentation(t, d)
+		if err != nil {
+			if !sameCohort(d, prior) {
+				t.Fatalf("Decimal.UnmarshalBinary(%x) mutated receiver on error %v: got %v", raw, err, d)
+			}
+		} else {
+			re, merr := d.MarshalBinary()
+			if merr != nil || !bytes.Equal(re, raw) {
+				t.Fatalf("Decimal.UnmarshalBinary(%x) non-canonical re-encode: (%x, %v)", raw, re, merr)
+			}
+			app, aerr := d.AppendBinary([]byte("pfx:"))
+			if aerr != nil || !bytes.Equal(app, append([]byte("pfx:"), raw...)) {
+				t.Fatalf("Decimal.AppendBinary(%v) = (%x, %v), want pfx:+%x", d, app, aerr, raw)
+			}
+			ctxDec, cerr := decimal.ExactContext().UnmarshalBinary(raw)
+			requireFuzzRepresentation(t, ctxDec)
+			if cerr != nil || !sameCohort(ctxDec, d) {
+				t.Fatalf("ExactContext().UnmarshalBinary(%x) = (%v, %v), want %v", raw, ctxDec, cerr, d)
+			}
+		}
+
+		nd := priorNull
+		nerr := nd.UnmarshalBinary(raw)
+		requireFuzzRepresentation(t, nd.Decimal)
+		if nerr != nil {
+			if nd.Valid != priorNull.Valid || !sameCohort(nd.Decimal, priorNull.Decimal) {
+				t.Fatalf("NullDecimal.UnmarshalBinary(%x) mutated receiver on error %v: got %+v", raw, nerr, nd)
+			}
+			if err == nil {
+				t.Fatalf("Decimal accepted %x (%v) but NullDecimal rejected: %v", raw, d, nerr)
+			}
+		} else {
+			if len(raw) == 1 && raw[0] == 0xFC {
+				if nd.Valid || !nd.Decimal.IsZero() || nd.Decimal.Exponent() != 0 {
+					t.Fatalf("NullDecimal.UnmarshalBinary(0xFC) = %+v, want invalid zero", nd)
+				}
+				if !errors.Is(err, decimal.ErrConversionSyntax) {
+					t.Fatalf("Decimal.UnmarshalBinary(0xFC) err = %v, want ErrConversionSyntax", err)
+				}
+			} else {
+				if !nd.Valid || err != nil || !sameCohort(nd.Decimal, d) {
+					t.Fatalf("NullDecimal.UnmarshalBinary(%x) = (%+v, nil) vs Decimal (%v, %v)", raw, nd, d, err)
+				}
+			}
+			nre, nmerr := nd.MarshalBinary()
+			if nmerr != nil || !bytes.Equal(nre, raw) {
+				t.Fatalf("NullDecimal.MarshalBinary(%+v) = (%x, %v), want %x", nd, nre, nmerr, raw)
+			}
+			napp, naerr := nd.AppendBinary([]byte{0xAA})
+			if naerr != nil || !bytes.Equal(napp, append([]byte{0xAA}, raw...)) {
+				t.Fatalf("NullDecimal.AppendBinary(%+v) = (%x, %v)", nd, napp, naerr)
+			}
+		}
+
+		// Budgeted Context.UnmarshalBinary / Context.UnmarshalBinaryNull.
+		smallBudget := decimal.Budget{
+			MaxInputBytes:  uint64(budgetByte%32) + 1,
+			MaxInputDigits: uint64((budgetByte>>2)%24) + 1,
+			MaxDigits:      uint64((budgetByte>>4)%24) + 1,
+			MaxAllocBytes:  uint64(budgetByte%4) * 64,
+			MaxWork:        uint64(budgetByte%8) + 1,
+		}
+		bctx := decimal.BudgetContext(smallBudget)
+		bd, berr := bctx.UnmarshalBinary(raw)
+		requireFuzzRepresentation(t, bd)
+		if berr == nil {
+			if err != nil || !sameCohort(bd, d) {
+				t.Fatalf("budgeted UnmarshalBinary(%x) = %v, unbudgeted (%v, %v)", raw, bd, d, err)
+			}
+			if uint64(len(raw)) > smallBudget.MaxInputBytes || bd.CoefficientDigits() > smallBudget.MaxDigits || bd.CoefficientDigits() > smallBudget.MaxInputDigits {
+				t.Fatalf("budgeted UnmarshalBinary(%x) exceeded %+v", raw, smallBudget)
+			}
+		} else if err == nil && !errors.Is(berr, decimal.ErrInsufficientStorage) {
+			t.Fatalf("budgeted UnmarshalBinary(%x) valid payload failed with non-budget error: %v", raw, berr)
+		}
+
+		bnd, bnerr := bctx.UnmarshalBinaryNull(raw)
+		requireFuzzRepresentation(t, bnd.Decimal)
+		if bnerr == nil {
+			if nerr != nil || bnd.Valid != nd.Valid || !sameCohort(bnd.Decimal, nd.Decimal) {
+				t.Fatalf("budgeted UnmarshalBinaryNull(%x) = %+v, unbudgeted (%+v, %v)", raw, bnd, nd, nerr)
+			}
+		} else if nerr == nil && !errors.Is(bnerr, decimal.ErrInsufficientStorage) {
+			t.Fatalf("budgeted UnmarshalBinaryNull(%x) valid payload failed with non-budget error: %v", raw, bnerr)
+		}
+
+		// Part B: valid Decimal and NullDecimal round-trip from parsed text.
+		v, _, perr := decimal.ParseContext(decimal.BudgetContext(decimal.Budget{
+			MaxInputBytes: 2048, MaxDigits: 2048,
+		}), textIn)
+		requireFuzzRepresentation(t, v)
+		if perr != nil {
+			return
+		}
+		for _, val := range []decimal.Decimal{v, v.Neg()} {
+			requireFuzzRepresentation(t, val)
+			enc, err := val.MarshalBinary()
+			if err != nil {
+				t.Fatalf("MarshalBinary(%v): %v", val, err)
+			}
+			// AppendBinary with pre-sized buffer.
+			pre := make([]byte, 2, len(enc)+8)
+			pre[0], pre[1] = 0x5A, 0xA5
+			app, err := val.AppendBinary(pre)
+			if err != nil || app[0] != 0x5A || app[1] != 0xA5 || !bytes.Equal(app[2:], enc) {
+				t.Fatalf("AppendBinary(%v) = (%x, %v), want 5aa5+%x", val, app, err, enc)
+			}
+			// Mutate buffer after decode to prove zero aliasing.
+			mut := append([]byte(nil), enc...)
+			var got decimal.Decimal
+			if err := got.UnmarshalBinary(mut); err != nil {
+				t.Fatalf("UnmarshalBinary(%x) for %v: %v", enc, val, err)
+			}
+			requireFuzzRepresentation(t, got)
+			for i := range mut {
+				mut[i] ^= 0xFF
+			}
+			if !sameCohort(got, val) {
+				t.Fatalf("roundtrip %v -> %x -> %v", val, enc, got)
+			}
+			// Tight input-byte and digit budgets.
+			if len(enc) > 1 {
+				if _, err := decimal.BudgetContext(decimal.Budget{MaxInputBytes: uint64(len(enc) - 1)}).UnmarshalBinary(enc); !errors.Is(err, decimal.ErrInsufficientStorage) {
+					t.Fatalf("MaxInputBytes=%d accepted len=%d: %v", len(enc)-1, len(enc), err)
+				}
+			}
+			digits := val.CoefficientDigits()
+			if digits > 1 {
+				if _, err := decimal.BudgetContext(decimal.Budget{MaxDigits: digits - 1}).UnmarshalBinary(enc); !errors.Is(err, decimal.ErrInsufficientStorage) {
+					t.Fatalf("MaxDigits=%d accepted %d-digit %v: %v", digits-1, digits, val, err)
+				}
+			}
+			exactCtx, err := decimal.BudgetContext(decimal.Budget{MaxInputBytes: uint64(len(enc)), MaxDigits: digits}).UnmarshalBinary(enc)
+			requireFuzzRepresentation(t, exactCtx)
+			if err != nil || !sameCohort(exactCtx, val) {
+				t.Fatalf("exact budget UnmarshalBinary(%v) = (%v, %v)", val, exactCtx, err)
+			}
+			// NullDecimal round-trip (valid and invalid).
+			nv := decimal.NullDecimal{Decimal: val, Valid: valid}
+			nenc, err := nv.MarshalBinary()
+			if err != nil {
+				t.Fatalf("NullDecimal.MarshalBinary(%+v): %v", nv, err)
+			}
+			if valid && !bytes.Equal(nenc, enc) {
+				t.Fatalf("valid NullDecimal wire %x != Decimal wire %x", nenc, enc)
+			}
+			if !valid && !bytes.Equal(nenc, []byte{0xFC}) {
+				t.Fatalf("invalid NullDecimal wire %x != fc", nenc)
+			}
+			dst := decimal.NullDecimal{Decimal: prior, Valid: !valid}
+			if err := dst.UnmarshalBinary(nenc); err != nil {
+				t.Fatalf("NullDecimal.UnmarshalBinary(%x): %v", nenc, err)
+			}
+			requireFuzzRepresentation(t, dst.Decimal)
+			if dst.Valid != valid || (valid && !sameCohort(dst.Decimal, val)) || (!valid && (!dst.Decimal.IsZero() || dst.Decimal.Exponent() != 0)) {
+				t.Fatalf("NullDecimal roundtrip %+v -> %x -> %+v", nv, nenc, dst)
+			}
+		}
+	})
+}
+
+// FuzzJSONv2 fuzzes Go 1.27 encoding/json/v2 Marshal/Unmarshal (MarshalJSONTo
+// and UnmarshalJSONFrom, both bare and jsonv2.StringifyNumbers(true) /
+// `json:",string"`), QuotedDecimal, NullQuotedDecimal, and NullDecimal
+// (including JSON whitespace around null and arbitrary byte payloads).
+func FuzzJSONv2(f *testing.F) {
+	for _, seed := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`1.25`, true},
+		{`"1.25"`, true},
+		{`-0.00`, false},
+		{`1e+3`, true},
+		{`null`, false},
+		{" \t\r\n null \n\t ", false},
+		{`"null"`, true},
+		{`"1E-3"`, true},
+		{`"\u0031.25"`, true},
+		{`01`, false},
+		{`1.`, false},
+		{`"NaN"`, false},
+		{`[1]`, false},
+		{`1_000`, false},
+		{`1234567890123456789012345678.123456`, true},
+		{`"-99999999999999999999999999999999999999999999999999.50"`, true},
+		{`""`, false},
+		{`{}`, false},
+		{`true`, false},
+		{`"\ud800"`, false},
+		{`"1.2E+2147483648"`, true},
+	} {
+		f.Add([]byte(seed.raw), seed.valid)
+	}
+	sameCohort := func(a, b decimal.Decimal) bool {
+		return a.Equal(b) && a.Exponent() == b.Exponent() && a.Sign() == b.Sign() && a.String() == b.String()
+	}
+	f.Fuzz(func(t *testing.T, raw []byte, valid bool) {
+		if len(raw) > 2048 {
+			return
+		}
+		prior := decimal.MustParse("-7.25")
+		trimmed := bytes.Trim(raw, " \t\r\n")
+		isNull := bytes.Equal(trimmed, []byte("null"))
+
+		// 1. Bare Decimal via encoding/json/v2 and direct UnmarshalJSONFrom.
+		dDirect := prior
+		if derr := dDirect.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(raw))); derr != nil {
+			requireFuzzRepresentation(t, dDirect)
+			if !sameCohort(dDirect, prior) {
+				t.Fatalf("Decimal.UnmarshalJSONFrom(%q) mutated receiver on error %v: %v", raw, derr, dDirect)
+			}
+		} else {
+			requireFuzzRepresentation(t, dDirect)
+		}
+		d := prior
+		err := jsonv2.Unmarshal(raw, &d)
+		requireFuzzRepresentation(t, d)
+		if err != nil {
+			if _, isDecErr := errors.AsType[*decimal.Error](err); isDecErr && !sameCohort(d, prior) {
+				t.Fatalf("jsonv2.Unmarshal(%q, &Decimal) mutated receiver on decimal error %v: %v", raw, err, d)
+			}
+		} else {
+			// v1 UnmarshalJSON must agree on accepted inputs.
+			var v1 decimal.Decimal
+			if v1err := v1.UnmarshalJSON(raw); v1err != nil || !sameCohort(v1, d) {
+				t.Fatalf("jsonv2 accepted %q (%v) but UnmarshalJSON gave (%v, %v)", raw, d, v1, v1err)
+			}
+			// Bare MarshalJSONTo round-trip.
+			out, merr := jsonv2.Marshal(d)
+			if merr != nil || !json.Valid(out) || len(out) == 0 || out[0] == '"' || string(out) != d.String() {
+				t.Fatalf("jsonv2.Marshal(%v) = (%q, %v)", d, out, merr)
+			}
+			var back decimal.Decimal
+			if uerr := jsonv2.Unmarshal(out, &back); uerr != nil || !sameCohort(back, d) {
+				t.Fatalf("jsonv2 bare roundtrip %q -> %q -> (%v, %v)", raw, out, back, uerr)
+			}
+			// Direct jsontext MarshalJSONTo / UnmarshalJSONFrom round-trip.
+			var buf bytes.Buffer
+			if err := d.MarshalJSONTo(jsontext.NewEncoder(&buf)); err != nil {
+				t.Fatalf("MarshalJSONTo(%v): %v", d, err)
+			}
+			var direct decimal.Decimal
+			if err := direct.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(buf.Bytes()))); err != nil || !sameCohort(direct, d) {
+				t.Fatalf("direct jsontext roundtrip %q -> (%v, %v)", buf.Bytes(), direct, err)
+			}
+			// StringifyNumbers(true) round-trip and bare-number refusal.
+			outStr, merr := jsonv2.Marshal(d, jsonv2.StringifyNumbers(true))
+			if merr != nil || string(outStr) != `"`+d.String()+`"` {
+				t.Fatalf("jsonv2.Marshal(%v, StringifyNumbers) = (%q, %v)", d, outStr, merr)
+			}
+			var backStr decimal.Decimal
+			if uerr := jsonv2.Unmarshal(outStr, &backStr, jsonv2.StringifyNumbers(true)); uerr != nil || !sameCohort(backStr, d) {
+				t.Fatalf("jsonv2 StringifyNumbers roundtrip %q -> (%v, %v)", outStr, backStr, uerr)
+			}
+			var backBareFromStr decimal.Decimal
+			if uerr := jsonv2.Unmarshal(outStr, &backBareFromStr); uerr != nil || !sameCohort(backBareFromStr, d) {
+				t.Fatalf("jsonv2 bare decode of quoted %q -> (%v, %v)", outStr, backBareFromStr, uerr)
+			}
+			kept := prior
+			if uerr := jsonv2.Unmarshal(out, &kept, jsonv2.StringifyNumbers(true)); !errors.Is(uerr, decimal.ErrConversionSyntax) || !sameCohort(kept, prior) {
+				t.Fatalf("jsonv2.Unmarshal bare %q under StringifyNumbers = (%v, %v), want ErrConversionSyntax", out, kept, uerr)
+			}
+		}
+
+		// 2. Decimal under jsonv2.StringifyNumbers(true).
+		dsDirect := prior
+		if derr := dsDirect.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(raw), jsonv2.StringifyNumbers(true))); derr != nil {
+			requireFuzzRepresentation(t, dsDirect)
+			if !sameCohort(dsDirect, prior) {
+				t.Fatalf("Decimal.UnmarshalJSONFrom(%q, StringifyNumbers) mutated receiver on error %v: %v", raw, derr, dsDirect)
+			}
+		} else {
+			requireFuzzRepresentation(t, dsDirect)
+		}
+		ds := prior
+		errS := jsonv2.Unmarshal(raw, &ds, jsonv2.StringifyNumbers(true))
+		requireFuzzRepresentation(t, ds)
+		if errS != nil {
+			if _, isDecErr := errors.AsType[*decimal.Error](errS); isDecErr && !sameCohort(ds, prior) {
+				t.Fatalf("jsonv2.Unmarshal(%q, StringifyNumbers) mutated receiver on decimal error %v: %v", raw, errS, ds)
+			}
+		} else {
+			if len(trimmed) == 0 || trimmed[0] != '"' {
+				t.Fatalf("jsonv2 StringifyNumbers accepted non-string %q -> %v", raw, ds)
+			}
+			if err != nil || !sameCohort(ds, d) {
+				t.Fatalf("jsonv2 StringifyNumbers accepted %q (%v) but bare gave (%v, %v)", raw, ds, d, err)
+			}
+		}
+
+		// 3. QuotedDecimal (v2 + v1).
+		qDirect := decimal.QuotedDecimal{Decimal: prior}
+		if derr := qDirect.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(raw))); derr != nil {
+			requireFuzzRepresentation(t, qDirect.Decimal)
+			if !sameCohort(qDirect.Decimal, prior) {
+				t.Fatalf("QuotedDecimal.UnmarshalJSONFrom(%q) mutated on error %v: %v", raw, derr, qDirect.Decimal)
+			}
+		}
+		q := decimal.QuotedDecimal{Decimal: prior}
+		qerr := jsonv2.Unmarshal(raw, &q)
+		requireFuzzRepresentation(t, q.Decimal)
+		if (qerr == nil) != (err == nil) {
+			t.Fatalf("QuotedDecimal acceptance mismatch on %q: qerr=%v vs err=%v", raw, qerr, err)
+		}
+		if qerr != nil {
+			if _, isDecErr := errors.AsType[*decimal.Error](qerr); isDecErr && !sameCohort(q.Decimal, prior) {
+				t.Fatalf("QuotedDecimal mutated on decimal error %v: %v", qerr, q.Decimal)
+			}
+		} else {
+			if !sameCohort(q.Decimal, d) {
+				t.Fatalf("QuotedDecimal(%q) = %v, want %v", raw, q.Decimal, d)
+			}
+			qout, qmerr := jsonv2.Marshal(q)
+			qoutV1, qmerrV1 := q.MarshalJSON()
+			wantQuoted := `"` + d.String() + `"`
+			if qmerr != nil || qmerrV1 != nil || string(qout) != wantQuoted || string(qoutV1) != wantQuoted {
+				t.Fatalf("QuotedDecimal.Marshal(%v) v2=(%q,%v) v1=(%q,%v), want %q", d, qout, qmerr, qoutV1, qmerrV1, wantQuoted)
+			}
+			var qback decimal.QuotedDecimal
+			if uerr := jsonv2.Unmarshal(qout, &qback); uerr != nil || !sameCohort(qback.Decimal, d) {
+				t.Fatalf("QuotedDecimal roundtrip %q -> (%v, %v)", qout, qback.Decimal, uerr)
+			}
+		}
+
+		// 4. NullDecimal (bare + StringifyNumbers + whitespace around null).
+		ndDirect := decimal.NullOf(prior)
+		if derr := ndDirect.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(raw))); derr != nil {
+			requireFuzzRepresentation(t, ndDirect.Decimal)
+			if !ndDirect.Valid || !sameCohort(ndDirect.Decimal, prior) {
+				t.Fatalf("NullDecimal.UnmarshalJSONFrom(%q) mutated on error %v: %+v", raw, derr, ndDirect)
+			}
+		}
+		nd := decimal.NullOf(prior)
+		nerr := jsonv2.Unmarshal(raw, &nd)
+		requireFuzzRepresentation(t, nd.Decimal)
+		if nerr != nil {
+			if _, isDecErr := errors.AsType[*decimal.Error](nerr); isDecErr && (!nd.Valid || !sameCohort(nd.Decimal, prior)) {
+				t.Fatalf("NullDecimal mutated on decimal error %v: %+v", nerr, nd)
+			}
+		} else {
+			if isNull {
+				if nd.Valid || !nd.Decimal.IsZero() || nd.Decimal.Exponent() != 0 {
+					t.Fatalf("NullDecimal(%q) = %+v, want invalid zero", raw, nd)
+				}
+				if err == nil {
+					t.Fatalf("Decimal accepted null input %q", raw)
+				}
+				// Verify v1 NullDecimal.UnmarshalJSON and v2 StringifyNumbers also handle whitespace around null.
+				ndV1 := decimal.NullOf(prior)
+				if uerr := ndV1.UnmarshalJSON(raw); uerr != nil || ndV1.Valid {
+					t.Fatalf("v1 NullDecimal.UnmarshalJSON(%q) = (%+v, %v)", raw, ndV1, uerr)
+				}
+				ndStr := decimal.NullOf(prior)
+				if uerr := jsonv2.Unmarshal(raw, &ndStr, jsonv2.StringifyNumbers(true)); uerr != nil || ndStr.Valid {
+					t.Fatalf("v2 NullDecimal StringifyNumbers(%q) = (%+v, %v)", raw, ndStr, uerr)
+				}
+				if out, merr := jsonv2.Marshal(nd); merr != nil || string(out) != "null" {
+					t.Fatalf("jsonv2.Marshal(null) = (%q, %v)", out, merr)
+				}
+				if out, merr := jsonv2.Marshal(nd, jsonv2.StringifyNumbers(true)); merr != nil || string(out) != "null" {
+					t.Fatalf("jsonv2.Marshal(null, StringifyNumbers) = (%q, %v)", out, merr)
+				}
+			} else {
+				if !nd.Valid || err != nil || !sameCohort(nd.Decimal, d) {
+					t.Fatalf("NullDecimal(%q) = (%+v, nil) vs Decimal (%v, %v)", raw, nd, d, err)
+				}
+				if out, merr := jsonv2.Marshal(nd); merr != nil || string(out) != d.String() {
+					t.Fatalf("jsonv2.Marshal(NullDecimal(%v)) = (%q, %v)", d, out, merr)
+				}
+				if out, merr := jsonv2.Marshal(nd, jsonv2.StringifyNumbers(true)); merr != nil || string(out) != `"`+d.String()+`"` {
+					t.Fatalf("jsonv2.Marshal(NullDecimal(%v), StringifyNumbers) = (%q, %v)", d, out, merr)
+				}
+			}
+		}
+
+		// 5. NullQuotedDecimal.
+		nqDirect := decimal.NullQuotedDecimal{Decimal: prior, Valid: true}
+		if derr := nqDirect.UnmarshalJSONFrom(jsontext.NewDecoder(bytes.NewReader(raw))); derr != nil {
+			requireFuzzRepresentation(t, nqDirect.Decimal)
+			if !nqDirect.Valid || !sameCohort(nqDirect.Decimal, prior) {
+				t.Fatalf("NullQuotedDecimal.UnmarshalJSONFrom(%q) mutated on error %v: %+v", raw, derr, nqDirect)
+			}
+		}
+		nq := decimal.NullQuotedDecimal{Decimal: prior, Valid: true}
+		nqerr := jsonv2.Unmarshal(raw, &nq)
+		requireFuzzRepresentation(t, nq.Decimal)
+		if (nqerr == nil) != (nerr == nil) {
+			t.Fatalf("NullQuotedDecimal acceptance mismatch on %q: nqerr=%v vs nerr=%v", raw, nqerr, nerr)
+		}
+		if nqerr != nil {
+			if _, isDecErr := errors.AsType[*decimal.Error](nqerr); isDecErr && (!nq.Valid || !sameCohort(nq.Decimal, prior)) {
+				t.Fatalf("NullQuotedDecimal mutated on decimal error %v: %+v", nqerr, nq)
+			}
+		} else {
+			if nq.Valid != nd.Valid || !sameCohort(nq.Decimal, nd.Decimal) {
+				t.Fatalf("NullQuotedDecimal(%q) = %+v, want %+v", raw, nq, nd)
+			}
+			want := "null"
+			if nq.Valid {
+				want = `"` + nq.Decimal.String() + `"`
+			}
+			nqOut, nqmerr := jsonv2.Marshal(nq)
+			nqOutV1, nqmerrV1 := nq.MarshalJSON()
+			if nqmerr != nil || nqmerrV1 != nil || string(nqOut) != want || string(nqOutV1) != want {
+				t.Fatalf("NullQuotedDecimal.Marshal(%+v) v2=(%q,%v) v1=(%q,%v), want %q", nq, nqOut, nqmerr, nqOutV1, nqmerrV1, want)
+			}
+			var nqBack decimal.NullQuotedDecimal
+			if uerr := jsonv2.Unmarshal(nqOut, &nqBack); uerr != nil || nqBack.Valid != nq.Valid || !sameCohort(nqBack.Decimal, nq.Decimal) {
+				t.Fatalf("NullQuotedDecimal roundtrip %q -> (%+v, %v)", nqOut, nqBack, uerr)
+			}
+		}
+
+		// 6. Struct with `json:",string"` tag round-trip for accepted decimals.
+		if err == nil {
+			type wireStruct struct {
+				Bare     decimal.Decimal           `json:"bare"`
+				Str      decimal.Decimal           `json:"str,string"`
+				NullBare decimal.NullDecimal       `json:"null_bare"`
+				NullStr  decimal.NullDecimal       `json:"null_str,string"`
+				Quoted   decimal.QuotedDecimal     `json:"quoted"`
+				NullQ    decimal.NullQuotedDecimal `json:"null_q"`
+			}
+			in := wireStruct{
+				Bare:     d,
+				Str:      d,
+				NullBare: decimal.NullDecimal{Decimal: d, Valid: valid},
+				NullStr:  decimal.NullDecimal{Decimal: d, Valid: valid},
+				Quoted:   decimal.QuotedDecimal{Decimal: d},
+				NullQ:    decimal.NullQuotedDecimal{Decimal: d, Valid: valid},
+			}
+			encoded, merr := jsonv2.Marshal(in)
+			if merr != nil || !json.Valid(encoded) {
+				t.Fatalf("jsonv2.Marshal(wireStruct) = (%q, %v)", encoded, merr)
+			}
+			decoded := wireStruct{
+				Bare:     prior,
+				Str:      prior,
+				NullBare: decimal.NullOf(prior),
+				NullStr:  decimal.NullOf(prior),
+				Quoted:   decimal.QuotedDecimal{Decimal: prior},
+				NullQ:    decimal.NullQuotedDecimal{Decimal: prior, Valid: true},
+			}
+			if uerr := jsonv2.Unmarshal(encoded, &decoded); uerr != nil {
+				t.Fatalf("jsonv2.Unmarshal(wireStruct %q): %v", encoded, uerr)
+			}
+			if !sameCohort(decoded.Bare, d) || !sameCohort(decoded.Str, d) ||
+				!sameCohort(decoded.Quoted.Decimal, d) ||
+				decoded.NullBare.Valid != valid || (valid && !sameCohort(decoded.NullBare.Decimal, d)) ||
+				decoded.NullStr.Valid != valid || (valid && !sameCohort(decoded.NullStr.Decimal, d)) ||
+				decoded.NullQ.Valid != valid || (valid && !sameCohort(decoded.NullQ.Decimal, d)) {
+				t.Fatalf("wireStruct roundtrip mismatch for %q: got %+v", encoded, decoded)
+			}
+		}
+	})
+}
+
+// FuzzParsePrefix checks core/text.ParsePrefix[string] and
+// core/text.ParsePrefix[[]byte] (plus a named ~string type covering SWAR)
+// against core/text.ScanDecimal on the consumed prefix, ensuring exact
+// string/[]byte parity, zero stray exponent consumption, and prefix maximality.
+func FuzzParsePrefix(f *testing.F) {
+	for _, seed := range []string{
+		"0", "-123.45", "+.5e+3", "12.", "1.2E+2147483648",
+		"12.34foo", "12.34,56.78", "12.34e+2,next", "-0.005E-3\x0135=D",
+		"12.34e+2e3", "12.foo", "12.e2,x", ".5xyz", "-.5e1,z",
+		"12e", "12E", "12e+", "12e-", "12e+foo", "12.34E-bar", "12.34e.5",
+		"1E+2147483648,next", "1E-9999999999999999999999999;end",
+		"", ".", ".foo", "+.foo", "-.e2", "+", "-", " 1", "foo123", "e10", "--1",
+		"1234567890123456789012345678901234567890.12345678901234567890e+12,tail",
+	} {
+		f.Add(seed)
+	}
+	type namedString string
+	f.Fuzz(func(t *testing.T, s string) {
+		if len(s) > 4096 {
+			return
+		}
+		b := []byte(s)
+		ps, ns, sts := text.ParsePrefix(s)
+		pb, nb, stb := text.ParsePrefix(b)
+		pn, nn, stn := text.ParsePrefix(namedString(s))
+
+		// Exact parity across string, []byte, and named ~string.
+		if ns != nb || sts != stb || string(pb.Integral) != ps.Integral || string(pb.Fraction) != ps.Fraction || pb.Exponent != ps.Exponent || pb.Negative != ps.Negative {
+			t.Fatalf("ParsePrefix string vs []byte mismatch on %q: (%+v,%d,%v) vs (%+v,%d,%v)", s, ps, ns, sts, pb, nb, stb)
+		}
+		if ns != nn || sts != stn || string(pn.Integral) != ps.Integral || string(pn.Fraction) != ps.Fraction || pn.Exponent != ps.Exponent || pn.Negative != ps.Negative {
+			t.Fatalf("ParsePrefix string vs namedString mismatch on %q: (%+v,%d,%v) vs (%+v,%d,%v)", s, ps, ns, sts, pn, nn, stn)
+		}
+		if ns < 0 || ns > len(s) {
+			t.Fatalf("ParsePrefix(%q) out-of-range consumed=%d", s, ns)
+		}
+
+		if sts == text.ScanSyntax {
+			if ns != 0 || ps.Integral != "" || ps.Fraction != "" || ps.Exponent != 0 || ps.Negative {
+				t.Fatalf("ParsePrefix(%q) ScanSyntax had non-zero result: (%+v, %d)", s, ps, ns)
+			}
+		} else {
+			if ns == 0 || len(ps.Integral)+len(ps.Fraction) == 0 {
+				t.Fatalf("ParsePrefix(%q) non-syntax status %v had empty consumption (%+v, %d)", s, sts, ps, ns)
+			}
+			prefix := s[:ns]
+			last := prefix[ns-1]
+			if last == 'e' || last == 'E' || last == '+' || last == '-' {
+				t.Fatalf("ParsePrefix(%q) consumed stray exponent/sign byte %q in prefix %q", s, last, prefix)
+			}
+			if last == '.' && (len(ps.Integral) == 0 || len(ps.Fraction) != 0) {
+				t.Fatalf("ParsePrefix(%q) trailing dot with parts %+v", s, ps)
+			}
+			// Must agree identically with ScanDecimal on the consumed prefix.
+			sp, sst := text.ScanDecimal(prefix)
+			if sst != sts || sp.Integral != ps.Integral || sp.Fraction != ps.Fraction || sp.Exponent != ps.Exponent || sp.Negative != ps.Negative {
+				t.Fatalf("ParsePrefix(%q) prefix %q disagrees with ScanDecimal: (%+v,%v) vs (%+v,%v)", s, prefix, ps, sts, sp, sst)
+			}
+			// Appending stray exponent tails to a valid prefix must never consume the stray marker.
+			for _, stray := range []string{"e", "E", "e+", "e-", "e+foo", "E-bar", "e.5"} {
+				p2, n2, st2 := text.ParsePrefix(prefix + stray)
+				if n2 != ns || st2 != sts || p2 != ps {
+					t.Fatalf("ParsePrefix(%q + %q) = (%+v,%d,%v), want (%+v,%d,%v)", prefix, stray, p2, n2, st2, ps, ns, sts)
+				}
+			}
+			if sts == text.ScanOK {
+				v, _, err := decimal.ParseContext(decimal.BudgetContext(decimal.Budget{
+					MaxInputBytes: 4096, MaxDigits: 4096,
+				}), prefix)
+				requireFuzzRepresentation(t, v)
+				if err != nil {
+					t.Fatalf("decimal.Parse rejected ScanOK prefix %q: %v", prefix, err)
+				}
+			}
+		}
+
+		// Whole-input ScanDecimal agreement: if full s is valid, ParsePrefix must consume all of s.
+		if fullP, fullSt := text.ScanDecimal(s); fullSt != text.ScanSyntax {
+			if ns != len(s) || sts != fullSt || ps != fullP {
+				t.Fatalf("ScanDecimal accepted full %q (%+v,%v) but ParsePrefix returned (%+v,%d,%v)", s, fullP, fullSt, ps, ns, sts)
+			}
+		}
+
+		// Prefix maximality: no longer prefix s[:k] (k > ns) may be accepted by ScanDecimal.
+		limit := min(len(s), ns+16)
+		for k := ns + 1; k <= limit; k++ {
+			if _, st := text.ScanDecimal(s[:k]); st != text.ScanSyntax {
+				t.Fatalf("ParsePrefix(%q) stopped at %d, but longer prefix %q is valid (%v)", s, ns, s[:k], st)
+			}
+		}
+	})
+}
+
+// FuzzBallTranscendentals fuzzes Tier-1 (p <= 34: Ball128 and Ball256) vs
+// Tier-2 (p > 34: ball.Workspace) and math/big consistency on finite inline
+// decimals across Exp, Ln, Log10, Sin, Cos, Atan, Sinh, Cosh, and Tanh.
+// Verifies no panics or OOMs on extreme inline inputs under budget, exact-or-refuse,
+// all-7-mode monotonicity, Tier-1/Tier-2 enclosure & midpoint tie-breaking,
+// odd/even symmetries, and high-precision mathematical identities.
+func FuzzBallTranscendentals(f *testing.F) {
+	for _, seed := range []struct {
+		op   uint8
+		lo   uint64
+		hi   uint64
+		exp  int16
+		neg  bool
+		prec uint8
+	}{
+		{0, 0, 0, 0, false, 15},
+		{0, 1, 0, 0, false, 15},
+		{0, 1, 0, -20, true, 33},
+		{1, 1, 0, 0, false, 15},
+		{1, 1000000000000000001, 0, -18, false, 33},
+		{2, 1, 0, 53, false, 0},
+		{2, 2, 0, 0, false, 20},
+		{3, 3141592653589793238, 0, -18, false, 16},
+		{4, 1570796326794896619, 0, -18, true, 33},
+		{5, 1, 0, 0, false, 25},
+		{6, 5, 0, -1, true, 12},
+		{7, 1, 0, 0, false, 30},
+		{8, 1234567890123456789, 12345, -22, false, 18},
+		{3, 1, 0, 10000, false, 10},
+		{0, 1, 0, 10000, false, 10},
+	} {
+		f.Add(seed.op, seed.lo, seed.hi, seed.exp, seed.neg, seed.prec)
+	}
+
+	makeInline := func(t *testing.T, lo, hi uint64, exp int32, neg bool) decimal.Decimal {
+		t.Helper()
+		var buf [16]byte
+		binary.BigEndian.PutUint64(buf[0:8], hi)
+		binary.BigEndian.PutUint64(buf[8:16], lo)
+		coeff := buf[:]
+		for len(coeff) > 0 && coeff[0] == 0 {
+			coeff = coeff[1:]
+		}
+		var d decimal.Decimal
+		if err := d.Compose(0, neg && len(coeff) > 0, coeff, exp); err != nil {
+			t.Fatalf("Compose(%d,%d,%d,%v): %v", lo, hi, exp, neg, err)
+		}
+		requireFuzzRepresentation(t, d)
+		return d
+	}
+
+	evalOp := func(ctx decimal.Context, op int, x decimal.Decimal) (decimal.Decimal, decimal.Conditions, error) {
+		switch op {
+		case 0:
+			return ctx.Exp(x)
+		case 1:
+			return ctx.Ln(x)
+		case 2:
+			return ctx.Log10(x)
+		case 3:
+			return ctx.Sin(x)
+		case 4:
+			return ctx.Cos(x)
+		case 5:
+			return ctx.Atan(x)
+		case 6:
+			return ctx.Sinh(x)
+		case 7:
+			return ctx.Cosh(x)
+		default:
+			return ctx.Tanh(x)
+		}
+	}
+
+	opNames := [9]string{"Exp", "Ln", "Log10", "Sin", "Cos", "Atan", "Sinh", "Cosh", "Tanh"}
+	allModes := [7]decimal.RoundingMode{
+		decimal.TowardZero,
+		decimal.AwayFromZero,
+		decimal.TowardPositiveInfinity,
+		decimal.TowardNegativeInfinity,
+		decimal.TiesToEven,
+		decimal.TiesAwayFromZero,
+		decimal.TiesTowardZero,
+	}
+	budget := decimal.Budget{MaxAllocBytes: 4 << 20, MaxWork: 2_000_000, MaxDigits: 2048}
+
+	f.Fuzz(func(t *testing.T, opByte uint8, lo, hi uint64, exp int16, neg bool, precByte uint8) {
+		op := int(opByte % 9)
+		p1 := uint32(1 + precByte%34) // Tier-1: 1..16 (Ball128) and 17..34 (Ball256)
+		p2 := p1 + 36                 // Tier-2: 37..70 (always > 34, ball.Workspace)
+
+		// 1. Extreme unscaled inline input under budget: must never panic or OOM.
+		xRaw := makeInline(t, lo, hi, int32(exp), neg)
+		rawCtx := decimal.MustNewContext(decimal.ContextConfig{
+			Precision: p1,
+			Rounding:  decimal.TiesToEven,
+			Budget:    budget,
+		})
+		rawRes, _, _ := evalOp(rawCtx, op, xRaw)
+		requireFuzzRepresentation(t, rawRes)
+
+		// 2. Domain-normalized inline input with full 128-bit significand for
+		// Tier-1 vs Tier-2, all-mode monotonicity, exact-or-refuse, and identities.
+		digits := int32(xRaw.CoefficientDigits())
+		var targetAdj int32
+		switch op {
+		case 0, 6, 7: // Exp, Sinh, Cosh: |x| up to ~999 (e^|x| <= 10^434)
+			targetAdj = int32(exp%23) - 20 // [-20, 2]
+		case 3, 4: // Sin, Cos: |x| up to ~10^7 (fast range reduction)
+			targetAdj = int32(exp%27) - 20 // [-20, 6]
+		case 1, 2: // Ln, Log10: |x| in [10^-100, 10^100]
+			targetAdj = int32(exp % 101)
+		default: // Atan, Tanh: |x| in [10^-30, 10^30]
+			targetAdj = int32(exp % 31)
+		}
+		normExp := targetAdj - (digits - 1)
+		xm := makeInline(t, lo, hi, normExp, neg)
+
+		// Check Ln / Log10 domain refusals on zero and negative inputs before normalizing positive.
+		if op == 1 || op == 2 {
+			if xm.IsZero() {
+				if r, _, err := rawCtx.Ln(xm); !errors.Is(err, decimal.ErrDivisionByZero) {
+					t.Fatalf("Ln(0) = (%v, %v), want ErrDivisionByZero", r, err)
+				}
+				if r, _, err := rawCtx.Log10(xm); !errors.Is(err, decimal.ErrDivisionByZero) {
+					t.Fatalf("Log10(0) = (%v, %v), want ErrDivisionByZero", r, err)
+				}
+				xm = decimal.One()
+			} else if xm.Sign() < 0 {
+				if r, _, err := evalOp(rawCtx, op, xm); !errors.Is(err, decimal.ErrInvalidOperation) {
+					t.Fatalf("%s(%v) = (%v, %v), want ErrInvalidOperation", opNames[op], xm, r, err)
+				}
+				xm = xm.Abs()
+			}
+		}
+
+		ctxOf := func(p uint32, mode decimal.RoundingMode) decimal.Context {
+			return decimal.MustNewContext(decimal.ContextConfig{
+				Precision: p,
+				Rounding:  mode,
+				Budget:    budget,
+			})
+		}
+
+		// Tier-1 directed enclosure [lo1, hi1].
+		lo1, lc1, err1 := evalOp(ctxOf(p1, decimal.TowardNegativeInfinity), op, xm)
+		hi1, hc1, err2 := evalOp(ctxOf(p1, decimal.TowardPositiveInfinity), op, xm)
+		requireFuzzRepresentation(t, lo1, hi1)
+		if err1 != nil || err2 != nil {
+			t.Fatalf("%s(%v) p=%d directed failed: (%v, %v)", opNames[op], xm, p1, err1, err2)
+		}
+		if lo1.Compare(hi1) > 0 || lc1&decimal.Increased != 0 || hc1&decimal.Decreased != 0 {
+			t.Fatalf("%s(%v) p=%d bad Tier-1 bracket: lo=%v (%v), hi=%v (%v)", opNames[op], xm, p1, lo1, lc1, hi1, hc1)
+		}
+
+		// Tier-2 directed enclosure [lo2, hi2] (p2 > 34 => always Tier-2 ball.Workspace).
+		lo2, lc2, err3 := evalOp(ctxOf(p2, decimal.TowardNegativeInfinity), op, xm)
+		hi2, hc2, err4 := evalOp(ctxOf(p2, decimal.TowardPositiveInfinity), op, xm)
+		requireFuzzRepresentation(t, lo2, hi2)
+		if err3 != nil || err4 != nil {
+			t.Fatalf("%s(%v) p=%d Tier-2 directed failed: (%v, %v)", opNames[op], xm, p2, err3, err4)
+		}
+		if lo2.Compare(hi2) > 0 || lc2&decimal.Increased != 0 || hc2&decimal.Decreased != 0 {
+			t.Fatalf("%s(%v) p=%d bad Tier-2 bracket: lo=%v (%v), hi=%v (%v)", opNames[op], xm, p2, lo2, lc2, hi2, hc2)
+		}
+
+		// Fundamental Tier-1 vs Tier-2 nesting invariant: lo1 <= lo2 <= hi2 <= hi1.
+		if lo1.Compare(lo2) > 0 || hi2.Compare(hi1) > 0 {
+			t.Fatalf("%s(%v) Tier-1 p=%d [%v, %v] does not enclose Tier-2 p=%d [%v, %v]",
+				opNames[op], xm, p1, lo1, hi1, p2, lo2, hi2)
+		}
+
+		// Exact-or-refuse checks: Precision=0 (ExactContext) and Rounding=Exact at p1.
+		exact1, ec1, eerr1 := evalOp(ctxOf(p1, decimal.Exact), op, xm)
+		exact0, ec0, eerr0 := evalOp(decimal.ExactContext().WithBudget(budget), op, xm)
+		requireFuzzRepresentation(t, exact1, exact0)
+		isExactAtP1 := lo1.Equal(hi1)
+		if isExactAtP1 {
+			if eerr1 != nil || !exact1.Equal(lo1) || ec1&decimal.Inexact != 0 || lc1&decimal.Inexact != 0 || hc1&decimal.Inexact != 0 {
+				t.Fatalf("%s(%v) p=%d exact mismatch: exact=(%v,%v,%v), lo=(%v,%v), hi=(%v,%v)",
+					opNames[op], xm, p1, exact1, ec1, eerr1, lo1, lc1, hi1, hc1)
+			}
+			if eerr0 != nil || !exact0.Equal(lo1) || ec0 != 0 {
+				t.Fatalf("%s(%v) ExactContext mismatch on exact value: (%v,%v,%v), want %v", opNames[op], xm, exact0, ec0, eerr0, lo1)
+			}
+		} else {
+			if !errors.Is(eerr1, decimal.ErrInexact) || !exact1.IsZero() {
+				t.Fatalf("%s(%v) p=%d Exact must refuse inexact: got (%v,%v,%v)", opNames[op], xm, p1, exact1, ec1, eerr1)
+			}
+			if eerr0 == nil {
+				// ExactContext succeeded (e.g. Log10(10^k) with >p1 digits): must lie in [lo1, hi1] and [lo2, hi2].
+				if ec0 != 0 || lo1.Compare(exact0) > 0 || exact0.Compare(hi1) > 0 || lo2.Compare(exact0) > 0 || exact0.Compare(hi2) > 0 {
+					t.Fatalf("%s(%v) ExactContext=%v (%v) outside brackets [%v,%v] / [%v,%v]",
+						opNames[op], xm, exact0, ec0, lo1, hi1, lo2, hi2)
+				}
+			} else if !errors.Is(eerr0, decimal.ErrInexact) {
+				t.Fatalf("%s(%v) ExactContext non-inexact error: %v", opNames[op], xm, eerr0)
+			}
+		}
+
+		// All-7-mode monotonicity, enclosure, direction bits, and Tier-2 tie-break check.
+		var byMode [7]decimal.Decimal
+		for i, mode := range allModes {
+			r, c, err := evalOp(ctxOf(p1, mode), op, xm)
+			requireFuzzRepresentation(t, r)
+			if err != nil {
+				t.Fatalf("%s(%v) p=%d %v: %v", opNames[op], xm, p1, mode, err)
+			}
+			if r.CoefficientDigits() > uint64(p1) {
+				t.Fatalf("%s(%v) p=%d %v returned %d digits: %v", opNames[op], xm, p1, mode, r.CoefficientDigits(), r)
+			}
+			if !r.Equal(lo1) && !r.Equal(hi1) {
+				t.Fatalf("%s(%v) p=%d %v = %v not in {%v, %v}", opNames[op], xm, p1, mode, r, lo1, hi1)
+			}
+			if (c&decimal.Inexact != 0) != !isExactAtP1 {
+				t.Fatalf("%s(%v) p=%d %v Inexact bit %v disagrees with exact=%v", opNames[op], xm, p1, mode, c, isExactAtP1)
+			}
+			if !isExactAtP1 {
+				wantDir := -1
+				if r.Equal(hi1) {
+					wantDir = 1
+				}
+				if c.Direction() != wantDir {
+					t.Fatalf("%s(%v) p=%d %v = %v dir=%d, want %d (cond=%v)", opNames[op], xm, p1, mode, r, c.Direction(), wantDir, c)
+				}
+			}
+			byMode[i] = r
+		}
+		// Directional ordering checks across modes.
+		rTZ, rAFZ, rPos, rNeg, rTE, rTA, rTT := byMode[0], byMode[1], byMode[2], byMode[3], byMode[4], byMode[5], byMode[6]
+		if !rNeg.Equal(lo1) || !rPos.Equal(hi1) {
+			t.Fatalf("%s(%v) p=%d directed mismatch", opNames[op], xm, p1)
+		}
+		if !isExactAtP1 {
+			if lo1.Sign() >= 0 && hi1.Sign() > 0 {
+				if !rTZ.Equal(lo1) || !rAFZ.Equal(hi1) || rTT.Compare(rTA) > 0 {
+					t.Fatalf("%s(%v) p=%d positive monotonicity failed: tz=%v afz=%v tt=%v ta=%v", opNames[op], xm, p1, rTZ, rAFZ, rTT, rTA)
+				}
+			} else if hi1.Sign() <= 0 && lo1.Sign() < 0 {
+				if !rTZ.Equal(hi1) || !rAFZ.Equal(lo1) || rTT.Compare(rTA) < 0 {
+					t.Fatalf("%s(%v) p=%d negative monotonicity failed: tz=%v afz=%v tt=%v ta=%v", opNames[op], xm, p1, rTZ, rAFZ, rTT, rTA)
+				}
+			}
+			// Compare midpoint of [lo1, hi1] against Tier-2 [lo2, hi2] in exact math/big.Rat.
+			rLo1, ok1 := lo1.Rat(nil)
+			rHi1, ok2 := hi1.Rat(nil)
+			rLo2, ok3 := lo2.Rat(nil)
+			rHi2, ok4 := hi2.Rat(nil)
+			if ok1 == nil && ok2 == nil && ok3 == nil && ok4 == nil {
+				mid := new(big.Rat).Quo(new(big.Rat).Add(rLo1, rHi1), big.NewRat(2, 1))
+				if rHi2.Cmp(mid) < 0 {
+					if !rTE.Equal(lo1) || !rTA.Equal(lo1) || !rTT.Equal(lo1) {
+						t.Fatalf("%s(%v) p=%d Tier-2 %v < mid %s, but ties chose (%v,%v,%v) != lo=%v",
+							opNames[op], xm, p1, hi2, mid.FloatString(20), rTE, rTA, rTT, lo1)
+					}
+				} else if rLo2.Cmp(mid) > 0 {
+					if !rTE.Equal(hi1) || !rTA.Equal(hi1) || !rTT.Equal(hi1) {
+						t.Fatalf("%s(%v) p=%d Tier-2 %v > mid %s, but ties chose (%v,%v,%v) != hi=%v",
+							opNames[op], xm, p1, lo2, mid.FloatString(20), rTE, rTA, rTT, hi1)
+					}
+				}
+			}
+		}
+
+		// Odd/even symmetry & high-precision mathematical identities at p2 (Tier-2) / p1 (Tier-1).
+		ctxP2 := ctxOf(p2, decimal.TiesToEven)
+		ctxP1 := ctxOf(p1, decimal.TiesToEven)
+		tol := decimal.New(1, -25) // 1e-25 (p2 >= 37 gives >= 36 digits of accuracy)
+		switch op {
+		case 0: // Exp(x) * Exp(-x) == 1
+			if xm.Abs().Compare(decimal.New(200, 0)) <= 0 {
+				ep, _, errA := ctxP2.Exp(xm)
+				em, _, errB := ctxP2.Exp(xm.Neg())
+				if errA == nil && errB == nil {
+					prod, _, errP := ctxP2.Mul(ep, em)
+					if errP == nil {
+						diff, _, _ := ctxP2.Sub(prod, decimal.One())
+						if diff.Abs().Compare(tol) > 0 {
+							t.Fatalf("Exp(%v)*Exp(-%v) = %v, diff from 1 is %v", xm, xm, prod, diff)
+						}
+					}
+				}
+			}
+		case 1: // Exp(Ln(x)) == x
+			lnx, _, errA := ctxP2.Ln(xm)
+			if errA == nil {
+				ex, _, errB := ctxP2.Exp(lnx)
+				if errB == nil {
+					diff, _, _ := ctxP2.Sub(ex, xm)
+					scale, _, _ := ctxP2.Mul(xm.Abs(), tol)
+					if diff.Abs().Compare(scale) > 0 {
+						t.Fatalf("Exp(Ln(%v)) = %v (diff %v > %v)", xm, ex, diff, scale)
+					}
+				}
+			}
+		case 2: // Log10(x) * Ln(10) == Ln(x)
+			if !xm.Equal(decimal.One()) {
+				lnx, _, errA := ctxP2.Ln(xm)
+				ln10, _, errB := ctxP2.Ln(decimal.New(10, 0))
+				l10, _, errC := ctxP2.Log10(xm)
+				if errA == nil && errB == nil && errC == nil {
+					prod, _, errP := ctxP2.Mul(l10, ln10)
+					if errP == nil {
+						diff, _, _ := ctxP2.Sub(prod, lnx)
+						scale, _, _ := ctxP2.Mul(lnx.Abs(), tol)
+						if scale.Compare(tol) < 0 {
+							scale = tol
+						}
+						if diff.Abs().Compare(scale) > 0 {
+							t.Fatalf("Log10(%v)*Ln(10) = %v vs Ln = %v (diff %v)", xm, prod, lnx, diff)
+						}
+					}
+				}
+			}
+		case 3, 4: // Sin^2 + Cos^2 == 1 and odd/even symmetry
+			sv, _, errA := ctxP2.Sin(xm)
+			cv, _, errB := ctxP2.Cos(xm)
+			if errA == nil && errB == nil {
+				s2, _, _ := ctxP2.Mul(sv, sv)
+				c2, _, _ := ctxP2.Mul(cv, cv)
+				sum, _, _ := ctxP2.Add(s2, c2)
+				diff, _, _ := ctxP2.Sub(sum, decimal.One())
+				if diff.Abs().Compare(tol) > 0 {
+					t.Fatalf("Sin(%v)^2+Cos(%v)^2 = %v (diff %v)", xm, xm, sum, diff)
+				}
+			}
+			negVal, _, errN := evalOp(ctxP1, op, xm.Neg())
+			if errN != nil {
+				t.Fatalf("%s(-%v) p=%d: %v", opNames[op], xm, p1, errN)
+			}
+			wantSym := rTE
+			if op == 3 {
+				wantSym = rTE.Neg()
+			}
+			if !negVal.Equal(wantSym) {
+				t.Fatalf("%s symmetry mismatch for %v p=%d: got %v, want %v", opNames[op], xm, p1, negVal, wantSym)
+			}
+		case 5: // Atan(-x) == -Atan(x) and Tan(Atan(x)) == x for |x| <= 10
+			negVal, _, errN := ctxP1.Atan(xm.Neg())
+			if errN != nil || !negVal.Equal(rTE.Neg()) {
+				t.Fatalf("Atan(-%v) p=%d = (%v, %v), want %v", xm, p1, negVal, errN, rTE.Neg())
+			}
+			if !xm.IsZero() && xm.Abs().Compare(decimal.New(10, 0)) <= 0 {
+				av, _, errA := ctxP2.Atan(xm)
+				if errA == nil {
+					tv, _, errT := ctxP2.Tan(av)
+					if errT == nil {
+						diff, _, _ := ctxP2.Sub(tv, xm)
+						scale, _, _ := ctxP2.Mul(xm.Abs(), tol)
+						if scale.Compare(tol) < 0 {
+							scale = tol
+						}
+						if diff.Abs().Compare(scale) > 0 {
+							t.Fatalf("Tan(Atan(%v)) = %v (diff %v)", xm, tv, diff)
+						}
+					}
+				}
+			}
+		case 6, 7: // Cosh^2 - Sinh^2 == 1 (for |x| <= 10) and odd/even symmetry
+			negVal, _, errN := evalOp(ctxP1, op, xm.Neg())
+			if errN != nil {
+				t.Fatalf("%s(-%v) p=%d: %v", opNames[op], xm, p1, errN)
+			}
+			wantSym := rTE
+			if op == 6 {
+				wantSym = rTE.Neg()
+			}
+			if !negVal.Equal(wantSym) {
+				t.Fatalf("%s symmetry mismatch for %v p=%d: got %v, want %v", opNames[op], xm, p1, negVal, wantSym)
+			}
+			if xm.Abs().Compare(decimal.New(10, 0)) <= 0 {
+				sv, _, errA := ctxP2.Sinh(xm)
+				cv, _, errB := ctxP2.Cosh(xm)
+				if errA == nil && errB == nil {
+					c2, _, _ := ctxP2.Mul(cv, cv)
+					s2, _, _ := ctxP2.Mul(sv, sv)
+					res, _, _ := ctxP2.Sub(c2, s2)
+					diff, _, _ := ctxP2.Sub(res, decimal.One())
+					if diff.Abs().Compare(decimal.New(1, -20)) > 0 {
+						t.Fatalf("Cosh(%v)^2-Sinh(%v)^2 = %v (diff %v)", xm, xm, res, diff)
+					}
+				}
+			}
+		case 8: // Tanh(-x) == -Tanh(x) and Tanh(x) == Sinh(x)/Cosh(x)
+			negVal, _, errN := ctxP1.Tanh(xm.Neg())
+			if errN != nil || !negVal.Equal(rTE.Neg()) {
+				t.Fatalf("Tanh(-%v) p=%d = (%v, %v), want %v", xm, p1, negVal, errN, rTE.Neg())
+			}
+			if xm.Abs().Compare(decimal.New(200, 0)) <= 0 {
+				sv, _, errA := ctxP2.Sinh(xm)
+				cv, _, errB := ctxP2.Cosh(xm)
+				tv, _, errC := ctxP2.Tanh(xm)
+				if errA == nil && errB == nil && errC == nil {
+					q, _, errQ := ctxP2.Div(sv, cv)
+					if errQ == nil {
+						diff, _, _ := ctxP2.Sub(q, tv)
+						if diff.Abs().Compare(tol) > 0 {
+							t.Fatalf("Sinh(%v)/Cosh(%v) = %v vs Tanh = %v (diff %v)", xm, xm, q, tv, diff)
+						}
+					}
+				}
 			}
 		}
 	})

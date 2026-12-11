@@ -104,7 +104,7 @@ func (b Ball) ScalePow2(shift int64) Ball {
 // is goroutine-local and must not be shared concurrently without external
 // synchronization.
 type Workspace struct {
-	inline  [256]uint64
+	inline  [32]uint64
 	scratch []uint64
 	used    int
 
@@ -124,13 +124,161 @@ type Workspace struct {
 	aborted    bool
 }
 
+// Single-allocation Workspace + scratch slabs sized to fit Go's allocator size
+// classes and 8 KiB heap pages without internal fragmentation.
+type wsSlab4K struct {
+	ws  Workspace
+	buf [448]uint64
+}
+type wsSlab8K struct {
+	ws  Workspace
+	buf [960]uint64
+}
+type wsSlab12K struct {
+	ws  Workspace
+	buf [1472]uint64
+}
+type wsSlab16K struct {
+	ws  Workspace
+	buf [1984]uint64
+}
+type wsSlab20K struct {
+	ws  Workspace
+	buf [2496]uint64
+}
+type wsSlab24K struct {
+	ws  Workspace
+	buf [3008]uint64
+}
+type wsSlab32K struct {
+	ws  Workspace
+	buf [4032]uint64
+}
+type wsSlab40K struct {
+	ws  Workspace
+	buf [5056]uint64
+}
+type wsSlab48K struct {
+	ws  Workspace
+	buf [6080]uint64
+}
+type wsSlab56K struct {
+	ws  Workspace
+	buf [7104]uint64
+}
+type wsSlab64K struct {
+	ws  Workspace
+	buf [8128]uint64
+}
+type wsSlab96K struct {
+	ws  Workspace
+	buf [12224]uint64
+}
+type wsSlab128K struct {
+	ws  Workspace
+	buf [16320]uint64
+}
+
 // NewWorkspace allocates a Workspace pre-sized to initialWords uint64 words.
+// Sizes up to 16320 words allocate the Workspace header and backing buffer in
+// a single heap object.
 func NewWorkspace(initialWords int) *Workspace {
-	ws := &Workspace{}
-	if initialWords > len(ws.inline) {
-		ws.scratch = make([]uint64, initialWords)
+	switch {
+	case initialWords <= len(Workspace{}.inline):
+		return &Workspace{}
+	case initialWords <= 448:
+		s := new(wsSlab4K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 960:
+		s := new(wsSlab8K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 1472:
+		s := new(wsSlab12K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 1984:
+		s := new(wsSlab16K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 2496:
+		s := new(wsSlab20K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 3008:
+		s := new(wsSlab24K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 4032:
+		s := new(wsSlab32K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 5056:
+		s := new(wsSlab40K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 6080:
+		s := new(wsSlab48K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 7104:
+		s := new(wsSlab56K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 8128:
+		s := new(wsSlab64K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 12224:
+		s := new(wsSlab96K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	case initialWords <= 16320:
+		s := new(wsSlab128K)
+		s.ws.scratch = s.buf[:]
+		return &s.ws
+	default:
+		return &Workspace{scratch: make([]uint64, initialWords)}
 	}
-	return ws
+}
+
+// WorkspaceAllocBytes returns a conservative upper bound in bytes on the heap
+// allocation performed by NewWorkspace(initialWords).
+func WorkspaceAllocBytes(initialWords int) uint64 {
+	switch {
+	case initialWords <= len(Workspace{}.inline):
+		return 512
+	case initialWords <= 448:
+		return 4 << 10
+	case initialWords <= 960:
+		return 8 << 10
+	case initialWords <= 1472:
+		return 12 << 10
+	case initialWords <= 1984:
+		return 16 << 10
+	case initialWords <= 2496:
+		return 20 << 10
+	case initialWords <= 3008:
+		return 24 << 10
+	case initialWords <= 4032:
+		return 32 << 10
+	case initialWords <= 5056:
+		return 40 << 10
+	case initialWords <= 6080:
+		return 48 << 10
+	case initialWords <= 7104:
+		return 56 << 10
+	case initialWords <= 8128:
+		return 64 << 10
+	case initialWords <= 12224:
+		return 96 << 10
+	case initialWords <= 16320:
+		return 128 << 10
+	default:
+		// Two allocations: Workspace header (~512 B) + backing slice (8 KiB page-rounded).
+		return uint64(initialWords)*8 + (8 << 10)
+	}
 }
 
 // Reset rewinds the workspace cursor and clears step counters/abort state so
@@ -236,7 +384,7 @@ func (w *Workspace) reserveRaw(n int) []uint64 {
 			w.used = end
 			return out
 		}
-		grow := max(end, len(w.inline)*2)
+		grow := max(end, 512)
 		w.scratch = make([]uint64, grow)
 		copy(w.scratch[:w.used], w.inline[:w.used])
 	} else if end > len(w.scratch) {

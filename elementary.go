@@ -7,6 +7,7 @@ import (
 	"math/bits"
 
 	"github.com/0xCarbon/decimal/core/ball"
+	"github.com/0xCarbon/decimal/core/limbs"
 	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
@@ -183,6 +184,13 @@ func ballFinishOverflow(meter *evaluationMeter, neg bool, ctx Context, op string
 	heap := publishBytes(&tally, p, uint64(n18))
 	if tally.Overflow {
 		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	if heap != 0 && meter.budget.MaxAllocBytes != 0 {
+		next, carry := bits.Add64(meter.allocBytes, heap, 0)
+		if carry != 0 || next > meter.budget.MaxAllocBytes {
+			return Decimal{}, 0, evaluationFailure(op, meter.allocRefusal())
+		}
+		meter.allocBytes = next
 	}
 	if s := meter.phase(p, heap); s.code != 0 {
 		return Decimal{}, 0, evaluationFailure(op, s)
@@ -741,6 +749,13 @@ func ballPublish18(meter *evaluationMeter, r []uint64, exponent int64, neg bool,
 	if tally.Overflow {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
+	if heap != 0 && meter.budget.MaxAllocBytes != 0 {
+		next, carry := bits.Add64(meter.allocBytes, heap, 0)
+		if carry != 0 || next > meter.budget.MaxAllocBytes {
+			return Decimal{}, evaluationFailure(op, meter.allocRefusal())
+		}
+		meter.allocBytes = next
+	}
 	if s := meter.phase(n, heap); s.code != 0 {
 		return Decimal{}, evaluationFailure(op, s)
 	}
@@ -776,9 +791,89 @@ func ballPublishVerdict(meter *evaluationMeter, out divOutcome, verdict contextV
 	return contextOutcome(res, out.events, ctx.traps, op)
 }
 
-// ballWorkspaceBytes is the conservative Go object size of a heap-allocated
-// ball.Workspace (inline [256]uint64 plus header and constant-cache fields).
-const ballWorkspaceBytes = 256*8 + 256
+// ballWorkspaceBytes is the conservative Go object size of a minimal
+// heap-allocated ball.Workspace (inline [32]uint64 plus header and cache fields).
+const ballWorkspaceBytes = 512
+
+func opBaseName(op string) string {
+	for i := len(op) - 1; i >= 0; i-- {
+		if op[i] == '.' {
+			return op[i+1:]
+		}
+	}
+	return op
+}
+
+func intSqrt(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	x := 1 << ((bits.Len(uint(n)) + 1) / 2)
+	for {
+		y := (x + n/x) / 2
+		if y >= x {
+			return x
+		}
+		x = y
+	}
+}
+
+// ballStageWords estimates the peak Workspace uint64 word capacity needed for
+// one Tier-2 certification stage at precBits for op, sized to avoid repeated
+// doubling reallocations while keeping per-call memory tight.
+func ballStageWords(precBits int, op string) int {
+	wp := precBits/64 + 4
+	if precBits <= 192 {
+		return min(448, wp*40)
+	}
+	var balls int
+	switch opBaseName(op) {
+	case "Exp", "Sinh", "Cosh", "Tanh":
+		s := min(40, max(4, intSqrt(precBits/2)))
+		n := precBits/(s+4) + 8
+		balls = 2*n + s + 28
+	case "Sin", "Cos", "Tan":
+		s := min(40, max(4, intSqrt(precBits/2)))
+		n := precBits/(2*s+8) + 6
+		balls = 4*n + 3*s + 40
+	case "Ln", "Log10", "PowDecimal":
+		if precBits < 1536 {
+			r := min(8, max(4, precBits/100+4))
+			n := (precBits+64)/(2*r-3) + 4
+			balls = 2*n + 6*r + 16
+		} else {
+			balls = 128
+		}
+	case "Acos", "Atan2", "Asinh", "Acosh":
+		h := min(7, max(2, bits.Len(uint(precBits))-6))
+		n := (precBits+64)/(2*h+2) + 8
+		balls = 2*n + 12*h + 48
+	default: // Atan, Asin, Atanh
+		h := min(7, max(2, bits.Len(uint(precBits))-6))
+		n := (precBits+64)/(2*h+3) + 6
+		balls = 2*n + 10*h + 36
+	}
+	if precBits > 4096 {
+		// Ensure room for Chudnovsky pi binary-splitting scratch (~16 * wp)
+		// alongside the caller's working balls.
+		balls = max(balls, 96)
+	}
+	if balls > math.MaxInt/wp {
+		return math.MaxInt / 8
+	}
+	return balls * wp
+}
+
+// ballCacheReserveBytes returns a conservative byte allowance for Workspace
+// constant caches (pi, ln2, ln10) populated when precBits exceeds the 4096-bit
+// precomputed tables.
+func ballCacheReserveBytes(precBits int) uint64 {
+	if precBits <= 4000 {
+		return 0
+	}
+	words := uint64((precBits+192)/64 + 4)
+	return words * 8 * 3
+}
 
 // ballApproxAdj returns floor(bitPos * log10(2)) within +-1 for |bitPos| <= 2^62.
 func ballApproxAdj(bitPos int64) int64 {
@@ -835,18 +930,31 @@ func ballCertify(
 	}
 	precBits = (precBits + 63) &^ 63
 
+	if precBits <= 0 || precBits > math.MaxInt/64 {
+		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	initWords := ballStageWords(precBits, op)
+
 	budgeted := budget.MaxWork != 0 || budget.MaxAllocBytes != 0
 	var wsTicket evaluationAllocation
 	hasWSTicket := false
 	if ws == nil {
 		if budgeted {
-			ticket, s := meter.admitObject(ballWorkspaceBytes)
+			wsBytes := ball.WorkspaceAllocBytes(initWords)
+			ticket, s := meter.admitObject(wsBytes)
 			if s.code != 0 {
 				return Decimal{}, 0, evaluationFailure(op, s)
 			}
 			wsTicket, hasWSTicket = ticket, true
+			if cacheBytes := ballCacheReserveBytes(precBits); cacheBytes > 0 {
+				ct, cs := meter.admitObject(cacheBytes)
+				if cs.code != 0 {
+					return Decimal{}, 0, evaluationFailure(op, cs)
+				}
+				meter.release(ct)
+			}
 		}
-		ws = new(ball.Workspace)
+		ws = ball.NewWorkspace(initWords)
 	} else {
 		ws.ChargeFunc = nil
 		ws.MaxSteps = 0
@@ -870,12 +978,13 @@ func ballCertify(
 		if precBits <= 0 || precBits > math.MaxInt/64 {
 			return Decimal{}, 0, newError(op, ErrInsufficientStorage)
 		}
-		if budgeted {
-			// Admit scratch growth before core/ball allocates heap memory.
-			wordsPerBall := (precBits+128)/64 + 4
-			needWords := wordsPerBall * 64
-			if needWords > ws.ScratchLen() {
+		needWords := ballStageWords(precBits, op)
+		if needWords > ws.ScratchLen() {
+			if budgeted {
 				bytes, ok := arithmeticMul(uint64(needWords), 8)
+				if ok {
+					bytes, ok = arithmeticAdd(bytes, ballCacheReserveBytes(precBits))
+				}
 				if !ok {
 					if budget.MaxWork != 0 {
 						return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
@@ -890,8 +999,27 @@ func ballCertify(
 					meter.release(liveTicket)
 				}
 				liveTicket, hasTicket = ticket, true
-				ws.Prealloc(needWords)
 			}
+			ws.Prealloc(needWords)
+		}
+		if budgeted {
+			if cacheBytes := ballCacheReserveBytes(precBits); cacheBytes > 0 && needWords > initWords {
+				ct, cs := meter.admitObject(cacheBytes)
+				if cs.code != 0 {
+					return Decimal{}, 0, evaluationFailure(op, cs)
+				}
+				meter.release(ct)
+			}
+			if radixWords := limbs.FromWords64ArenaLimbs((precBits+128)/64 + 4); radixWords > 0 {
+				if rb, ok := arithmeticMul(uint64(radixWords), 8); ok {
+					rt, rs := meter.admitObject(rb)
+					if rs.code != 0 {
+						return Decimal{}, 0, evaluationFailure(op, rs)
+					}
+					meter.release(rt)
+				}
+			}
+			wordsPerBall := (precBits+128)/64 + 4
 			if s := meter.phase(uint64(wordsPerBall), 0); s.code != 0 {
 				return Decimal{}, 0, evaluationFailure(op, s)
 			}
@@ -1032,7 +1160,10 @@ func ballAdmitExtraBits(meter *evaluationMeter, extraBits int64, op string) erro
 		return nil
 	}
 	words := uint64((extraBits+63)/64 + 8)
-	bytes, ok := arithmeticMul(words, 64*8)
+	bytes, ok := arithmeticMul(words, 128*8)
+	if ok {
+		bytes, ok = arithmeticAdd(bytes, 16<<10)
+	}
 	if !ok {
 		if meter.budget.MaxWork != 0 {
 			return evaluationFailure(op, meter.unitRefusal())
