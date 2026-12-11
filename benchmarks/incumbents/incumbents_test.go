@@ -99,7 +99,6 @@ func runIncumbents(b *testing.B, family string) {
 	}
 }
 
-func ratText(s string) (*big.Rat, error)         { return workloads.RatText(s) }
 func sameValue(got string, want *big.Rat) error  { return workloads.SameValue(got, want) }
 func mustRat(s string) *big.Rat                  { return workloads.MustRat(s) }
 func eachIndex(n int, f func(i int) error) error { return workloads.EachIndex(n, f) }

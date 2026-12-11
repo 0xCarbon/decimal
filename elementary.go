@@ -791,10 +791,6 @@ func ballPublishVerdict(meter *evaluationMeter, out divOutcome, verdict contextV
 	return contextOutcome(res, out.events, ctx.traps, op)
 }
 
-// ballWorkspaceBytes is the conservative Go object size of a minimal
-// heap-allocated ball.Workspace (inline [32]uint64 plus header and cache fields).
-const ballWorkspaceBytes = 512
-
 func opBaseName(op string) string {
 	for i := len(op) - 1; i >= 0; i-- {
 		if op[i] == '.' {

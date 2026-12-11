@@ -106,15 +106,6 @@ func (l limits) checkAlloc(op string, rawBytes uint64) error {
 	return nil
 }
 
-// checkAllocBound verifies that an already-bounded heap byte count fits
-// within l.MaxAllocBytes.
-func (l limits) checkAllocBound(op string, bound uint64) error {
-	if l.MaxAllocBytes != 0 && bound > l.MaxAllocBytes {
-		return budgetError(op, AxisAllocBytes, l.MaxAllocBytes)
-	}
-	return nil
-}
-
 // checkDigits verifies that a result of digits fits within l.MaxDigits.
 func (l limits) checkDigits(op string, digits uint64, ok bool) error {
 	if l.MaxDigits != 0 && (!ok || digits > l.MaxDigits) {

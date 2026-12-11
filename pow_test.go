@@ -1499,38 +1499,6 @@ func TestPowLogBracket(t *testing.T) {
 	}
 }
 
-// TestPowLog2Bits checks the repeated-squaring kernel of the bracket on
-// its own: for random y = Y·2⁻⁶³ ∈ [1, 2) (uniform, and just above 1, √2
-// and 2^(1/4)), the rounding-down bits B and rounding-up bits B′ satisfy
-// B·2⁻⁶² ≤ log2 y < (B′+1)·2⁻⁶² against the 192-bit atanh logarithm, and
-// B′ − B ≤ 2.
-func TestPowLog2Bits(t *testing.T) {
-	t.Parallel()
-	r := rand.New(rand.NewPCG(53, 51))
-	const prec = powTestLnPrec
-	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
-	unit := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetInt64(1), -62)
-	anchors := []uint64{1 << 63, 13043817825332782212, 10968499437862720130}
-	cases := 8000
-	if testing.Short() {
-		cases = 2000
-	}
-	for i := range cases {
-		y := uint64(1)<<63 | r.Uint64()
-		if i%2 == 0 {
-			y = anchors[r.IntN(len(anchors))] + r.Uint64()>>uint(8+r.IntN(56))
-		}
-		v := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetUint64(y), -63)
-		log2 := new(big.Float).SetPrec(prec).Quo(powTestLnUnitInterval(v), ln2)
-		down, up := powLog2(y, false), powLog2(y, true)
-		lo := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(down), unit)
-		hi := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(up+1), unit)
-		if lo.Cmp(log2) > 0 || hi.Cmp(log2) <= 0 || up-down > 2 {
-			t.Fatalf("y = %d·2⁻⁶³: bits [%d, %d+1] miss log2 y = %s", y, down, up, log2.Text('g', 30))
-		}
-	}
-}
-
 // TestPowLevelRejectsExactValues pins the acceptance rule of a truncated
 // level where the public path cannot reach it: a
 // level whose width holds the whole power computes C^m exactly, and must

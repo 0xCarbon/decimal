@@ -34,12 +34,6 @@ func TestTallyAndCheckedOps(t *testing.T) {
 	if _, ok := CheckedAdd(math.MaxUint64, 1); ok {
 		t.Fatal("CheckedAdd(MaxUint64, 1) succeeded")
 	}
-	if v, ok := CheckedMul(12, 13); !ok || v != 156 {
-		t.Fatalf("CheckedMul(12,13) = (%d,%v)", v, ok)
-	}
-	if _, ok := CheckedMul(math.MaxUint64, 2); ok {
-		t.Fatal("CheckedMul(MaxUint64, 2) succeeded")
-	}
 }
 
 func TestAllocBoundAndRoundPage(t *testing.T) {
@@ -114,34 +108,5 @@ func TestTargetsAndLimits(t *testing.T) {
 	}
 	if t32 := TargetFor(32); t32.WordBits != 32 || t32.MaxObjectBytes == 0 || t32.MaxAddressBytes == 0 {
 		t.Fatalf("TargetFor(32) = %+v", t32)
-	}
-}
-
-func TestSafeBitLengthAndAdmitted(t *testing.T) {
-	t.Parallel()
-	if n, ok := SafeBitLength(1, 1, 64); !ok || n != 1 {
-		t.Fatalf("SafeBitLength(1,1,64) = (%d,%v)", n, ok)
-	}
-	if n, ok := SafeBitLength(2, 0x8000_0000_0000_0000, 64); !ok || n != 128 {
-		t.Fatalf("SafeBitLength(2,MSB,64) = (%d,%v)", n, ok)
-	}
-	if n, ok := SafeBitLength(3, 1<<31, 32); !ok || n != 96 {
-		t.Fatalf("SafeBitLength(3,MSB32,32) = (%d,%v)", n, ok)
-	}
-	if _, ok := SafeBitLength(0, 1, 64); ok {
-		t.Fatal("SafeBitLength(0,1,64) succeeded")
-	}
-	if _, ok := SafeBitLength(1, 0, 64); ok {
-		t.Fatal("SafeBitLength(1,0,64) succeeded")
-	}
-	if _, ok := SafeBitLength(1, 1<<32, 32); ok {
-		t.Fatal("SafeBitLength with top>32 bits on 32-bit target succeeded")
-	}
-	if _, ok := SafeBitLength(math.MaxUint64, 1, 64); ok {
-		t.Fatal("SafeBitLength overflow succeeded")
-	}
-
-	if !Admitted(0, math.MaxUint64) || !Admitted(10, 10) || Admitted(10, 11) {
-		t.Fatal("Admitted semantics broken")
 	}
 }

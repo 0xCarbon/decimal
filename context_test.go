@@ -3106,18 +3106,6 @@ func mulWithContextAndBudget(d, o Decimal, ctx Context, b Budget) (Decimal, Cond
 	return ctx.WithBudget(b).Mul(d, o)
 }
 
-func quantizeWithContextAndBudget(d Decimal, e int32, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return ctx.WithBudget(b).Quantize(d, e)
-}
-
-func roundToIntegralWithContextAndBudget(d Decimal, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return ctx.WithBudget(b).RoundToIntegral(d)
-}
-
-func fromRatWithContextAndBudget(r *big.Rat, ctx Context, b Budget) (Decimal, Conditions, error) {
-	return ctx.WithBudget(b).FromRat(r)
-}
-
 // TestContextDerivations checks that WithPrecision, WithRounding, WithGuards
 // and WithoutGuards change exactly one component, keep the budget, validate
 // as NewContext validates (hand-derived invalid cases), never mutate the

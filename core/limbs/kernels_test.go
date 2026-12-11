@@ -15,15 +15,6 @@ import (
 	"github.com/0xCarbon/decimal/core/limbs"
 )
 
-func limbsToBigFast(s []uint64) *big.Int {
-	s = limbs.Trim(s)
-	if len(s) == 0 {
-		return new(big.Int)
-	}
-	b := limbs.AppendBigEndianBytes(nil, s)
-	return new(big.Int).SetBytes(b)
-}
-
 func maxLimbs(n int) []uint64 {
 	s := make([]uint64, n)
 	for i := range s {

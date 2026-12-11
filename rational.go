@@ -737,20 +737,6 @@ func ratExactTerms(bn, bd, bMax, m uint64) (charge, operandWords, quotientBound 
 	return charge, operands, uc, ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
 }
 
-// ratExactWorst is the bare tariff's maximum over every denominator of bd
-// bits, whatever its trailing zero bits a ∈ [0, bd−1]: the
-// loop term decreases in a (maximum at a = 0), and max(a, bMax(a)) is
-// V-shaped (maximum at an endpoint), so the sum of per-term maxima is
-// computed in O(1).
-func ratExactWorst(bn, bd uint64) (charge, operandWords, quotientBound uint64, ok bool) {
-	bMax := ratMaxFives(bd, 0)
-	m := bMax
-	if bd > 0 {
-		m = max(bMax, bd-1)
-	}
-	return ratExactTerms(bn, bd, bMax, m)
-}
-
 // exactDigits runs the admitted bare path: it removes the fives of d by
 // the precharged loop, tests whether d″ divides n, and returns the exact
 // coefficient n·2^(m−a)·5^(m−b)/d″ with its exponent −m. terminating is

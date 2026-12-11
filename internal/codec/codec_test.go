@@ -51,34 +51,6 @@ func TestFormatSpacesAndWritePadding(t *testing.T) {
 	}
 }
 
-func TestDisplaySink(t *testing.T) {
-	t.Parallel()
-	// Stack-only path (<= 64 bytes).
-	s := NewBuilderSink(nil)
-	s.PutBytes([]byte("12345.67"))
-	if got := s.FinishString(); got != "12345.67" {
-		t.Fatalf("stack sink = %q, want 12345.67", got)
-	}
-
-	// Builder path (> 64 bytes).
-	var b strings.Builder
-	want := strings.Repeat("0123456789", 15)
-	b.Grow(len(want))
-	sb := NewBuilderSink(&b)
-	sb.PutBytes([]byte(want))
-	if got := sb.FinishString(); got != want {
-		t.Fatalf("builder sink len=%d want len=%d", len(got), len(want))
-	}
-
-	// Slice path.
-	out := make([]byte, len(want))
-	ss := NewSliceSink(out)
-	ss.PutBytes([]byte(want))
-	if n := ss.FinishSlice(); n != len(want) || string(out) != want {
-		t.Fatalf("slice sink n=%d got=%q", n, out)
-	}
-}
-
 func TestJSONWhitespaceAndEnvelope(t *testing.T) {
 	t.Parallel()
 	for _, b := range []byte{' ', '\t', '\n', '\r'} {

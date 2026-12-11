@@ -1044,32 +1044,14 @@ func useToom32(na, nb int) bool {
 	return 2*k < na && k < nb
 }
 
-// binMulScratchBound returns an O(1) upper bound on binMulScratch(a, b) for
-// all 0 <= a <= maxA and 0 <= b <= maxB.
+// binMulScratchBound returns an O(1) upper bound on binary multiply scratch
+// for all 0 <= a <= maxA and 0 <= b <= maxB.
 func binMulScratchBound(maxA, maxB int) int {
 	short := min(maxA, maxB)
 	if short < binKaratsubaThreshold {
 		return 0
 	}
 	return 4*short + binKaratsubaScratch(short)
-}
-
-func binMulScratch(na, nb int) int {
-	if na > nb {
-		na, nb = nb, na
-	}
-	if na < binKaratsubaThreshold {
-		return 0
-	}
-	if na == nb {
-		return binKaratsubaScratch(na)
-	}
-	if useToom32(nb, na) {
-		k := max((nb+2)/3, (na+1)/2)
-		return 7*k + 2 + max(binKaratsubaScratch(k), binMulScratch(nb-2*k, na-k))
-	}
-	rem := nb % na
-	return 2*na + max(binKaratsubaScratch(na), binMulScratch(rem, na))
 }
 
 func binKaratsubaScratch(n int) int {

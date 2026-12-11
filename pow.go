@@ -85,43 +85,6 @@ func powMagnitude(n int32) uint64 {
 	return uint64(n)
 }
 
-// powLog10Two is ⌊log10(2)·2⁶⁴⌋; the next integer is an upper bound.
-const powLog10Two = 5553023288523357132
-
-// powLog2 brackets log2(y) for y ∈ [1, 2) held in Q1.63 as Y = y·2⁶³, in
-// Q0.62: the bits of the repeated-squaring expansion under rounding down
-// give a lower bound B (log2 y ≥ B·2⁻⁶²), and under rounding up an upper
-// bound (log2 y < (B+1)·2⁻⁶²). Each process keeps y^(2^k)/2^(B_k) between
-// 1 and 2 on its side of the true value, so the bounds are rigorous.
-func powLog2(y uint64, up bool) uint64 {
-	var b uint64
-	for range 62 {
-		hi, lo := bits.Mul64(y, y) // y²·2¹²⁶
-		var bit uint64
-		switch {
-		case hi >= 1<<63: // y² ≥ 2: halve
-			bit, y = 1, hi // ⌊y²·2⁶²⌋
-			if up && lo != 0 {
-				y++ // y < 2 keeps hi+1 below 2⁶⁴
-			}
-		case up:
-			v, carry := bits.Add64(hi<<1|lo>>63, 0, 0)
-			if lo<<1 != 0 {
-				v, carry = bits.Add64(v, 1, 0)
-			}
-			if carry != 0 { // ⌈y²⌉ is exactly 2
-				bit, y = 1, 1<<63
-			} else {
-				y = v
-			}
-		default:
-			y = hi<<1 | lo>>63
-		}
-		b = b<<1 | bit
-	}
-	return b
-}
-
 // powLog is a bracket of λ = log10(M/10¹⁸) for the leading 19 digits M of
 // c in Q0.64: lo ≤ λ(M) and hi ≥ λ(M′), with M′ = M+1 when M truncates c
 // (one reports hi ≥ 1). It is computed once per call.
@@ -133,7 +96,7 @@ type powLog struct {
 // powLog10 is log10(M/10¹⁸) for M ∈ [10¹⁸, 10¹⁹] in Q0.64, rounded down
 // or up; one reports an upward value of at least 1.
 // Uses math.Log10 with a rigorous ±4 ULP (±2^-50) enclosure so every digit
-// bracket stays mathematically certified without the 62-step powLog2 loop.
+// bracket stays mathematically certified.
 func powLog10(m uint64, up bool) (uint64, bool) {
 	const ten18 = 1_000_000_000_000_000_000
 	const ten19 = 10_000_000_000_000_000_000
@@ -174,10 +137,6 @@ func newPowLog(m uint64, exact bool) powLog {
 	hi, one := powLog10(m, true)
 	return powLog{lo: lo, hi: hi, one: one}
 }
-
-// powLogFull is the bracket the estimators use when only the digit count
-// is known: every partial power is bounded by k·d digits.
-var powLogFull = powLog{one: true}
 
 // digits brackets D = digits(c^k) for a d-digit c: D = k(d−1) +
 // ⌊k·log10 m′⌋ + 1 with m′ ∈ [M, M+1)/10¹⁸, so lo uses λ.lo and hi uses
@@ -243,29 +202,6 @@ func newPowPlan(l powLog, d, m uint64) powPlan {
 	}
 	var ok bool
 	p.lo, p.hi, ok = l.digits(d, m)
-	p.ok = p.ok && ok
-	return p
-}
-
-// newPowPlanBound bounds newPowPlan(l, d, m) for every m ≤ mMax: the step
-// i places from the end squares c^k with k ≤ ⌊mMax/2^(i+1)⌋ and may
-// multiply c^k′ by c with k′ < ⌊mMax/2^i⌋, and the bracket is monotone in
-// k. The estimators use it where the exponent is known only by a bound.
-func newPowPlanBound(l powLog, d, mMax uint64) powPlan {
-	p := powPlan{limbs: digitLimbs(d), ok: true}
-	td := digitLimbs(d)
-	for i := bits.Len64(mMax) - 2; i >= 0; i-- {
-		_, hs, ok1 := l.digits(d, mMax>>uint(i+1))
-		_, hm, ok2 := l.digits(d, mMax>>uint(i))
-		sq, ok3 := powStepCharge(hs, hs)
-		mul, ok4 := powStepCharge(hm, d)
-		var ok5 bool
-		p.charge, ok5 = checkedSum(p.charge, sq, mul)
-		p.ok = p.ok && ok1 && ok2 && ok3 && ok4 && ok5
-		p.limbs = max(p.limbs, 2*digitLimbs(hs), digitLimbs(hm)+td)
-	}
-	var ok bool
-	p.lo, p.hi, ok = l.digits(d, mMax)
 	p.ok = p.ok && ok
 	return p
 }

@@ -705,15 +705,6 @@ func (z wide256) cmp(o wide256) int {
 	return 0
 }
 
-func (z wide256) atLeast(o wide256) bool {
-	for i := 3; i >= 0; i-- {
-		if z[i] != o[i] {
-			return z[i] > o[i]
-		}
-	}
-	return true
-}
-
 // digits is the decimal digit count of a nonzero value.
 func (z wide256) digits() uint64 {
 	if z[3] != 0 {

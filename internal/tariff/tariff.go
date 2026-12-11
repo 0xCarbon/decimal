@@ -61,12 +61,6 @@ func CheckedAdd(a, b uint64) (uint64, bool) {
 	return sum, carry == 0
 }
 
-// CheckedMul returns a * b and whether the product fit in uint64.
-func CheckedMul(a, b uint64) (uint64, bool) {
-	hi, lo := bits.Mul64(a, b)
-	return lo, hi == 0
-}
-
 // AllocBound bounds the bytes the Go allocator charges TotalAlloc for one
 // n-byte object: n + n/4 + 16 rounded up to 16 below 32 KiB, and 8 KiB pages
 // above. Any overflow latches t.Overflow.
@@ -85,11 +79,6 @@ func AllocBound(t *Tally, n uint64) uint64 {
 func RoundPage(size uint64) (uint64, bool) {
 	withRem, ok := CheckedAdd(size, PageSize-1)
 	return withRem &^ (PageSize - 1), ok
-}
-
-// Admitted reports whether need is within limit (limit == 0 means unlimited).
-func Admitted(limit, need uint64) bool {
-	return limit == 0 || need <= limit
 }
 
 // Target describes a Go target's physical addressability ceilings: word width,
@@ -140,20 +129,4 @@ func RuntimeTarget() Target { return runtimeTarget }
 // without panicking in a slice or string allocation.
 func DisplayLimit() uint64 {
 	return min(runtimeTarget.MaxObjectBytes, uint64(math.MaxInt))
-}
-
-// SafeBitLength computes the exact bit length of a normalized multi-word
-// integer from its word count and most-significant word without wrapping on
-// 32-bit targets.
-func SafeBitLength(wordCount, top, wordBits uint64) (uint64, bool) {
-	topBits := uint64(bits.Len64(top))
-	if wordCount == 0 || topBits == 0 || (wordBits != 32 && wordBits != 64) || topBits > wordBits {
-		return 0, false
-	}
-	hi, lo := bits.Mul64(wordCount-1, wordBits)
-	if hi != 0 {
-		return 0, false
-	}
-	n, carry := bits.Add64(lo, topBits, 0)
-	return n, carry == 0
 }

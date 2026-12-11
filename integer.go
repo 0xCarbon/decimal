@@ -607,21 +607,6 @@ func bigIntEgressWordsForTarget(digits uint64, target bigIntTarget) (uint64, boo
 	return count, true
 }
 
-// bigIntEgressAdmitted reports whether budget admits the general BigInt
-// conversion of an integral value with a digits-digit coefficient and a
-// resultDigits-digit integer: its input-digit, result-digit and work caps,
-// which read nothing else.
-func bigIntEgressAdmitted(digits, resultDigits uint64, budget *Budget) bool {
-	if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits || budget.MaxDigits != 0 && resultDigits > budget.MaxDigits {
-		return false
-	}
-	if budget.MaxWork == 0 {
-		return true
-	}
-	work, ok := bigIntEgressWork(digits, resultDigits)
-	return ok && work <= budget.MaxWork
-}
-
 // bigIntInline is the BigInt of a nonzero inline coefficient whose integer
 // stays below 2^128: the scaled or exactly divided words are stored
 // directly. ok is false, with z untouched, for every refusal and every
