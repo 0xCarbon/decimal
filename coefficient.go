@@ -80,7 +80,79 @@ type SQLDecimal struct{ Decimal Decimal }
 // is written into buf[:0] when its capacity suffices.
 func (v SQLDecimal) Decompose(buf []byte) (form byte, negative bool, coefficient []byte, exponent int32) {
 	d := v.Decimal
-	coefficient = appendMagnitude(buf[:0], d)
+	if d.slow == nil && d.words.hi == 0 {
+		lo := d.words.lo
+		if lo == 0 {
+			return 0, false, buf[:0], d.exponent()
+		}
+		n := (bits.Len64(lo) + 7) >> 3
+		if cap(buf) >= n {
+			out := buf[:n]
+			putBigEndianShort(out, lo)
+			return 0, d.negative(), out, d.exponent()
+		}
+		var out []byte
+		switch n {
+		case 1:
+			var a [1]byte
+			a[0] = byte(lo)
+			out = a[:]
+		case 2:
+			var a [2]byte
+			binary.BigEndian.PutUint16(a[:], uint16(lo))
+			out = a[:]
+		case 3:
+			var a [3]byte
+			a[0] = byte(lo >> 16)
+			a[1] = byte(lo >> 8)
+			a[2] = byte(lo)
+			out = a[:]
+		case 4:
+			var a [4]byte
+			binary.BigEndian.PutUint32(a[:], uint32(lo))
+			out = a[:]
+		case 5:
+			var a [5]byte
+			a[0] = byte(lo >> 32)
+			binary.BigEndian.PutUint32(a[1:], uint32(lo))
+			out = a[:]
+		case 6:
+			var a [6]byte
+			binary.BigEndian.PutUint16(a[:2], uint16(lo>>32))
+			binary.BigEndian.PutUint32(a[2:], uint32(lo))
+			out = a[:]
+		case 7:
+			var a [7]byte
+			a[0] = byte(lo >> 48)
+			binary.BigEndian.PutUint16(a[1:3], uint16(lo>>32))
+			binary.BigEndian.PutUint32(a[3:], uint32(lo))
+			out = a[:]
+		default: // 8
+			var a [8]byte
+			binary.BigEndian.PutUint64(a[:], lo)
+			out = a[:]
+		}
+		return 0, d.negative(), out, d.exponent()
+	}
+	return decomposeWide(buf, d)
+}
+
+//go:noinline
+func decomposeWide(buf []byte, d Decimal) (form byte, negative bool, coefficient []byte, exponent int32) {
+	if d.slow == nil {
+		hi, lo := d.words.hi, d.words.lo
+		n := 8 + (bits.Len64(hi)+7)>>3
+		var out []byte
+		if cap(buf) >= n {
+			out = buf[:n]
+		} else {
+			out = make([]byte, n)
+		}
+		putBigEndianShort(out[:n-8], hi)
+		binary.BigEndian.PutUint64(out[n-8:], lo)
+		return 0, d.negative(), out, d.exponent()
+	}
+	coefficient = appendMagnitudeSlow(buf[:0], d)
 	return 0, d.negative() && len(coefficient) > 0, coefficient, d.exponent()
 }
 
@@ -93,15 +165,47 @@ func (d *Decimal) Compose(form byte, negative bool, coefficient []byte, exponent
 	// window, so there is nothing to plan. A nil receiver or another form
 	// takes the general path for its error.
 	if d != nil && form == 0 {
-		if len(coefficient) == 0 {
-			*d = zeroDecimal(exponent)
+		n := len(coefficient)
+		if n <= 8 {
+			var lo uint64
+			switch n {
+			case 0:
+			case 4:
+				lo = uint64(binary.BigEndian.Uint32(coefficient))
+			case 3:
+				lo = uint64(coefficient[0])<<16 | uint64(binary.BigEndian.Uint16(coefficient[1:]))
+			case 2:
+				lo = uint64(binary.BigEndian.Uint16(coefficient))
+			case 1:
+				lo = uint64(coefficient[0])
+			case 8:
+				lo = binary.BigEndian.Uint64(coefficient)
+			case 5, 6, 7:
+				lo = uint64(binary.BigEndian.Uint32(coefficient))<<((uint(n-4)&3)*8) | uint64(binary.BigEndian.Uint32(coefficient[n-4:]))
+			}
+			d.words = uint128{lo: lo}
+			d.meta = packSignExponent(exponent, negative && lo != 0)
+			if d.slow != nil {
+				d.slow = nil
+			}
 			return nil
 		}
-		if len(coefficient) <= 16 {
-			*d = inlineDecimal(bigEndian128(coefficient), exponent, negative)
+		if n <= 16 {
+			lo := binary.BigEndian.Uint64(coefficient[n-8:])
+			hi := binary.BigEndian.Uint64(coefficient) >> ((uint(16-n) & 7) * 8)
+			d.words = uint128{lo: lo, hi: hi}
+			d.meta = packSignExponent(exponent, negative && lo|hi != 0)
+			if d.slow != nil {
+				d.slow = nil
+			}
 			return nil
 		}
 	}
+	return d.composeDefault(form, negative, coefficient, exponent)
+}
+
+//go:noinline
+func (d *Decimal) composeDefault(form byte, negative bool, coefficient []byte, exponent int32) error {
 	return d.compose(form, negative, coefficient, exponent, Budget{}, "Compose")
 }
 
@@ -195,12 +299,14 @@ func (r binaryReader) at(i int) byte {
 func fromBinary(b []byte, little, signed, negativeFlag bool, exponent int32, budget Budget, op string) (Decimal, error) {
 	if len(b) <= 16 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		d := inlineBinary(b, little, signed, negativeFlag, exponent)
-		digits := d.CoefficientDigits()
-		if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
-			return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
-		}
-		if budget.MaxDigits != 0 && digits > budget.MaxDigits {
-			return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+		if budget.MaxInputDigits != 0 || budget.MaxDigits != 0 {
+			digits := d.CoefficientDigits()
+			if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+				return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+			}
+			if budget.MaxDigits != 0 && digits > budget.MaxDigits {
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
 		}
 		return d, nil
 	}
@@ -295,14 +401,17 @@ func inlineBinary(b []byte, little, signed, negative bool, exponent int32) Decim
 // bigEndian128 returns the unsigned value of at most 16 big-endian bytes.
 func bigEndian128(b []byte) uint128 {
 	n := len(b)
-	if n >= 8 {
-		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> (uint(16-n) * 8)}
+	if n > 8 {
+		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> ((uint(16-n) & 7) * 8)}
+	}
+	if n == 8 {
+		return uint128{lo: binary.BigEndian.Uint64(b)}
 	}
 	if n >= 4 {
-		return uint128{lo: uint64(binary.BigEndian.Uint32(b))<<(uint(n-4)*8) | uint64(binary.BigEndian.Uint32(b[n-4:]))}
+		return uint128{lo: uint64(binary.BigEndian.Uint32(b))<<((uint(n-4)&3)*8) | uint64(binary.BigEndian.Uint32(b[n-4:]))}
 	}
 	if n >= 2 {
-		return uint128{lo: uint64(binary.BigEndian.Uint16(b))<<(uint(n-2)*8) | uint64(binary.BigEndian.Uint16(b[n-2:]))}
+		return uint128{lo: uint64(binary.BigEndian.Uint16(b))<<((uint(n-2)&1)*8) | uint64(binary.BigEndian.Uint16(b[n-2:]))}
 	}
 	if n == 1 {
 		return uint128{lo: uint64(b[0])}
@@ -313,14 +422,17 @@ func bigEndian128(b []byte) uint128 {
 // littleEndian128 returns the unsigned value of at most 16 little-endian bytes.
 func littleEndian128(b []byte) uint128 {
 	n := len(b)
-	if n >= 8 {
-		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> (uint(16-n) * 8)}
+	if n > 8 {
+		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> ((uint(16-n) & 7) * 8)}
+	}
+	if n == 8 {
+		return uint128{lo: binary.LittleEndian.Uint64(b)}
 	}
 	if n >= 4 {
-		return uint128{lo: uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<(uint(n-4)*8)}
+		return uint128{lo: uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<((uint(n-4)&3)*8)}
 	}
 	if n >= 2 {
-		return uint128{lo: uint64(binary.LittleEndian.Uint16(b)) | uint64(binary.LittleEndian.Uint16(b[n-2:]))<<(uint(n-2)*8)}
+		return uint128{lo: uint64(binary.LittleEndian.Uint16(b)) | uint64(binary.LittleEndian.Uint16(b[n-2:]))<<((uint(n-2)&1)*8)}
 	}
 	if n == 1 {
 		return uint128{lo: uint64(b[0])}
@@ -698,10 +810,10 @@ func putBigEndianShort(dst []byte, v uint64) {
 	case n == 8:
 		binary.BigEndian.PutUint64(dst, v)
 	case n >= 4:
-		binary.BigEndian.PutUint32(dst, uint32(v>>(uint(n-4)*8)))
+		binary.BigEndian.PutUint32(dst, uint32(v>>((uint(n-4)&3)*8)))
 		binary.BigEndian.PutUint32(dst[n-4:], uint32(v))
 	case n >= 2:
-		binary.BigEndian.PutUint16(dst, uint16(v>>(uint(n-2)*8)))
+		binary.BigEndian.PutUint16(dst, uint16(v>>((uint(n-2)&1)*8)))
 		binary.BigEndian.PutUint16(dst[n-2:], uint16(v))
 	case n == 1:
 		dst[0] = byte(v)
@@ -757,6 +869,9 @@ func growExact(dst []byte, n int) (out, tail []byte) {
 	length := len(dst)
 	if cap(dst)-length >= n {
 		out = dst[:length+n]
+	} else if length == 0 {
+		out = make([]byte, n)
+		return out, out
 	} else {
 		out = make([]byte, length+n)
 		copy(out, dst)

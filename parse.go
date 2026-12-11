@@ -16,7 +16,7 @@ import (
 // as an untyped function value write Parse[string] (or Parse[[]byte]).
 func Parse[T Literal](s T) (Decimal, error) {
 	n := len(s)
-	if n > 0 && n <= inlineParseMax {
+	if uint(n-1) < inlineParseMax {
 		var d Decimal
 		var st inlineParseStatus
 		if n <= 19 {
@@ -301,7 +301,11 @@ intDone64:
 }
 
 // parseInlineWide parses a literal of 20..64 bytes (up to 38 total digits)
-// directly into an inline Decimal in one leaf pass with zero function calls.
+// directly into an inline Decimal. Common dotted (1..7 fractional digits) and
+// unbroken 20..38-digit integer forms execute in a compact leaf using parallel
+// SWAR (and AVX2/NEON simd.Parse32Digits for unbroken >=32-digit runs); rarer
+// shapes (scientific notation, >=8 fractional digits, >38 digits, or syntax
+// errors) defer to parseInlineWideGeneral.
 //
 //go:noinline
 func parseInlineWide[T Literal](s T, strictJSON bool) (Decimal, inlineParseStatus) {
@@ -309,165 +313,263 @@ func parseInlineWide[T Literal](s T, strictJSON bool) (Decimal, inlineParseStatu
 		maskF0 = 0xF0F0F0F0F0F0F0F0
 		ascii0 = 0x3030303030303030
 		six    = 0x0606060606060606
-		high32 = 0x80808080
 	)
-	n := len(s)
-	_ = s[16] // n >= 20 guaranteed by caller; eliminates head bounds checks
-	i := 0
+	_ = s[19] // n >= 20 guaranteed by caller
 	negative := false
 	if s[0] == '-' {
 		negative = true
-		i = 1
+		s = s[1:]
 	} else if !strictJSON && s[0] == '+' {
-		i = 1
+		s = s[1:]
+	}
+	n := len(s)
+	_ = s[18] // n >= 19 after optional sign
+
+	// Fast exit for 16 integral + '.' + 2..7 fractional digits (18..23d, including 22d):
+	// skips BSRQ entirely and validates all 3 words in one combined check.
+	if n <= 24 && s[16] == '.' {
+		if strictJSON && s[0] == '0' {
+			return Decimal{}, inlineSyntax
+		}
+		rem := n - 17 // 2..7
+		d0 := load64(s[0:8]) ^ ascii0
+		d1 := load64(s[8:16]) ^ ascii0
+		dt := (load64(s[n-8:n]) ^ ascii0) & (^uint64(0) << (uint((8-rem)<<3) & 63))
+		if ((d0|(d0+six))|(d1|(d1+six))|(dt|(dt+six)))&maskF0 == 0 {
+			wLo := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+			frac := uint64(eightDigitsRaw(dt))
+			hi, lo := bits.Mul64(wLo, pow10Words[rem&7])
+			lo, carry := bits.Add64(lo, frac, 0)
+			return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
+		}
+		return parseInlineWideGeneral(s, negative, strictJSON)
 	}
 
+	xt := load64(s[n-8 : n])
+	dt := xt ^ ascii0
+	ot := (dt | (dt + six)) & maskF0
+	if ot != 0 {
+		dotInTail := (bits.Len64(ot) - 1) >> 3 // 0..7
+		if dotInTail < 7 && byte(xt>>(uint(dotInTail<<3)&63)) == '.' {
+			rem := 7 - dotInTail
+			dotPos := n - 8 + dotInTail // >= 11 since n >= 19
+			if strictJSON && s[0] == '0' {
+				return Decimal{}, inlineSyntax
+			}
+			switch {
+			case dotPos >= 25 && dotPos <= 31:
+				// Covers 25..31 integral + 1..7 fractional digits (including all 34d Decimal128).
+				// Merge the remaining k integral digits and fractional digits into one 8-digit
+				// word d34 so only 4 eightDigitsRaw pipelines execute (instead of 5).
+				d0 := load64(s[0:8]) ^ ascii0
+				d1 := load64(s[8:16]) ^ ascii0
+				d2 := load64(s[16:24]) ^ ascii0
+				k := dotPos - 24
+				m := k + rem // 2..14 digits after byte 24
+				if m > 8 {
+					// 33..38 total digits: pack s[24:24+k] + first (8-k) frac digits into d34.
+					d3Raw := load64(s[24:32]) ^ ascii0
+					fracAligned := dt >> (uint((dotInTail+1)<<3) & 63)
+					d34 := (d3Raw & (^uint64(0) >> (uint((8-k)<<3) & 63))) | (fracAligned << (uint(k<<3) & 63))
+					if ((d0|(d0+six))|(d1|(d1+six))|(d2|(d2+six))|(d34|(d34+six)))&maskF0 == 0 {
+						hi16 := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+						lo16 := uint64(eightDigitsRaw(d2))*100_000_000 + uint64(eightDigitsRaw(d34))
+						tail := m - 8 // 1..6 remaining validated digits at top of dt
+						if tail <= 3 {
+							var vTail uint64
+							if tail == 2 {
+								vTail = uint64(byte(dt>>48))*10 + uint64(byte(dt>>56))
+							} else if tail == 1 {
+								vTail = dt >> 56
+							} else {
+								vTail = uint64(byte(dt>>40))*100 + uint64(byte(dt>>48))*10 + uint64(byte(dt>>56))
+							}
+							loPart := lo16*pow10Words[tail&7] + vTail
+							hi, lo := bits.Mul64(hi16, pow10Words[(16+tail)&31])
+							lo, carry := bits.Add64(lo, loPart, 0)
+							return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
+						}
+						wHi, wLo := bits.Mul64(hi16, 10_000_000_000_000_000)
+						wLo, c0 := bits.Add64(wLo, lo16, 0)
+						wHi += c0
+						vTail := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((8-tail)<<3) & 63))))
+						p := pow10Words[tail&7]
+						hi, lo := bits.Mul64(wLo, p)
+						lo, carry := bits.Add64(lo, vTail, 0)
+						return inlineDecimal(uint128{lo: lo, hi: wHi*p + hi + carry}, -int32(rem), negative), inlineOK
+					}
+					break
+				}
+				// 26..32 total digits: k integral + rem fractional digits all fit in one word d34.
+				d3Top := (load64(s[dotPos-8:dotPos]) ^ ascii0) & (^uint64(0) << (uint((8-k)<<3) & 63))
+				dtTop := dt & (^uint64(0) << (uint((dotInTail+1)<<3) & 63))
+				d34 := (d3Top >> (uint(rem<<3) & 63)) | dtTop
+				if ((d0|(d0+six))|(d1|(d1+six))|(d2|(d2+six))|(d34|(d34+six)))&maskF0 == 0 {
+					hi16 := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+					loPart := uint64(eightDigitsRaw(d2))*pow10Words[m&15] + uint64(eightDigitsRaw(d34))
+					hi, lo := bits.Mul64(hi16, pow10Words[(8+m)&31])
+					lo, carry := bits.Add64(lo, loPart, 0)
+					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
+				}
+			case dotPos > 16 && dotPos <= 24:
+				d0 := load64(s[0:8]) ^ ascii0
+				d1 := load64(s[8:16]) ^ ascii0
+				remInt := dotPos - 16
+				d2 := (load64(s[dotPos-8:dotPos]) ^ ascii0) & (^uint64(0) << (uint((8-remInt)<<3) & 63))
+				if ((d0|(d0+six))|(d1|(d1+six))|(d2|(d2+six)))&maskF0 == 0 {
+					wLo := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+					frac := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((dotInTail+1)<<3) & 63))))
+					loPart := uint64(eightDigitsRaw(d2))*pow10Words[rem&7] + frac
+					hi, lo := bits.Mul64(wLo, pow10Words[(remInt+rem)&31])
+					lo, carry := bits.Add64(lo, loPart, 0)
+					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
+				}
+			case dotPos < 16:
+				d0 := load64(s[0:8]) ^ ascii0
+				k := dotPos - 8
+				d1 := (load64(s[dotPos-8:dotPos]) ^ ascii0) & (^uint64(0) << (uint((8-k)<<3) & 63))
+				if ((d0|(d0+six))|(d1|(d1+six)))&maskF0 == 0 {
+					wLo := uint64(eightDigitsRaw(d0))*pow10Words[k&7] + uint64(eightDigitsRaw(d1))
+					frac := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((dotInTail+1)<<3) & 63))))
+					hi, lo := bits.Mul64(wLo, pow10Words[rem&7])
+					lo, carry := bits.Add64(lo, frac, 0)
+					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
+				}
+			case dotPos+rem <= 38:
+				// 32..37 integral digits + '.' + 1..6 fractional digits via SIMD Parse32Digits.
+				if hi16, lo16, ok := parse32Digits(s[:32]); ok {
+					wHi, wLo := bits.Mul64(hi16, 10_000_000_000_000_000)
+					wLo, c0 := bits.Add64(wLo, lo16, 0)
+					wHi += c0
+					frac := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((dotInTail+1)<<3) & 63))))
+					k := dotPos - 32
+					if k == 0 {
+						p := pow10Words[rem&7]
+						hi, lo := bits.Mul64(wLo, p)
+						lo, carry := bits.Add64(lo, frac, 0)
+						return inlineDecimal(uint128{lo: lo, hi: wHi*p + hi + carry}, -int32(rem), negative), inlineOK
+					}
+					d2 := (load64(s[dotPos-8:dotPos]) ^ ascii0) & (^uint64(0) << (uint((8-k)<<3) & 63))
+					if ((d2 | (d2 + six)) & maskF0) == 0 {
+						loPart := uint64(eightDigitsRaw(d2))*pow10Words[rem&7] + frac
+						p := pow10Words[(k+rem)&7]
+						hi, lo := bits.Mul64(wLo, p)
+						lo, carry := bits.Add64(lo, loPart, 0)
+						return inlineDecimal(uint128{lo: lo, hi: wHi*p + hi + carry}, -int32(rem), negative), inlineOK
+					}
+				}
+			}
+		}
+	} else if n <= 38 {
+		if n >= 32 {
+			// Unbroken 32..38-digit integer straight into SIMD Parse32Digits.
+			if hi16, lo16, ok := parse32Digits(s[:32]); ok {
+				if strictJSON && s[0] == '0' {
+					return Decimal{}, inlineSyntax
+				}
+				wHi, wLo := bits.Mul64(hi16, 10_000_000_000_000_000)
+				wLo, c0 := bits.Add64(wLo, lo16, 0)
+				wHi += c0
+				if tail := n - 32; tail > 0 {
+					vTail := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((8-tail)<<3) & 63))))
+					p := pow10Words[tail&7]
+					hi, lo := bits.Mul64(wLo, p)
+					lo, carry := bits.Add64(lo, vTail, 0)
+					return inlineDecimal(uint128{lo: lo, hi: wHi*p + hi + carry}, 0, negative), inlineOK
+				}
+				return inlineDecimal(uint128{lo: wLo, hi: wHi}, 0, negative), inlineOK
+			}
+		} else {
+			// Unbroken 19..31-digit integer (dt already validated).
+			d0 := load64(s[0:8]) ^ ascii0
+			d1 := load64(s[8:16]) ^ ascii0
+			if n <= 24 {
+				if ((d0|(d0+six))|(d1|(d1+six)))&maskF0 == 0 {
+					if strictJSON && s[0] == '0' {
+						return Decimal{}, inlineSyntax
+					}
+					wLo := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+					tail := n - 16
+					vTail := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((8-tail)<<3) & 63))))
+					hi, lo := bits.Mul64(wLo, pow10Words[tail&15])
+					lo, carry := bits.Add64(lo, vTail, 0)
+					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, 0, negative), inlineOK
+				}
+			} else {
+				d2 := load64(s[16:24]) ^ ascii0
+				if ((d0|(d0+six))|(d1|(d1+six))|(d2|(d2+six)))&maskF0 == 0 {
+					if strictJSON && s[0] == '0' {
+						return Decimal{}, inlineSyntax
+					}
+					wLo := uint64(eightDigitsRaw(d0))*100_000_000 + uint64(eightDigitsRaw(d1))
+					tail := n - 24
+					v2 := uint64(eightDigitsRaw(d2))
+					vTail := uint64(eightDigitsRaw(dt & (^uint64(0) << (uint((8-tail)<<3) & 63))))
+					loPart := v2*pow10Words[tail&7] + vTail
+					hi, lo := bits.Mul64(wLo, pow10Words[(n-16)&15])
+					lo, carry := bits.Add64(lo, loPart, 0)
+					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, 0, negative), inlineOK
+				}
+			}
+		}
+	}
+	return parseInlineWideGeneral(s, negative, strictJSON)
+}
+
+// parseInlineWideGeneral handles all remaining 20..64-byte inline shapes
+// (scientific notation, >=8 fractional digits, leading dot, >38 digits, or
+// syntax errors) after the optional sign has been stripped.
+//
+//go:noinline
+func parseInlineWideGeneral[T Literal](s T, negative, strictJSON bool) (Decimal, inlineParseStatus) {
+	const (
+		maskF0 = 0xF0F0F0F0F0F0F0F0
+		ascii0 = 0x3030303030303030
+		six    = 0x0606060606060606
+		high32 = 0x80808080
+	)
+	n := len(s)
+	i := 0
 	var wLo, wHi uint64
 	var wDigits int
 	var c uint64
 	var cDigits int
 
-	start := i
-	// Parallel 16-digit SWAR head: since n >= 20, n-i >= 19 >= 16 always holds.
-	// Two independent 8-byte loads and 7-op SWAR checks execute in parallel
-	// without leaving GPRs or incurring a function call.
-	{
-		head := s[i : i+16]
-		x0 := load64(head[0:8])
-		x1 := load64(head[8:16])
-		o0 := ((x0 & maskF0) ^ ascii0) | (((x0 + six) & maskF0) ^ ascii0)
-		o1 := ((x1 & maskF0) ^ ascii0) | (((x1 + six) & maskF0) ^ ascii0)
-		if o0|o1 == 0 {
-			wLo = uint64(eightDigits(x0))*100_000_000 + uint64(eightDigits(x1))
-			wDigits = 16
-			i += 16
-		} else if o0 == 0 {
-			c = uint64(eightDigits(x0))
-			cDigits = 8
-			i += 8
-			if k := bits.TrailingZeros64(o1) >> 3; k > 0 {
-				c = consumePartial64(c, x1, k)
-				cDigits += k
-				i += k
-			}
-			goto intDone
-		} else {
-			if k := bits.TrailingZeros64(o0) >> 3; k > 0 {
-				c = consumePartial64(0, x0, k)
-				cDigits = k
-				i += k
-			}
-			goto intDone
-		}
-	}
-
-	// Second parallel 16-digit SWAR block when n-i >= 16 (covers 17..32
-	// integral digits, including 28-digit Decimal128 mantissas, with zero
-	// loop iterations and zero flush/overflow checks since 16+16=32 <= 38).
-	if n-i >= 16 {
-		blk := s[i : i+16]
-		x2 := load64(blk[0:8])
-		x3 := load64(blk[8:16])
-		o2 := ((x2 & maskF0) ^ ascii0) | (((x2 + six) & maskF0) ^ ascii0)
-		o3 := ((x3 & maskF0) ^ ascii0) | (((x3 + six) & maskF0) ^ ascii0)
-		if o2|o3 == 0 {
-			c = uint64(eightDigits(x2))*100_000_000 + uint64(eightDigits(x3))
-			cDigits = 16
-			i += 16
-		} else if o2 == 0 {
-			k := bits.TrailingZeros64(o3) >> 3
-			dotPos := i + 8 + k
-			// Fused fast exit for 25..35 digit dotted literals with 1..7
-			// fractional digits (covers all 34d Decimal128 mantissas): evaluates
-			// x2, x3[:k], and the overlapping tail in parallel and combines
-			// with parallel multiplies into uint128.
-			if dotPos < n && s[dotPos] == '.' {
-				if rem := n - dotPos - 1; rem > 0 && rem < 8 && 8+k+rem <= 19 {
-					if strictJSON && s[start] == '0' {
-						return Decimal{}, inlineSyntax
-					}
-					xt := load64(s[n-8 : n])
-					mask := ^uint64(0) << (uint((8-rem)<<3) & 63)
-					yt := (xt & mask) | (ascii0 &^ mask)
-					if (((yt & maskF0) ^ ascii0) | (((yt + six) & maskF0) ^ ascii0)) == 0 {
-						v2 := uint64(eightDigits(x2))
-						v4 := uint64(eightDigits(yt))
-						var loPart uint64
-						if k > 0 {
-							y3 := (x3 << (uint((8-k)<<3) & 63)) | (ascii0 >> (uint(k<<3) & 63))
-							v3 := uint64(eightDigits(y3))
-							loPart = v2*pow10Words[(k+rem)&31] + v3*pow10Words[rem&7] + v4
-						} else {
-							loPart = v2*pow10Words[rem&7] + v4
-						}
-						hi, lo := bits.Mul64(wLo, pow10Words[(8+k+rem)&31])
-						lo, carry := bits.Add64(lo, loPart, 0)
-						return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
-					}
-				}
-			}
-			c = uint64(eightDigits(x2))
-			cDigits = 8
-			i += 8
-			if k > 0 {
-				c = consumePartial64(c, x3, k)
-				cDigits += k
-				i += k
-			}
-			goto intDone
-		} else {
-			if k := bits.TrailingZeros64(o2) >> 3; k > 0 {
-				c = consumePartial64(0, x2, k)
-				cDigits = k
-				i += k
-			}
-			goto intDone
-		}
-	} else if i < n && s[i] == '.' {
-		// Fused fast exit for 17..23 digit dotted literals (16 int + '.' + 1..7 frac,
-		// covering all 22d literals with zero loops and one MULQ).
-		if rem := n - i - 1; rem > 0 && rem < 8 {
-			if strictJSON && s[start] == '0' {
-				return Decimal{}, inlineSyntax
-			}
-			xt := load64(s[n-8 : n])
-			mask := ^uint64(0) << (uint((8-rem)<<3) & 63)
-			yt := (xt & mask) | (ascii0 &^ mask)
-			if (((yt & maskF0) ^ ascii0) | (((yt + six) & maskF0) ^ ascii0)) == 0 {
-				hi, lo := bits.Mul64(wLo, pow10Words[rem&7])
-				lo, carry := bits.Add64(lo, uint64(eightDigits(yt)), 0)
-				return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
-			}
-		}
-	}
-
-	// Remaining integral digits after the 16/32-digit SWAR head.
 	for n-i >= 8 {
 		x := load64(s[i : i+8])
-		other := ((x & maskF0) ^ ascii0) | (((x + six) & maskF0) ^ ascii0)
+		d := x ^ ascii0
+		other := (d | (d + six)) & maskF0
 		if other == 0 {
 			if cDigits > 11 {
-				p := pow10Words[cDigits&31]
-				hi, lo := bits.Mul64(wLo, p)
-				lo, carry := bits.Add64(lo, c, 0)
-				wLo, wHi = lo, wHi*p+hi+carry
+				if wDigits == 0 {
+					wLo = c
+				} else {
+					p := pow10Words[cDigits&31]
+					hi, lo := bits.Mul64(wLo, p)
+					lo, carry := bits.Add64(lo, c, 0)
+					wLo, wHi = lo, wHi*p+hi+carry
+				}
 				wDigits += cDigits
 				c, cDigits = 0, 0
 			}
 			if wDigits+cDigits+8 > 38 {
 				return Decimal{}, inlineDefer
 			}
-			c = c*100_000_000 + uint64(eightDigits(x))
+			c = c*100_000_000 + uint64(eightDigitsRaw(d))
 			cDigits += 8
 			i += 8
 			continue
 		}
 		if k := bits.TrailingZeros64(other) >> 3; k > 0 {
 			if cDigits+k > 19 {
-				p := pow10Words[cDigits&31]
-				hi, lo := bits.Mul64(wLo, p)
-				lo, carry := bits.Add64(lo, c, 0)
-				wLo, wHi = lo, wHi*p+hi+carry
+				if wDigits == 0 {
+					wLo = c
+				} else {
+					p := pow10Words[cDigits&31]
+					hi, lo := bits.Mul64(wLo, p)
+					lo, carry := bits.Add64(lo, c, 0)
+					wLo, wHi = lo, wHi*p+hi+carry
+				}
 				wDigits += cDigits
 				c, cDigits = 0, 0
 			}
@@ -486,10 +588,14 @@ func parseInlineWide[T Literal](s T, strictJSON bool) (Decimal, inlineParseStatu
 			break
 		}
 		if cDigits == 19 {
-			p := pow10Words[19]
-			hi, lo := bits.Mul64(wLo, p)
-			lo, carry := bits.Add64(lo, c, 0)
-			wLo, wHi = lo, wHi*p+hi+carry
+			if wDigits == 0 {
+				wLo = c
+			} else {
+				p := pow10Words[19]
+				hi, lo := bits.Mul64(wLo, p)
+				lo, carry := bits.Add64(lo, c, 0)
+				wLo, wHi = lo, wHi*p+hi+carry
+			}
 			wDigits += 19
 			c, cDigits = 0, 0
 		}
@@ -500,8 +606,8 @@ func parseInlineWide[T Literal](s T, strictJSON bool) (Decimal, inlineParseStatu
 		cDigits++
 	}
 intDone:
-	integral := i - start
-	if strictJSON && (integral == 0 || integral > 1 && s[start] == '0') {
+	integral := i
+	if strictJSON && (integral == 0 || integral > 1 && s[0] == '0') {
 		return Decimal{}, inlineSyntax
 	}
 
@@ -509,52 +615,10 @@ intDone:
 	if i < n && s[i] == '.' {
 		i++
 		fstart := i
-		if rem := n - i; rem > 0 && rem < 8 {
-			// n >= 20, so s[n-8:n] is always in bounds; its top rem bytes are
-			// s[i:n], already right-aligned for eightDigits after masking the
-			// low 8-rem bytes to '0'.
-			x := load64(s[n-8 : n])
-			mask := ^uint64(0) << (uint((8-rem)<<3) & 63)
-			y := (x & mask) | (ascii0 &^ mask)
-			if (((y & maskF0) ^ ascii0) | (((y + six) & maskF0) ^ ascii0)) == 0 {
-				if wDigits == 16 && cDigits+rem <= 19 {
-					// Fast exit for 17..35 digit dotted literals (covers all 22d & 34d):
-					// wHi is guaranteed 0 and wDigits+cDigits+rem <= 35 <= 38.
-					c = c*pow10Words[rem&7] + uint64(eightDigits(y))
-					p := pow10Words[(cDigits+rem)&31]
-					hi, lo := bits.Mul64(wLo, p)
-					lo, carry := bits.Add64(lo, c, 0)
-					return inlineDecimal(uint128{lo: lo, hi: hi + carry}, -int32(rem), negative), inlineOK
-				}
-				if cDigits+rem > 19 {
-					if wDigits == 0 {
-						wLo = c
-					} else {
-						p := pow10Words[cDigits&31]
-						hi, lo := bits.Mul64(wLo, p)
-						lo, carry := bits.Add64(lo, c, 0)
-						wLo, wHi = lo, wHi*p+hi+carry
-					}
-					wDigits += cDigits
-					c, cDigits = 0, 0
-				}
-				if wDigits+cDigits+rem > 38 {
-					return Decimal{}, inlineDefer
-				}
-				c = c*pow10Words[rem&7] + uint64(eightDigits(y))
-				cDigits += rem
-				if wDigits == 0 {
-					return inlineDecimal(uint128{lo: c}, -int32(rem), negative), inlineOK
-				}
-				p := pow10Words[cDigits&31]
-				hi, lo := bits.Mul64(wLo, p)
-				lo, carry := bits.Add64(lo, c, 0)
-				return inlineDecimal(uint128{lo: lo, hi: wHi*p + hi + carry}, -int32(rem), negative), inlineOK
-			}
-		}
 		for n-i >= 8 {
 			x := load64(s[i : i+8])
-			other := ((x & maskF0) ^ ascii0) | (((x + six) & maskF0) ^ ascii0)
+			d := x ^ ascii0
+			other := (d | (d + six)) & maskF0
 			if other == 0 {
 				if cDigits > 11 {
 					if wDigits == 0 {
@@ -571,7 +635,7 @@ intDone:
 				if wDigits+cDigits+8 > 38 {
 					return Decimal{}, inlineDefer
 				}
-				c = c*100_000_000 + uint64(eightDigits(x))
+				c = c*100_000_000 + uint64(eightDigitsRaw(d))
 				cDigits += 8
 				i += 8
 				continue
@@ -693,6 +757,14 @@ intDone:
 		wLo, wHi = lo, wHi*p+hi+carry
 	}
 	return inlineDecimal(uint128{lo: wLo, hi: wHi}, exponent-int32(fraction), negative), inlineOK
+}
+
+// eightDigitsRaw converts eight validated decimal digits (each byte in [0, 9],
+// most-significant digit in byte 0) into their uint32 value in [0, 99_999_999].
+func eightDigitsRaw(d uint64) uint32 {
+	d = ((d * 2561) >> 8) & 0x00FF00FF00FF00FF
+	d = ((d * 6553601) >> 16) & 0x0000FFFF0000FFFF
+	return uint32(d>>32) + uint32(d)*10000
 }
 
 // consumePartial64 appends the low k validated ASCII digits (1..7, byte 0 most

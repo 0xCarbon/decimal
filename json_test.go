@@ -1241,3 +1241,106 @@ func BenchmarkJSONv2Inline(b *testing.B) {
 		}
 	})
 }
+
+func TestJSONInlineWideOverwriteSlowAndFraming(t *testing.T) {
+	t.Parallel()
+
+	slowVal := MustParse("-" + strings.Repeat("1234567890", 6) + ".50")
+	if slowVal.slow == nil {
+		t.Fatal("expected slow-band Decimal fixture")
+	}
+
+	wideTokens := []string{
+		"1234567890123456.123456",
+		"-1234567890123456.123456",
+		"1234567890123456789012345678.123456",
+		"-1234567890123456789012345678.123456",
+		"1234567890123456789012345678901234",
+		"-12345678901234567890123456789012345678",
+		"123456789012345678901234567890123.12345",
+		"123456789012345678901234567.1234",
+		"123456789012345678901234567890.1234567",
+		" 1234567890123456789012345678.123456 ",
+		`"1234567890123456789012345678.123456"`,
+		`"-1234567890123456789012345678901234"`,
+	}
+	for _, tok := range wideTokens {
+		want, err := parseJSONGeneral([]byte(tok), textLimits{}, "UnmarshalJSON")
+		if err != nil {
+			t.Fatalf("parseJSONGeneral(%s): %v", tok, err)
+		}
+		// Overwrite a populated slow-band Decimal via UnmarshalJSON.
+		d := slowVal
+		if err := d.UnmarshalJSON([]byte(tok)); err != nil {
+			t.Fatalf("UnmarshalJSON(%s): %v", tok, err)
+		}
+		if d.slow != nil || !sameCohort(d, want) {
+			t.Fatalf("UnmarshalJSON(%s) onto slow receiver = (%s, slow=%v), want (%s, slow=nil)", tok, d, d.slow != nil, want)
+		}
+		// Overwrite a populated slow-band NullDecimal via UnmarshalJSON.
+		nd := NullOf(slowVal)
+		if err := nd.UnmarshalJSON([]byte(tok)); err != nil {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%s): %v", tok, err)
+		}
+		if !nd.Valid || nd.Decimal.slow != nil || !sameCohort(nd.Decimal, want) {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%s) = (%+v), want valid %s", tok, nd, want)
+		}
+		// Overwrite a populated slow-band Decimal via UnmarshalJSONFrom.
+		d2 := slowVal
+		dec := jsontext.NewDecoder(strings.NewReader(tok))
+		if err := d2.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatalf("UnmarshalJSONFrom(%s): %v", tok, err)
+		}
+		if d2.slow != nil || !sameCohort(d2, want) {
+			t.Fatalf("UnmarshalJSONFrom(%s) onto slow receiver = (%s, slow=%v), want (%s, slow=nil)", tok, d2, d2.slow != nil, want)
+		}
+	}
+
+	// Leading-zero, plus-sign, trailing-dot, and framing rejections must match
+	// parseJSONGeneral and leave a slow receiver untouched.
+	invalidWide := []string{
+		"0123456789012345.123456",
+		"-0123456789012345678901234567.123456",
+		"0123456789012345678901234567890123",
+		"+1234567890123456789012345678.123456",
+		"1234567890123456789012345678.",
+		".1234567890123456789012345678",
+		"1234567890123456789012345678.123456.",
+		"1234567890123456789012345678..123456",
+		"0.12345678901234567890.123456",
+		"null",
+		"",
+		" ",
+		"\t1234567890123456789012345678.123456x",
+	}
+	for _, tok := range invalidWide {
+		if _, err := parseJSONGeneral([]byte(tok), textLimits{}, "UnmarshalJSON"); err == nil {
+			t.Fatalf("parseJSONGeneral(%q) unexpectedly succeeded", tok)
+		}
+		d := slowVal
+		if err := d.UnmarshalJSON([]byte(tok)); !errors.Is(err, ErrConversionSyntax) {
+			t.Fatalf("UnmarshalJSON(%q) err = %v, want ErrConversionSyntax", tok, err)
+		}
+		if d.slow == nil || !sameCohort(d, slowVal) {
+			t.Fatalf("UnmarshalJSON(%q) mutated slow receiver on error", tok)
+		}
+	}
+
+	// Verify framing parity across all single-byte leading/trailing ASCII values.
+	for b := range 128 {
+		for _, tok := range [][]byte{
+			append([]byte{byte(b)}, []byte("123456789012345678901234567.123456")...),
+			append([]byte("123456789012345678901234567.123456"), byte(b)),
+		} {
+			want, werr := parseJSONGeneral(tok, textLimits{}, "UnmarshalJSON")
+			var got Decimal
+			gerr := got.UnmarshalJSON(tok)
+			if (gerr == nil) != (werr == nil) {
+				t.Fatalf("UnmarshalJSON(%q): err=%v, parseJSONGeneral err=%v", tok, gerr, werr)
+			}
+			if werr == nil && !sameCohort(got, want) {
+				t.Fatalf("UnmarshalJSON(%q) = %s, want %s", tok, got, want)
+			}
+		}
+	}
+}

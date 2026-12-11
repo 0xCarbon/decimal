@@ -1169,3 +1169,114 @@ func TestRemNearSplitComplementLength(t *testing.T) {
 		}
 	}
 }
+
+// TestFastWideIntDivideMatchesGeneralAndOracle exercises every branch of the
+// unbudgeted wide fast paths (k == 0 small/medium/large, k > 0 with q == 0 and
+// q > 0 across limb boundaries and RemNear ties, k < 0 Quo truncation, exact
+// divisibility, mixed inline/slow operands, and all sign combinations) against
+// both the counted general kernel and the math/big oracle.
+func TestFastWideIntDivideMatchesGeneralAndOracle(t *testing.T) {
+	t.Parallel()
+	big45 := "123456789012345678901234567890123456789012346" // even 45d divisor for exact half ties
+	big45Half := "61728394506172839450617283945061728394506173"
+	big45One := "123456789012345678901234567890123456789012346"
+	big45Times2PlusHalf := new(big.Int).Add(
+		new(big.Int).Mul(mustBigInt(big45), big.NewInt(2)),
+		mustBigInt(big45Half),
+	).String()
+	big45Times3PlusHalf := new(big.Int).Add(
+		new(big.Int).Mul(mustBigInt(big45), big.NewInt(3)),
+		mustBigInt(big45Half),
+	).String()
+	big45Times4 := new(big.Int).Mul(mustBigInt(big45), big.NewInt(4)).String()
+	big45HalfPlus1 := new(big.Int).Add(mustBigInt(big45Half), big.NewInt(1)).String()
+	big45HalfMinus1 := new(big.Int).Sub(mustBigInt(big45Half), big.NewInt(1)).String()
+
+	pairs := [][2]string{
+		// k == 0: un < vn, un == vn (<, ==, >), exact divisibility, RemNear ties (q even/odd).
+		{strings.Repeat("9", 40), strings.Repeat("1", 80)},
+		{big45HalfMinus1, big45},
+		{big45Half, big45},
+		{big45HalfPlus1, big45},
+		{big45One, big45},
+		{big45Times4, big45},
+		{big45Times2PlusHalf, big45},
+		{big45Times3PlusHalf, big45},
+		// k == 0 medium (17..34 stack limbs) and >34 fallback.
+		{strings.Repeat("8", 220), strings.Repeat("3", 45)},
+		{strings.Repeat("9", 280), strings.Repeat("7", 120)},
+		{strings.Repeat("7", 450), strings.Repeat("5", 60)},
+		// Mixed inline + slow.
+		{strings.Repeat("9", 120), "7"},
+		{strings.Repeat("9", 120), "1234567890123456789012345678901234"},
+		{"1234567890123456789012345678901234", strings.Repeat("9", 60)},
+		// k > 0: part == 0, part != 0, q == 0 (below/at/above half), q > 0, past stack limit.
+		{big45Half + "E-18", big45 + "E-18"},
+		{big45Half[:25] + "E+19", big45},
+		{"61728394506172839450617283945061728394506173E+0", big45},
+		{"5E+44", "1" + strings.Repeat("0", 44)},
+		{"500000000000000000000000000000000000000000001E+0", "1" + strings.Repeat("0", 45)},
+		{"1234567890123456789012345678901234567890E+18", big45},
+		{"1234567890123456789012345678901234567890E+25", big45},
+		{"1234567890123456789012345678901234567890E+700", big45},
+		// k < 0: whole >= len(xs), remLimbs < vn, part == 0, part != 0, trimmed un < vn / == vn / > vn.
+		{strings.Repeat("9", 120) + "E-200", big45},
+		{strings.Repeat("9", 120) + "E-90", big45},
+		{strings.Repeat("9", 120) + "E-36", big45},
+		{strings.Repeat("9", 120) + "E-37", big45},
+		{strings.Repeat("9", 120) + "E-75", big45},
+		{"1" + strings.Repeat("0", 119) + "E-75", big45},
+	}
+
+	signs := [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}}
+	for _, p := range pairs {
+		bx, by := MustParse(p[0]), MustParse(p[1])
+		for _, sg := range signs {
+			x, y := bx, by
+			if sg[0] {
+				x = x.Neg()
+			}
+			if sg[1] {
+				y = y.Neg()
+			}
+			o := quoRemOracleOf(x, y)
+			for _, op := range quoRemOps {
+				want, wantExp := o.want(op)
+				var got Decimal
+				var gotErr error
+				switch op {
+				case intDivQuo:
+					got, gotErr = x.Quo(y)
+				case intDivRem:
+					got, gotErr = x.Rem(y)
+				case intDivRemNear:
+					got, gotErr = x.RemNear(y)
+				}
+				label := fmt.Sprintf("%v %s %v", x, op, y)
+				checkQuoRem(t, label+" (bare)", got, gotErr, want, wantExp)
+
+				// Unlimited Context{} must also match identically.
+				ctxGot, cond, ctxErr := quoRemContext(x, y, op, Context{}, Budget{})
+				checkQuoRem(t, label+" (Context{})", ctxGot, ctxErr, want, wantExp)
+				if cond != 0 {
+					t.Fatalf("%s: Context{} returned conditions %v", label, cond)
+				}
+
+				// Counted general path must agree bit-for-bit on cohort and value.
+				genGot, _, genErr, _ := countedQuoRem(x, y, op, Context{}, Budget{}, intDivForceNone)
+				checkQuoRem(t, label+" (general)", genGot, genErr, want, wantExp)
+				if got.Exponent() != genGot.Exponent() || got.String() != genGot.String() {
+					t.Fatalf("%s: bare %v != general %v", label, got, genGot)
+				}
+			}
+		}
+	}
+}
+
+func mustBigInt(s string) *big.Int {
+	v, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		panic(s)
+	}
+	return v
+}

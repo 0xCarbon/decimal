@@ -103,7 +103,7 @@ func (d Decimal) marshalJSONToSlow(enc *jsontext.Encoder, stringify bool) error 
 // success. JSON null is refused as ErrConversionSyntax, because Decimal has
 // no null state: decode nullable fields into NullDecimal.
 func (d *Decimal) UnmarshalJSON(raw []byte) error {
-	if d != nil && len(raw) > 0 && len(raw) <= inlineParseMax && raw[0] != '"' && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
+	if d != nil && uint(len(raw)-1) < inlineParseMax && raw[0] >= '-' && raw[len(raw)-1] > ' ' {
 		var v Decimal
 		var st inlineParseStatus
 		if len(raw) <= 19 {
@@ -112,7 +112,11 @@ func (d *Decimal) UnmarshalJSON(raw []byte) error {
 			v, st = parseInlineWide(raw, true)
 		}
 		if st == inlineOK {
-			*d = v
+			if d.slow != nil {
+				d.slow = nil
+			}
+			d.words = v.words
+			d.meta = v.meta
 			return nil
 		}
 		return d.unmarshalJSONSlow(raw, st)
@@ -130,7 +134,7 @@ func (d *Decimal) unmarshalJSONSlow(raw []byte, st inlineParseStatus) error {
 	}
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		body := raw[1 : len(raw)-1]
-		if len(body) > 0 && len(body) <= inlineParseMax {
+		if uint(len(body)-1) < inlineParseMax {
 			var v Decimal
 			var qst inlineParseStatus
 			if len(body) <= 19 {
@@ -139,7 +143,11 @@ func (d *Decimal) unmarshalJSONSlow(raw []byte, st inlineParseStatus) error {
 				v, qst = parseInlineWide(body, false)
 			}
 			if qst == inlineOK {
-				*d = v
+				if d.slow != nil {
+					d.slow = nil
+				}
+				d.words = v.words
+				d.meta = v.meta
 				return nil
 			}
 		}
@@ -182,22 +190,60 @@ func (d *Decimal) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 			return jsonSyntaxErr("UnmarshalJSONFrom", val)
 		}
 		if len(val) >= 2 && val[len(val)-1] == '"' {
-			if w, exponent, negative, st := parseInline128(val[1:len(val)-1], false); st == inlineOK {
-				*d = inlineDecimal(w, exponent, negative)
-				return nil
+			body := val[1 : len(val)-1]
+			if uint(len(body)-1) < inlineParseMax {
+				var v Decimal
+				var st inlineParseStatus
+				if len(body) <= 19 {
+					v, st = parseInline64(body, false)
+				} else {
+					v, st = parseInlineWide(body, false)
+				}
+				if st == inlineOK {
+					if d.slow != nil {
+						d.slow = nil
+					}
+					d.words = v.words
+					d.meta = v.meta
+					return nil
+				}
 			}
 		}
 	} else if val[0] == '"' {
 		if len(val) >= 2 && val[len(val)-1] == '"' {
-			if w, exponent, negative, st := parseInline128(val[1:len(val)-1], false); st == inlineOK {
-				*d = inlineDecimal(w, exponent, negative)
-				return nil
+			body := val[1 : len(val)-1]
+			if uint(len(body)-1) < inlineParseMax {
+				var v Decimal
+				var st inlineParseStatus
+				if len(body) <= 19 {
+					v, st = parseInline64(body, false)
+				} else {
+					v, st = parseInlineWide(body, false)
+				}
+				if st == inlineOK {
+					if d.slow != nil {
+						d.slow = nil
+					}
+					d.words = v.words
+					d.meta = v.meta
+					return nil
+				}
 			}
 		}
-	} else {
-		w, exponent, negative, st := parseInline128(val, true)
+	} else if uint(len(val)-1) < inlineParseMax {
+		var v Decimal
+		var st inlineParseStatus
+		if len(val) <= 19 {
+			v, st = parseInline64(val, true)
+		} else {
+			v, st = parseInlineWide(val, true)
+		}
 		if st == inlineOK {
-			*d = inlineDecimal(w, exponent, negative)
+			if d.slow != nil {
+				d.slow = nil
+			}
+			d.words = v.words
+			d.meta = v.meta
 			return nil
 		}
 		if st == inlineSyntax {
@@ -249,7 +295,7 @@ func (n *NullDecimal) UnmarshalJSON(raw []byte) error {
 		if raw[0] == '"' {
 			if len(raw) >= 2 && raw[len(raw)-1] == '"' {
 				body := raw[1 : len(raw)-1]
-				if len(body) > 0 && len(body) <= inlineParseMax {
+				if uint(len(body)-1) < inlineParseMax {
 					var v Decimal
 					var st inlineParseStatus
 					if len(body) <= 19 {
@@ -258,7 +304,12 @@ func (n *NullDecimal) UnmarshalJSON(raw []byte) error {
 						v, st = parseInlineWide(body, false)
 					}
 					if st == inlineOK {
-						*n = NullDecimal{Decimal: v, Valid: true}
+						if n.Decimal.slow != nil {
+							n.Decimal.slow = nil
+						}
+						n.Decimal.words = v.words
+						n.Decimal.meta = v.meta
+						n.Valid = true
 						return nil
 					}
 				}
@@ -272,7 +323,12 @@ func (n *NullDecimal) UnmarshalJSON(raw []byte) error {
 				v, st = parseInlineWide(raw, true)
 			}
 			if st == inlineOK {
-				*n = NullDecimal{Decimal: v, Valid: true}
+				if n.Decimal.slow != nil {
+					n.Decimal.slow = nil
+				}
+				n.Decimal.words = v.words
+				n.Decimal.meta = v.meta
+				n.Valid = true
 				return nil
 			}
 			if st == inlineSyntax {

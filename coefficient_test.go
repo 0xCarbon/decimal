@@ -1087,3 +1087,82 @@ func TestCoefficientEndian128AllWidths(t *testing.T) {
 		}
 	}
 }
+
+// TestSQLDecimalDecomposeComposeAllWidths exercises every byte width 0..24
+// through SQLDecimal.Decompose (nil, undersized, and reusing buffers) and
+// (*Decimal).Compose (onto both zero and populated slow receivers), pinning
+// results against math/big.
+func TestSQLDecimalDecomposeComposeAllWidths(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(49, 202))
+	slowSeed := MustParse(strings.Repeat("9", 50) + "E-7")
+	if slowSeed.slow == nil {
+		t.Fatal("slowSeed must be slow-band")
+	}
+	for width := 0; width <= 24; width++ {
+		for trial := range 20 {
+			raw := make([]byte, width)
+			switch trial {
+			case 0:
+				// all zeros (tests leading-zero / zero handling)
+			case 1:
+				for i := range raw {
+					raw[i] = 0xFF
+				}
+			case 2:
+				if width > 0 {
+					raw[0] = 0x80
+				}
+			default:
+				for i := range raw {
+					raw[i] = byte(rng.Uint32())
+				}
+				if width > 0 && raw[0] == 0 {
+					raw[0] = byte(1 + rng.IntN(255))
+				}
+			}
+			neg := trial%2 == 1
+			exp := int32(trial*7 - 40)
+			wantMag := new(big.Int).SetBytes(raw)
+			wantMin := wantMag.Bytes()
+			wantNeg := neg && wantMag.Sign() != 0
+
+			// Compose onto a fresh receiver and onto a populated slow receiver.
+			var dFresh Decimal
+			if err := dFresh.Compose(0, neg, raw, exp); err != nil {
+				t.Fatalf("width=%d Compose(fresh, %x): %v", width, raw, err)
+			}
+			dOver := slowSeed
+			if err := dOver.Compose(0, neg, raw, exp); err != nil {
+				t.Fatalf("width=%d Compose(slow, %x): %v", width, raw, err)
+			}
+			for _, d := range []Decimal{dFresh, dOver} {
+				if d.Exponent() != exp || (d.Sign() < 0) != wantNeg {
+					t.Fatalf("width=%d Compose(%x, neg=%t, exp=%d) -> %v", width, raw, neg, exp, d)
+				}
+				if got := new(big.Int).Abs(coefficientOracle(t, d)); got.Cmp(wantMag) != 0 {
+					t.Fatalf("width=%d Compose(%x) coeff=%s, want %s", width, raw, got, wantMag)
+				}
+				if len(wantMin) <= 16 && d.slow != nil {
+					t.Fatalf("width=%d Compose(%x) stayed slow-band", width, raw)
+				}
+			}
+
+			// Decompose with nil, undersized, and oversized buffers.
+			sd := SQLDecimal{Decimal: dFresh}
+			bufs := [][]byte{nil, make([]byte, 0, max(0, len(wantMin)-1)), make([]byte, 2, len(wantMin)+4)}
+			for bi, buf := range bufs {
+				form, gotNeg, coeff, gotExp := sd.Decompose(buf)
+				if form != 0 || gotNeg != wantNeg || gotExp != exp || !bytes.Equal(coeff, wantMin) {
+					t.Fatalf("width=%d buf#%d Decompose = (%d,%t,%x,%d), want (0,%t,%x,%d)", width, bi, form, gotNeg, coeff, gotExp, wantNeg, wantMin, exp)
+				}
+				if bi == 0 && len(wantMin) > 0 && cap(coeff) != len(wantMin) {
+					t.Fatalf("width=%d Decompose(nil) cap=%d, want %d", width, cap(coeff), len(wantMin))
+				}
+				if bi == 2 && len(wantMin) > 0 && &coeff[0] != &buf[0] {
+					t.Fatalf("width=%d Decompose(fit) did not reuse buf", width)
+				}
+			}
+		}
+	}
+}

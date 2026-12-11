@@ -1976,3 +1976,115 @@ func TestParseRoundedInlineMatchesGeneral(t *testing.T) {
 		t.Fatalf("vacuous coverage: hits=%d deferred=%d carries=%d", hits, deferred, carries)
 	}
 }
+
+func TestParseInlineWideExhaustive(t *testing.T) {
+	t.Parallel()
+	type customStr string
+	type customBytes []byte
+
+	digits := "98765432101234567890987654321012345678901"
+	zeros := strings.Repeat("0", 42)
+
+	checkBoth := func(t *testing.T, input string) {
+		t.Helper()
+		want, werr := parseGeneral(input, textLimits{}, "Parse")
+		gotS, gerrS := Parse(input)
+		gotB, gerrB := Parse([]byte(input))
+		gotCS, gerrCS := Parse(customStr(input))
+		gotCB, gerrCB := Parse(customBytes(input))
+		for _, res := range []struct {
+			kind string
+			d    Decimal
+			err  error
+		}{
+			{"string", gotS, gerrS},
+			{"[]byte", gotB, gerrB},
+			{"customStr", gotCS, gerrCS},
+			{"customBytes", gotCB, gerrCB},
+		} {
+			if (res.err == nil) != (werr == nil) {
+				t.Fatalf("Parse[%s](%q): err=%v, parseGeneral err=%v", res.kind, input, res.err, werr)
+			}
+			if werr != nil {
+				var ge, we *Error
+				if !errors.As(res.err, &ge) || !errors.As(werr, &we) || ge.Code != we.Code {
+					t.Fatalf("Parse[%s](%q): err=%v, want code %v", res.kind, input, res.err, werr)
+				}
+				continue
+			}
+			if res.d.exponent() != want.exponent() || res.d.negative() != want.negative() || res.d.String() != want.String() {
+				t.Fatalf("Parse[%s](%q): got (%s, exp=%d, neg=%v), want (%s, exp=%d, neg=%v)",
+					res.kind, input, res.d, res.d.exponent(), res.d.negative(), want, want.exponent(), want.negative())
+			}
+		}
+	}
+
+	// Exhaustive matrix of (intLen, fracLen) spanning all parseInlineWide branches
+	// (19..40 total digits, dotPos < 16, == 16, 17..24, 25..31 with m<=8 and tail=1..6,
+	// 32..37, unbroken 19..40d integers, and >38d deferral).
+	for intLen := 0; intLen <= 40; intLen++ {
+		for fracLen := 0; fracLen <= 10; fracLen++ {
+			total := intLen + fracLen
+			if total < 19 || total > 40 {
+				continue
+			}
+			var base string
+			if fracLen == 0 {
+				base = digits[:intLen]
+			} else {
+				base = digits[:intLen] + "." + digits[intLen:intLen+fracLen]
+			}
+			for _, sign := range []string{"", "-", "+"} {
+				checkBoth(t, sign+base)
+			}
+		}
+	}
+
+	// Trailing-dot, leading-zero, negative-zero, and scientific-notation wide literals.
+	for _, s := range []string{
+		"12345678901234567890.",
+		"-1234567890123456789012345678.",
+		"." + digits[:24],
+		"-" + zeros[:28] + "." + zeros[:6],
+		"+" + zeros[:34],
+		zeros[:16] + "." + zeros[:6],
+		"0" + digits[:27] + "." + digits[:6],
+		"0." + digits[:34],
+		"0." + digits[:39],
+		digits[:28] + "." + digits[:6] + "e+5",
+		"-" + digits[:28] + "." + digits[:6] + "E-12",
+		digits[:16] + "." + digits[:16],
+		digits[:12] + "." + digits[:22],
+		digits[:38],
+		"-" + digits[:38],
+		digits[:39],
+	} {
+		checkBoth(t, s)
+	}
+
+	// Single-byte corruption at every position across key wide shapes, including
+	// carry-boundary bytes (0xCF where (0xCF^0x30)+6 overflows byte lane).
+	templates := []string{
+		digits[:16] + "." + digits[:6],
+		"-" + digits[:28] + "." + digits[:6],
+		digits[:27] + "." + digits[:4],
+		digits[:30] + "." + digits[:7],
+		digits[:33] + "." + digits[:5],
+		digits[:34],
+		digits[:38],
+		digits[:24],
+		digits[:29],
+	}
+	corruptBytes := []byte{0x00, 0x1f, ' ', '+', '-', '.', '/', ':', 'e', 'E', 'x', 0x80, 0xCF, 0xFF}
+	for _, tmpl := range templates {
+		buf := []byte(tmpl)
+		for pos := range buf {
+			orig := buf[pos]
+			for _, bad := range corruptBytes {
+				buf[pos] = bad
+				checkBoth(t, string(buf))
+			}
+			buf[pos] = orig
+		}
+	}
+}

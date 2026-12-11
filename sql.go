@@ -39,13 +39,21 @@ type decimalDecomposer interface {
 // (refused before it is called) and every other source kind are errors
 // that unwrap to ErrConversionSyntax; text whose exponent leaves the int32
 // domain unwraps to ErrExponentRange. The receiver changes only on success.
+func (d *Decimal) setInline(words uint128, exponent int32, negative bool) {
+	d.words = words
+	d.meta = packSignExponent(exponent, negative && words.lo|words.hi != 0)
+	if d.slow != nil {
+		d.slow = nil
+	}
+}
+
 func (d *Decimal) Scan(src any) error {
 	if d != nil {
 		switch s := src.(type) {
 		case string:
 			w, exponent, negative, st := parseInline128(s, false)
 			if st == inlineOK {
-				*d = inlineDecimal(w, exponent, negative)
+				d.setInline(w, exponent, negative)
 				return nil
 			}
 			if st == inlineSyntax {
@@ -60,7 +68,7 @@ func (d *Decimal) Scan(src any) error {
 		case []byte:
 			w, exponent, negative, st := parseInline128(s, false)
 			if st == inlineOK {
-				*d = inlineDecimal(w, exponent, negative)
+				d.setInline(w, exponent, negative)
 				return nil
 			}
 			if st == inlineSyntax {
@@ -81,17 +89,21 @@ func (d *Decimal) Scan(src any) error {
 				return nil
 			}
 		case int64:
-			*d = inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0)
+			d.setInline(uint128{lo: int64Magnitude(s)}, 0, s < 0)
 			return nil
 		case uint64:
-			*d = inlineDecimal(uint128{lo: s}, 0, false)
+			d.setInline(uint128{lo: s}, 0, false)
 			return nil
 		case int:
-			*d = inlineDecimal(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0)
+			d.setInline(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0)
 			return nil
 		case float64:
 			if v, ok := scanFloat64Inline(s); ok {
-				*d = v
+				d.words = v.words
+				d.meta = v.meta
+				if d.slow != nil {
+					d.slow = nil
+				}
 				return nil
 			}
 		}
@@ -165,12 +177,18 @@ func (n *NullDecimal) Scan(src any) error {
 	if n != nil {
 		switch s := src.(type) {
 		case nil:
-			*n = NullDecimal{}
+			n.Decimal.words = uint128{}
+			n.Decimal.meta = 0
+			if n.Decimal.slow != nil {
+				n.Decimal.slow = nil
+			}
+			n.Valid = false
 			return nil
 		case string:
 			w, exponent, negative, st := parseInline128(s, false)
 			if st == inlineOK {
-				*n = NullDecimal{Decimal: inlineDecimal(w, exponent, negative), Valid: true}
+				n.Decimal.setInline(w, exponent, negative)
+				n.Valid = true
 				return nil
 			}
 			if st == inlineSyntax {
@@ -185,7 +203,8 @@ func (n *NullDecimal) Scan(src any) error {
 		case []byte:
 			w, exponent, negative, st := parseInline128(s, false)
 			if st == inlineOK {
-				*n = NullDecimal{Decimal: inlineDecimal(w, exponent, negative), Valid: true}
+				n.Decimal.setInline(w, exponent, negative)
+				n.Valid = true
 				return nil
 			}
 			if st == inlineSyntax {
@@ -206,17 +225,25 @@ func (n *NullDecimal) Scan(src any) error {
 				return nil
 			}
 		case int64:
-			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(s)}, 0, s < 0), Valid: true}
+			n.Decimal.setInline(uint128{lo: int64Magnitude(s)}, 0, s < 0)
+			n.Valid = true
 			return nil
 		case uint64:
-			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: s}, 0, false), Valid: true}
+			n.Decimal.setInline(uint128{lo: s}, 0, false)
+			n.Valid = true
 			return nil
 		case int:
-			*n = NullDecimal{Decimal: inlineDecimal(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0), Valid: true}
+			n.Decimal.setInline(uint128{lo: int64Magnitude(int64(s))}, 0, s < 0)
+			n.Valid = true
 			return nil
 		case float64:
 			if v, ok := scanFloat64Inline(s); ok {
-				*n = NullDecimal{Decimal: v, Valid: true}
+				n.Decimal.words = v.words
+				n.Decimal.meta = v.meta
+				if n.Decimal.slow != nil {
+					n.Decimal.slow = nil
+				}
+				n.Valid = true
 				return nil
 			}
 		}
@@ -499,22 +526,21 @@ func scanFloat64(f float64, budget Budget, op string) (Decimal, error) {
 // envelope U) and work (Compose's W) caps. The coefficient is never
 // retained.
 func scanDecomposer(s decimalDecomposer, budget Budget, op string) (Decimal, error) {
-	switch v := s.(type) {
-	case SQLDecimal:
-		return scanSQLDecimal(v.Decimal, budget, op)
-	case *SQLDecimal:
-		if v == nil {
-			return Decimal{}, newError(op, ErrConversionSyntax)
-		}
-		return scanSQLDecimal(v.Decimal, budget, op)
-	}
 	if rv := reflect.ValueOf(s); rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return Decimal{}, newError(op, ErrConversionSyntax)
 	}
-	var stack [64]byte
-	form, negative, coefficient, exponent := s.Decompose(stack[:0])
+	form, negative, coefficient, exponent := s.Decompose(nil)
 	if form != 0 {
 		return Decimal{}, newError(op, ErrConversionSyntax)
+	}
+	if budget == (Budget{}) {
+		if len(coefficient) == 0 {
+			return zeroDecimal(exponent), nil
+		}
+		if len(coefficient) <= 16 {
+			return inlineDecimal(bigEndian128(coefficient), exponent, negative), nil
+		}
+		return fromBinaryGeneral(coefficient, false, false, negative, exponent, Budget{}, op)
 	}
 	if budget.MaxInputBytes != 0 && uint64(len(coefficient)) > budget.MaxInputBytes {
 		return Decimal{}, budgetError(op, AxisInputBytes, budget.MaxInputBytes)
