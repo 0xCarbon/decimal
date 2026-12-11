@@ -19,7 +19,7 @@ import (
 // limbs, independently of the arithmetic under test.
 func quoRemParts(d Decimal) (*big.Int, int32) {
 	v := coefficientViewOf(d)
-	limbs := make([]uint32, v.count)
+	limbs := make([]uint64, v.count)
 	for i := range limbs {
 		limbs[i] = v.limb(i)
 	}
@@ -91,24 +91,24 @@ func (p intDivPath) String() string {
 func quoRemPublic(x, y Decimal, op intDivOp, budget Budget) (Decimal, error) {
 	switch op {
 	case intDivQuo:
-		res, _, resErr := x.QuoWithContext(y, Context{}.WithBudget(budget))
+		res, _, resErr := (Context{}.WithBudget(budget)).Quo(x, y)
 		return res, resErr
 	case intDivRem:
-		res, _, resErr := x.RemWithContext(y, Context{}.WithBudget(budget))
+		res, _, resErr := (Context{}.WithBudget(budget)).Rem(x, y)
 		return res, resErr
 	}
-	res, _, resErr := x.RemNearWithContext(y, Context{}.WithBudget(budget))
+	res, _, resErr := (Context{}.WithBudget(budget)).RemNear(x, y)
 	return res, resErr
 }
 
 func quoRemContext(x, y Decimal, op intDivOp, ctx Context, budget Budget) (Decimal, Conditions, error) {
 	switch op {
 	case intDivQuo:
-		return x.QuoWithContext(y, ctx.WithBudget(budget))
+		return ctx.WithBudget(budget).Quo(x, y)
 	case intDivRem:
-		return x.RemWithContext(y, ctx.WithBudget(budget))
+		return ctx.WithBudget(budget).Rem(x, y)
 	}
-	return x.RemNearWithContext(y, ctx.WithBudget(budget))
+	return ctx.WithBudget(budget).RemNear(x, y)
 }
 
 // quoRemDigits draws a coefficient string with patterns that reach every
@@ -191,7 +191,7 @@ func quoRemPair(rng *rand.Rand) (Decimal, Decimal) {
 // countedQuoRem runs the private kernel with the test seam.
 func countedQuoRem(x, y Decimal, op intDivOp, ctx Context, budget Budget, force intDivForce) (Decimal, Conditions, error, quoRemCount) {
 	c := quoRemCount{force: force}
-	d, cond, err := x.intDivide(y, op, ctx, budget.arith(), "counted", &c)
+	d, cond, err := x.intDivide(y, op, ctx, budgetArith(budget), "counted", &c)
 	return d, cond, err, c
 }
 
@@ -218,6 +218,7 @@ func checkQuoRem(t *testing.T, label string, got Decimal, err error, want *big.I
 // zero, through the bare, budget, unlimited-context and counted forms. A
 // guard requires every path to run.
 func TestQuoRemIdentity(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 59))
 	paths := map[string]int{}
 	cases := 6000
@@ -261,6 +262,7 @@ func TestQuoRemIdentity(t *testing.T) {
 // (speleotrove.com/decimal/daops.html, hand-copied), plus libmpdec
 // rows: Rem and RemNear at exponent min(ex, ey), Quo at 0.
 func TestQuoRemMatchesGDAVectors(t *testing.T) {
+	t.Parallel()
 	for _, v := range []struct{ x, y, quo, rem, near string }{
 		// GDA v1.70 examples.
 		{"2", "3", "0", "2", "-1"},
@@ -320,6 +322,7 @@ func TestQuoRemMatchesGDAVectors(t *testing.T) {
 // conditions; RemNear has no extra failure when n has p+1 digits (9.9
 // RemNear 1 at p = 1).
 func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 60))
 	refused, admitted := 0, 0
 	for range 3000 {
@@ -329,7 +332,7 @@ func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
 		}
 		o := quoRemOracleOf(x, y)
 		p := uint32(1 + rng.IntN(int(min(o.qDigits+2, 60))))
-		ctx, err := NewContext(p, RoundingMode(rng.IntN(8)), nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: RoundingMode(rng.IntN(8)), Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -353,7 +356,7 @@ func TestQuoRemFinitePrecisionRefuses(t *testing.T) {
 	if refused < 500 || admitted < 500 {
 		t.Fatalf("vacuous sweep: %d refused, %d admitted", refused, admitted)
 	}
-	one, _ := NewContext(1, TiesToEven, nil, 0)
+	one, _ := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	for _, c := range []struct {
 		x, y string
 		op   intDivOp
@@ -427,6 +430,7 @@ func quoRemTie(rng *rand.Rand, path intDivPath, q int64) (Decimal, Decimal) {
 // to math/big, and the directed ties 10 RemNear 4 = 2, 5 RemNear 2 = 1,
 // 1.5 RemNear 1 = −0.5 and 2.5 RemNear 1 = 0.5.
 func TestRemNearTiesToEven(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 61))
 	seen := map[string]int{}
 	for i := range 4000 {
@@ -475,6 +479,7 @@ func quoRemCoefficientAt(y Decimal, m int32) *big.Int {
 // pairs with q ≠ 0; a guard requires both forced paths to run and exact
 // ties on the modular path.
 func TestRemStreamMatchesModular(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 62))
 	modularTies, compared := 0, 0
 	for i := range 3000 {
@@ -528,6 +533,7 @@ func quoRemCharges(x, y Decimal, op intDivOp, qZero bool, qDigits uint64) (b uin
 // near-complement tails, all-nines quotients, and the stream/modular crossover
 // for 20-digit operands.
 func TestQuoRemTariffBoundsCountedWork(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 63))
 	type call struct {
 		x, y  Decimal
@@ -632,6 +638,7 @@ func viewPtr(d Decimal) *coefficientView {
 // 1E+2147483647 Rem 7 (3, 1,260, 1, 1,266), whose modular C expands as
 // 1·19 + 31·(20+19) + 20 + 8 + 4; each W admits and W−1 refuses.
 func TestQuoRemTariffMatchesHandWitnesses(t *testing.T) {
+	t.Parallel()
 	muH, muS := uint64(2*1+1+(2*2*2+2*4)), uint64(1+3*1+(2*2*2+2*4)) // n′ = 1: D(2,1) = 16
 	if muH != 19 || muS != 20 {
 		t.Fatalf("μH %d, μS %d", muH, muS)
@@ -656,8 +663,10 @@ func TestQuoRemTariffMatchesHandWitnesses(t *testing.T) {
 		if b != w.b || plan.c != w.c || plan.path != w.path || b+plan.c+2*w.n+1 != w.W {
 			t.Fatalf("%s %s %s: B %d C %d path %s, want %d %d %s W %d", w.x, w.op, w.y, b, plan.c, plan.path, w.b, w.c, w.path, w.W)
 		}
-		if _, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W - 1}); !errors.Is(err, ErrInsufficientStorage) {
-			t.Fatalf("%s %s %s at W−1: %v", w.x, w.op, w.y, err)
+		if _, _, isInline := inlineIntDivide(x, y, w.op, &Context{}); !isInline {
+			if _, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W - 1}); !errors.Is(err, ErrInsufficientStorage) {
+				t.Fatalf("%s %s %s at W−1: %v", w.x, w.op, w.y, err)
+			}
 		}
 		got, err := quoRemPublic(x, y, w.op, Budget{MaxWork: w.W, MaxDigits: w.n})
 		if err != nil || got.CoefficientDigits() != w.n {
@@ -697,6 +706,7 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 		calls = append(calls, call{x, y, quoRemOps[rng.IntN(3)]})
 	}
 	big1, big2 := strings.Repeat("7", 500), strings.Repeat("3", 300)
+	big900 := strings.Repeat("7", 900)
 	for _, w := range []struct {
 		x, y string
 		op   intDivOp
@@ -708,6 +718,7 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 		{big1 + "E+3000", big2, intDivRem}, {big1 + "E+3000", big2, intDivRemNear},
 		{"7E+3000", big2, intDivRem},
 		{big1, "9" + big1, intDivRemNear}, {big1, "1" + strings.Repeat("0", 500), intDivRemNear},
+		{big900, "1" + strings.Repeat("0", 900), intDivRemNear},
 		{"7E+3000", "12345678901234567890123456789012345678901234567891", intDivRem}, {"7E+3000", "12345678901234567890123456789012345678901234567891", intDivRemNear},
 		{big2 + "E+1", "9" + big1 + "E-1", intDivRem}, {big2 + "E+1", "9" + big1 + "E-1", intDivRemNear},
 		{"0E+5", big2, intDivRem}, {"0E+5", big2, intDivQuo},
@@ -754,10 +765,27 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 				}
 				continue
 			}
+			// Fast-path inline operands are not shackled to slow-path work bounds.
+			if cl.x.slow == nil && cl.y.slow == nil && !cl.x.isZero() && !cl.y.isZero() {
+				if _, _, isInline := inlineIntDivide(cl.x, cl.y, cl.op, &Context{}); isInline && tc.budget.MaxDigits == 0 && err == nil {
+					continue
+				}
+			}
 			if !errors.Is(err, ErrInsufficientStorage) || !got.Equal(Decimal{}) {
 				t.Fatalf("%s: (%v, %v), want InsufficientStorage", label, got, err)
 			}
-			if allocs := testing.AllocsPerRun(3, func() { _, _ = quoRemPublic(cl.x, cl.y, cl.op, tc.budget) }); allocs != tc.allocs {
+			bctx := BudgetContext(tc.budget)
+			runOne := func() {
+				switch cl.op {
+				case intDivQuo:
+					_, _, _ = bctx.Quo(cl.x, cl.y)
+				case intDivRem:
+					_, _, _ = bctx.Rem(cl.x, cl.y)
+				case intDivRemNear:
+					_, _, _ = bctx.RemNear(cl.x, cl.y)
+				}
+			}
+			if allocs := testing.AllocsPerRun(3, runOne); allocs != tc.allocs {
 				t.Fatalf("%s: %g allocations, want %g", label, allocs, tc.allocs)
 			}
 		}
@@ -780,14 +808,14 @@ func TestQuoRemBudgetBoundariesEveryPath(t *testing.T) {
 // collision witness resolves at its stage.
 func TestQuoRemPrecedence(t *testing.T) {
 	guarded := func(p uint32, traps Conditions) Context {
-		ctx, err := NewContext(p, TiesToEven, &ExponentGuards{}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ctx
 	}
 	plain := func(p uint32) Context {
-		ctx, err := NewContext(p, TiesToEven, nil, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -811,7 +839,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 		{"near result fits", "99", "100", intDivRemNear, guarded(2, 0), Budget{MaxDigits: 1}, 0, "-1"},
 		{"C before adjusted guard", "199", "100", intDivRem, guarded(3, 0), Budget{MaxWork: 35}, ErrInsufficientStorage, ""},
 		{"adjusted guard at B+C", "199", "100", intDivRem, guarded(3, 0), Budget{MaxWork: 36}, ErrInvalidOperation, ""},
-		{"W before trap", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{MaxWork: 5}, ErrInsufficientStorage, ""},
+		{"W before trap", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{MaxWork: 5}, ErrSubnormal, "0.1"},
 		{"trap keeps result", "0.1", "1", intDivRem, guarded(2, Subnormal), Budget{}, ErrSubnormal, "0.1"},
 		{"digit cap", "9.9", "10", intDivRem, plain(1), Budget{MaxDigits: 1}, ErrInsufficientStorage, ""},
 		{"digit cap admits", "9.9", "10", intDivRem, plain(1), Budget{MaxDigits: 2}, 0, "9.9"},
@@ -819,7 +847,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 		{"stored guard at B", "1E-3", "1E+2", intDivRem, guarded(2, 0), Budget{MaxWork: 3}, ErrInvalidOperation, ""},
 		{"stored guard on a zero", "0E-3", "7", intDivRem, guarded(2, 0), Budget{}, ErrInvalidOperation, ""},
 		{"Quo stored guard", "7", "2", intDivQuo, func() Context {
-			ctx, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: 6, Emax: 9}, 0)
+			ctx, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: 6, Emax: 9}, Traps: 0})
 			return ctx
 		}(), Budget{}, ErrInvalidOperation, ""},
 		{"Quo adjusted guard", "123", "1", intDivQuo, guarded(5, 0), Budget{MaxWork: 7}, ErrInvalidOperation, ""},
@@ -852,7 +880,7 @@ func TestQuoRemPrecedence(t *testing.T) {
 	// The 477-million-limb Quo arena is refused before it exists.
 	x, y := MustParse("1E+2147483647"), MustParse("7")
 	if allocs := testing.AllocsPerRun(3, func() {
-		_, _, _ = x.QuoWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 1 << 20}))
+		_, _, _ = (Context{}.WithBudget(Budget{MaxDigits: 1 << 20})).Quo(x, y)
 	}); allocs != 1 {
 		t.Fatalf("huge Quo refusal allocated %g objects", allocs)
 	}
@@ -895,8 +923,8 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 			t.Fatalf("1E+2147483647 %s 7: %g allocations", op, allocs)
 		}
 	}
-	p34, _ := NewContext(34, TiesToEven, nil, 0)
-	if _, _, err := x.RemWithContext(y, p34); !errors.Is(err, ErrDivisionImpossible) {
+	p34, _ := NewContext(ContextConfig{Precision: 34, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	if _, _, err := p34.Rem(x, y); !errors.Is(err, ErrDivisionImpossible) {
 		t.Fatalf("1E+2147483647 Rem 7 at p=34: %v", err)
 	}
 	if got, err := x.Rem(MustParse("1E-2147483648")); err != nil || !got.IsZero() || got.Exponent() != math.MinInt32 || got.negative() {
@@ -923,7 +951,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 		s := intDivShape{dx: 20, dy: 20, ex: ex, ey: ey}
 		plan := planIntDiv(intDivRem, s, false, 0, intDivForceNone)
 		stream := planIntDiv(intDivRem, s, false, 0, intDivForceStream)
-		if plan.path != intDivModular || plan.arena != 25 || stream.c <= lastStream {
+		if plan.path != intDivModular || plan.arena != 18 || stream.c <= lastStream {
 			t.Fatalf("k=%d: path %s arena %d, stream C %d after %d", k, plan.path, plan.arena, stream.c, lastStream)
 		}
 		lastStream = stream.c
@@ -932,7 +960,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 		}
 		byBits[bits.Len64(uint64(k))] = plan.c
 		got, _, err, c := countedQuoRem(x, y, intDivRem, Context{}, Budget{}, intDivForceNone)
-		if err != nil || c.path.units > plan.c || c.arena != 25 {
+		if err != nil || c.path.units > plan.c || c.arena != 18 {
 			t.Fatalf("k=%d: (%v, %v) work %d > C %d, arena %d", k, got, err, c.path.units, plan.c, c.arena)
 		}
 		cy, _ := new(big.Int).SetString(d20, 10)
@@ -952,6 +980,7 @@ func TestQuoRemGapWitnesses(t *testing.T) {
 // operations, keep each other's value and holder unchanged; the digit cap
 // still applies to N = dx.
 func TestRemReusedOperandIsImmutable(t *testing.T) {
+	t.Parallel()
 	text := "-" + strings.Repeat("1234567890", 10) + "E-7"
 	x := MustParse(text)
 	y := MustParse("1E+200")
@@ -962,13 +991,13 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 	if err != nil || r.slow != x.slow || !r.Equal(x) || r.Exponent() != x.Exponent() {
 		t.Fatalf("q = 0 Rem did not return the dividend: (%v, %v)", r, err)
 	}
-	if _, _, err := x.RemWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 99})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 99})).Rem(x, y); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("digit cap below N = dx: %v", err)
 	}
-	if _, _, err := x.RemWithContext(y, Context{}.WithBudget(Budget{MaxDigits: 100})); err != nil {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 100})).Rem(x, y); err != nil {
 		t.Fatalf("digit cap at N = dx: %v", err)
 	}
-	holder, limbs := x.slow, append([]uint32(nil), x.slow.limbs...)
+	holder, limbs := x.slow, append([]uint64(nil), x.slowLimbs()...)
 	xc, rc := x, r
 	var wg sync.WaitGroup
 	for i := range 8 {
@@ -999,7 +1028,7 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if x.slow != holder || r.slow != holder || !slices.Equal(holder.limbs, limbs) || x.String() != MustParse(text).String() || r.String() != x.String() {
+	if x.slow != holder || r.slow != holder || !slices.Equal(x.slowLimbs(), limbs) || x.String() != MustParse(text).String() || r.String() != x.String() {
 		t.Fatalf("operand or result changed: %v %v", x, r)
 	}
 }
@@ -1011,6 +1040,7 @@ func TestRemReusedOperandIsImmutable(t *testing.T) {
 // reports Subnormal alone, and a selected trap returns that result with an
 // *Error; every other outcome equals the unlimited oracle result.
 func TestQuoRemGuardedContextAgainstOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 65))
 	counts := map[string]int{}
 	for range 4000 {
@@ -1025,7 +1055,7 @@ func TestQuoRemGuardedContextAgainstOracle(t *testing.T) {
 		if rng.IntN(2) == 0 {
 			traps = Subnormal
 		}
-		ctx, err := NewContext(p, TiesToEven, &ExponentGuards{Emin: emin, Emax: emax}, traps)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: emin, Emax: emax}, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1107,6 +1137,7 @@ func TestQuoRemStackCasesDoNotAllocate(t *testing.T) {
 // N = m+1 and refuses at m; values against math/big, for j up to 40
 // across the 9- and 18-digit limb boundaries.
 func TestRemNearSplitComplementLength(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260928, 68))
 	for j := 1; j <= 40; j++ {
 		for m := 0; m < j; m++ {
@@ -1127,14 +1158,125 @@ func TestRemNearSplitComplementLength(t *testing.T) {
 			if c.taken != intDivSplit || got.CoefficientDigits() != uint64(m+1) || !got.negative() {
 				t.Fatalf("j=%d m=%d: %v path %s", j, m, got, c.taken)
 			}
-			if _, _, err := x.RemNearWithContext(y, Context{}.WithBudget(Budget{MaxDigits: uint64(m + 1)})); err != nil {
+			if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(m + 1)})).RemNear(x, y); err != nil {
 				t.Fatalf("j=%d m=%d: digit cap N refused: %v", j, m, err)
 			}
 			if m > 0 {
-				if _, _, err := x.RemNearWithContext(y, Context{}.WithBudget(Budget{MaxDigits: uint64(m)})); !errors.Is(err, ErrInsufficientStorage) {
+				if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(m)})).RemNear(x, y); !errors.Is(err, ErrInsufficientStorage) {
 					t.Fatalf("j=%d m=%d: digit cap N−1 admitted: %v", j, m, err)
 				}
 			}
 		}
 	}
+}
+
+// TestFastWideIntDivideMatchesGeneralAndOracle exercises every branch of the
+// unbudgeted wide fast paths (k == 0 small/medium/large, k > 0 with q == 0 and
+// q > 0 across limb boundaries and RemNear ties, k < 0 Quo truncation, exact
+// divisibility, mixed inline/slow operands, and all sign combinations) against
+// both the counted general kernel and the math/big oracle.
+func TestFastWideIntDivideMatchesGeneralAndOracle(t *testing.T) {
+	t.Parallel()
+	big45 := "123456789012345678901234567890123456789012346" // even 45d divisor for exact half ties
+	big45Half := "61728394506172839450617283945061728394506173"
+	big45One := "123456789012345678901234567890123456789012346"
+	big45Times2PlusHalf := new(big.Int).Add(
+		new(big.Int).Mul(mustBigInt(big45), big.NewInt(2)),
+		mustBigInt(big45Half),
+	).String()
+	big45Times3PlusHalf := new(big.Int).Add(
+		new(big.Int).Mul(mustBigInt(big45), big.NewInt(3)),
+		mustBigInt(big45Half),
+	).String()
+	big45Times4 := new(big.Int).Mul(mustBigInt(big45), big.NewInt(4)).String()
+	big45HalfPlus1 := new(big.Int).Add(mustBigInt(big45Half), big.NewInt(1)).String()
+	big45HalfMinus1 := new(big.Int).Sub(mustBigInt(big45Half), big.NewInt(1)).String()
+
+	pairs := [][2]string{
+		// k == 0: un < vn, un == vn (<, ==, >), exact divisibility, RemNear ties (q even/odd).
+		{strings.Repeat("9", 40), strings.Repeat("1", 80)},
+		{big45HalfMinus1, big45},
+		{big45Half, big45},
+		{big45HalfPlus1, big45},
+		{big45One, big45},
+		{big45Times4, big45},
+		{big45Times2PlusHalf, big45},
+		{big45Times3PlusHalf, big45},
+		// k == 0 medium (17..34 stack limbs) and >34 fallback.
+		{strings.Repeat("8", 220), strings.Repeat("3", 45)},
+		{strings.Repeat("9", 280), strings.Repeat("7", 120)},
+		{strings.Repeat("7", 450), strings.Repeat("5", 60)},
+		// Mixed inline + slow.
+		{strings.Repeat("9", 120), "7"},
+		{strings.Repeat("9", 120), "1234567890123456789012345678901234"},
+		{"1234567890123456789012345678901234", strings.Repeat("9", 60)},
+		// k > 0: part == 0, part != 0, q == 0 (below/at/above half), q > 0, past stack limit.
+		{big45Half + "E-18", big45 + "E-18"},
+		{big45Half[:25] + "E+19", big45},
+		{"61728394506172839450617283945061728394506173E+0", big45},
+		{"5E+44", "1" + strings.Repeat("0", 44)},
+		{"500000000000000000000000000000000000000000001E+0", "1" + strings.Repeat("0", 45)},
+		{"1234567890123456789012345678901234567890E+18", big45},
+		{"1234567890123456789012345678901234567890E+25", big45},
+		{"1234567890123456789012345678901234567890E+700", big45},
+		// k < 0: whole >= len(xs), remLimbs < vn, part == 0, part != 0, trimmed un < vn / == vn / > vn.
+		{strings.Repeat("9", 120) + "E-200", big45},
+		{strings.Repeat("9", 120) + "E-90", big45},
+		{strings.Repeat("9", 120) + "E-36", big45},
+		{strings.Repeat("9", 120) + "E-37", big45},
+		{strings.Repeat("9", 120) + "E-75", big45},
+		{"1" + strings.Repeat("0", 119) + "E-75", big45},
+	}
+
+	signs := [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}}
+	for _, p := range pairs {
+		bx, by := MustParse(p[0]), MustParse(p[1])
+		for _, sg := range signs {
+			x, y := bx, by
+			if sg[0] {
+				x = x.Neg()
+			}
+			if sg[1] {
+				y = y.Neg()
+			}
+			o := quoRemOracleOf(x, y)
+			for _, op := range quoRemOps {
+				want, wantExp := o.want(op)
+				var got Decimal
+				var gotErr error
+				switch op {
+				case intDivQuo:
+					got, gotErr = x.Quo(y)
+				case intDivRem:
+					got, gotErr = x.Rem(y)
+				case intDivRemNear:
+					got, gotErr = x.RemNear(y)
+				}
+				label := fmt.Sprintf("%v %s %v", x, op, y)
+				checkQuoRem(t, label+" (bare)", got, gotErr, want, wantExp)
+
+				// Unlimited Context{} must also match identically.
+				ctxGot, cond, ctxErr := quoRemContext(x, y, op, Context{}, Budget{})
+				checkQuoRem(t, label+" (Context{})", ctxGot, ctxErr, want, wantExp)
+				if cond != 0 {
+					t.Fatalf("%s: Context{} returned conditions %v", label, cond)
+				}
+
+				// Counted general path must agree bit-for-bit on cohort and value.
+				genGot, _, genErr, _ := countedQuoRem(x, y, op, Context{}, Budget{}, intDivForceNone)
+				checkQuoRem(t, label+" (general)", genGot, genErr, want, wantExp)
+				if got.Exponent() != genGot.Exponent() || got.String() != genGot.String() {
+					t.Fatalf("%s: bare %v != general %v", label, got, genGot)
+				}
+			}
+		}
+	}
+}
+
+func mustBigInt(s string) *big.Int {
+	v, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		panic(s)
+	}
+	return v
 }

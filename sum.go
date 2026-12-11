@@ -5,6 +5,10 @@ package decimal
 import (
 	"math/bits"
 	"slices"
+
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/simd"
+	"github.com/0xCarbon/decimal/internal/unsafeutil"
 )
 
 // Sum returns the exact sum of values: the fold of Add, at the smallest operand
@@ -14,35 +18,19 @@ func Sum(values ...Decimal) (Decimal, error) {
 	return sumValues(values, limits{}, "Sum")
 }
 
-// SumWithBudget is Sum under an operation budget. The envelope bounds the
-// exact sum before any operand is added, so operands that cancel still
-// cost the span they cover: 1E+10000000 − 1E+10000000 + 1E−10000000 plans
-// twenty million digits for a one-digit result, where a fold of Add would
-// not.
-//
-// A header scan charges one unit per operand; the digit envelope L =
-// amax − emin + 1 + ⌈log10 k⌉ (the largest adjusted exponent over the smallest exponent,
-// plus carries from k operands) must fit the digit cap before anything is
-// allocated; and the full charge is k + Σdᵢ + 2·t(L), t(L) = 1+(L−1)/9.
-func SumWithBudget(values []Decimal, budget Budget) (Decimal, error) {
-	return sumValues(values, budget.arith(), "SumWithBudget")
-}
-
-// SumShape describes a Sum's operands for EstimateSum without the values:
-// their count, their total coefficient digits, the smallest exponent, the
-// largest adjusted exponent of a nonzero operand, and whether any operand
-// is nonzero. ShapeOfSum builds it.
-type SumShape struct {
-	// Count is the number of operands.
-	Count int
-	// Digits is the total of their coefficient digits.
-	Digits uint64
-	// MinExponent is the smallest operand exponent.
-	MinExponent int32
-	// MaxAdjusted is the largest adjusted exponent of a nonzero operand.
-	MaxAdjusted int64
-	// Nonzero reports whether any operand is nonzero.
-	Nonzero bool
+// Sum returns the sum of values under c. When c has unlimited precision and no
+// guards or traps (e.g. BudgetContext(b)), it computes the exact sum under c's
+// budget; otherwise it computes the exact sum and rounds once under c.
+func (c Context) Sum(values ...Decimal) (Decimal, Conditions, error) {
+	if c.precision == 0 && !c.guarded() && c.traps == 0 {
+		res, err := sumValues(values, c.limits(), "Context.Sum")
+		return res, 0, err
+	}
+	exact, err := sumValues(values, c.limits(), "Context.Sum")
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return exact.roundToPrecision(c, "Context.Sum")
 }
 
 // ShapeOfSum reads the SumShape of values in one pass over their headers.
@@ -127,7 +115,7 @@ func sumEnvelope(s SumShape, ok bool) (uint64, bool) {
 // sumCharges returns the full work W = k + Σdᵢ + 2·t(L), whose header
 // precharge is B = k.
 func sumCharges(s SumShape, envelope uint64) (work uint64, ok bool) {
-	passes, ok1 := arithmeticMul(2, digitLimbs(envelope))
+	passes, ok1 := arithmeticMul(2, tariffTiles(envelope))
 	work, ok2 := checkedSum(uint64(s.Count), s.Digits, passes)
 	return work, ok1 && ok2
 }
@@ -136,51 +124,34 @@ func sumValues(values []Decimal, budget limits, op string) (Decimal, error) {
 	if len(values) == 0 {
 		return Decimal{}, nil
 	}
-	if budget.MaxDigits|budget.MaxWork == 0 || sumInlineBoundAdmitted(len(values), budget) {
-		// Nothing is charged, or the budget admits every charge of the
-		// inline shape: accumulate inline operands in a single pass.
+	if budget.MaxWork == 0 || uint64(len(values)) <= budget.MaxWork {
 		if result, ok := sumInlineSinglePass(values); ok {
+			if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
 			return result, nil
 		}
 	}
 	return sumPlanned(values, budget, op)
 }
 
-// sumInlineSpan bounds MaxAdjusted − MinExponent + 1 over inline operands
-// within 19 exponent places: a coefficient of at most 39 digits, 19 places
-// above the smallest exponent.
-const sumInlineSpan = 19 + 39
-
-// sumInlineBoundAdmitted reports whether budget certainly admits the
-// planned Sum of k operands of the inline shape, whatever their digits: it
-// prices the dearest such shape with the planner's own envelope and
-// charges, k coefficients of 39 digits spanning sumInlineSpan digits. Both
-// grow with the digits and the span, so they bound every such call's.
-func sumInlineBoundAdmitted(k int, budget limits) bool {
-	worst := SumShape{Count: k, MaxAdjusted: sumInlineSpan - 1, Nonzero: true}
-	var ok bool
-	if worst.Digits, ok = arithmeticMul(uint64(k), inlineResultDigits); !ok {
-		return false
-	}
-	envelope, ok := sumEnvelope(worst, true)
-	work, ok2 := sumCharges(worst, envelope)
-	return ok && ok2 && budget.admits(envelope, work)
-}
-
 // sumPlanned is the planned Sum of a nonempty list: the header scan, the
 // charges and the admissions, then the inline or the limb accumulators. It
 // owns every budget refusal.
 func sumPlanned(values []Decimal, budget limits, op string) (Decimal, error) {
-	if !admitted(budget.MaxWork, uint64(len(values)), true) {
-		return arithmeticFailure(op, ErrInsufficientStorage)
+	if err := budget.checkWork(op, uint64(len(values)), true); err != nil {
+		return Decimal{}, err
 	}
 	p, ok := sumScan(values)
-	if !ok || !admitted(budget.MaxDigits, p.envelope, true) {
+	if !ok {
 		return arithmeticFailure(op, ErrInsufficientStorage)
 	}
+	if err := budget.checkDigits(op, p.envelope, true); err != nil {
+		return Decimal{}, err
+	}
 	work, ok := sumCharges(p.shape, p.envelope)
-	if !admitted(budget.MaxWork, work, ok) {
-		return arithmeticFailure(op, ErrInsufficientStorage)
+	if err := budget.checkWork(op, work, ok); err != nil {
+		return Decimal{}, err
 	}
 	if !p.shape.Nonzero {
 		return zeroDecimal(p.shape.MinExponent), nil
@@ -188,7 +159,7 @@ func sumPlanned(values []Decimal, budget limits, op string) (Decimal, error) {
 	if p.inline {
 		return sumInline(values, p.shape.MinExponent), nil
 	}
-	return sumLimbs(values, p, op)
+	return sumLimbs(values, p, budget, op)
 }
 
 // sumInlineSinglePass accumulates inline operands within 19 exponent places
@@ -201,6 +172,21 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 	v0 := values[0]
 	if v0.slow != nil {
 		return Decimal{}, false
+	}
+	// Same-scale and small-delta mixed-scale SIMD fast paths: reinterpret []Decimal
+	// as 4-word [slow, lo, hi, meta] quads on 64-bit !purego targets without allocating.
+	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 && v0.words.hi == 0 {
+		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
+			e0 := v0.exponent()
+			if values[1].exponent() == e0 && values[2].exponent() == e0 && values[3].exponent() == e0 {
+				if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+					return inlineDecimal(uint128{lo: magLo, hi: magHi}, e0, neg), true
+				}
+			}
+			if magLo, magHi, minExp, neg, ok := simd.SumDecimalQuadsMixed(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, minExp, neg), true
+			}
+		}
 	}
 	emin := v0.exponent()
 	emax := emin
@@ -216,7 +202,7 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 				return Decimal{}, false
 			}
 			if a0|a1|a2|a3 != 0 {
-				m := pow10Words[emin-e]
+				m := pow10Words[(emin-e)&31]
 				var h0, h1, h2, c uint64
 				h0, a0 = bits.Mul64(a0, m)
 				h1, a1 = bits.Mul64(a1, m)
@@ -232,7 +218,7 @@ func sumInlineSinglePass(values []Decimal) (Decimal, bool) {
 				return Decimal{}, false
 			}
 		}
-		scale := pow10Words[e-emin]
+		scale := pow10Words[(e-emin)&31]
 		t1, t0 := bits.Mul64(v.words.lo, scale)
 		var t2 uint64
 		if v.words.hi != 0 {
@@ -269,15 +255,15 @@ func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
 	if a2|a3 == 0 {
 		return inlineDecimal(uint128{a0, a1}, emin, resultNegative)
 	}
-	// At most 2^255 < 10^77: nine base-10^9 limbs.
+	// At most 2^255 < 10^77: five base-10^18 limbs.
 	w := wide256{a0, a1, a2, a3}
-	var limbs [slowSmallLimbs]uint32
+	var ls [5]uint64
 	n := 0
 	for w != (wide256{}) {
-		limbs[n] = uint32(w.divPow10(9))
+		ls[n] = w.divPow10(decimalLimbDigits)
 		n++
 	}
-	return publishScratch(limbs[:n], emin, resultNegative)
+	return publishScratch(ls[:n], emin, resultNegative)
 }
 
 // sumInline adds inline operands within 19 exponent places of emin in a
@@ -285,10 +271,31 @@ func finishSumWide(a0, a1, a2, a3 uint64, emin int32) Decimal {
 // 2^128·10^19 < 2^192, so fewer than 2^63 of them stay inside (-2^255, 2^255).
 // It returns exactly what sumLimbs returns (TestSumInlineMatchesLimbs).
 func sumInline(values []Decimal, emin int32) Decimal {
+	if bits.UintSize == 64 && !unsafeutil.PureGo && len(values) >= 8 &&
+		values[0].slow == nil && values[0].words.hi == 0 {
+		if quads := unsafeutil.Uint64View(values); len(quads) == 4*len(values) {
+			e0 := values[0].exponent()
+			if values[1].exponent() == e0 && values[2].exponent() == e0 && values[3].exponent() == e0 {
+				if magLo, magHi, neg, ok := simd.SumDecimalQuads(quads); ok {
+					return inlineDecimal(uint128{lo: magLo, hi: magHi}, e0, neg)
+				}
+			}
+			if magLo, magHi, minExp, neg, ok := simd.SumDecimalQuadsMixed(quads); ok {
+				return inlineDecimal(uint128{lo: magLo, hi: magHi}, minExp, neg)
+			}
+		}
+	}
+	if !unsafeutil.PureGo && len(values) >= 16 &&
+		values[0].words.hi == 0 && values[0].words.lo <= 0xFFFF_FFFF && !values[0].negative() &&
+		int64(values[0].exponent())-int64(emin) <= 9 {
+		if res, ok := sumInlineMixedUint32SIMD(values, emin); ok {
+			return res
+		}
+	}
 	var a0, a1, a2, a3 uint64
 	for i := range values {
 		v := values[i]
-		scale := pow10Words[v.exponent()-emin]
+		scale := pow10Words[(v.exponent()-emin)&31]
 		t1, t0 := bits.Mul64(v.words.lo, scale)
 		var t2 uint64
 		if v.words.hi != 0 {
@@ -308,11 +315,84 @@ func sumInline(values []Decimal, emin int32) Decimal {
 	return finishSumWide(a0, a1, a2, a3, emin)
 }
 
-// sumLimbs is the general path: two accumulators of 64-bit sums of
-// base-10^9 limbs, t(L)+1 limbs each, in one scratch allocation. Each
-// operand adds at most two contributions below 10^9 per slot, so carries
-// are normalized every 2^31 operands and once at the end.
-func sumLimbs(values []Decimal, p sumPlan, op string) (Decimal, error) {
+// sumInlineMixedUint32SIMD accelerates mixed-scale Sum via simd.ScaleAccumUint32
+// when all coefficients fit uint32, are non-negative, and lie within 9 exponent
+// places of emin.
+//
+//go:noinline
+func sumInlineMixedUint32SIMD(values []Decimal, emin int32) (Decimal, bool) {
+	var coeffs, scales [64]uint32
+	var accHi, accLo uint64
+	for off := 0; off < len(values); off += len(coeffs) {
+		n := min(len(values)-off, len(coeffs))
+		for j := range n {
+			v := values[off+j]
+			d := int64(v.exponent()) - int64(emin)
+			if v.words.hi != 0 || v.words.lo > 0xFFFF_FFFF || v.negative() || d < 0 || d > 9 {
+				return Decimal{}, false
+			}
+			coeffs[j] = uint32(v.words.lo)
+			scales[j] = uint32(pow10Words[d&31])
+		}
+		hi, lo := simd.ScaleAccumUint32(coeffs[:n], scales[:n])
+		var c uint64
+		accLo, c = bits.Add64(accLo, lo, 0)
+		accHi += hi + c
+	}
+	return inlineDecimal(uint128{lo: accLo, hi: accHi}, emin, false), true
+}
+
+// sumAccumulateShifted adds v*10^offset into normalized base-10^18 slice acc
+// in place, maintaining acc[i] < decimalLimbBase. Returns any carry past len(acc).
+func sumAccumulateShifted(acc []uint64, v *coefficientView, offset uint64) uint64 {
+	q, r := int(offset/decimalLimbDigits), int(offset%decimalLimbDigits)
+	var carry uint64
+	if r == 0 {
+		for j := range v.count {
+			s := acc[q+j] + v.limb(j) + carry
+			if s >= decimalLimbBase {
+				s -= decimalLimbBase
+				carry = 1
+			} else {
+				carry = 0
+			}
+			acc[q+j] = s
+		}
+	} else {
+		scale := pow10Words[r&31]
+		var prevHi uint64
+		for j := range v.count {
+			pHi, pLo := bits.Mul64(v.limb(j), scale)
+			hi, lo := limbs.DivBase128(pHi, pLo)
+			// lo + prevHi < 10^18 always (lo is a multiple of 10^r and prevHi < 10^r).
+			s := acc[q+j] + (lo + prevHi) + carry
+			if s >= decimalLimbBase {
+				s -= decimalLimbBase
+				carry = 1
+			} else {
+				carry = 0
+			}
+			acc[q+j] = s
+			prevHi = hi
+		}
+		carry += prevHi
+	}
+	for idx := q + v.count; carry != 0 && idx < len(acc); idx++ {
+		s := acc[idx] + carry
+		if s >= decimalLimbBase {
+			acc[idx] = s - decimalLimbBase
+			carry = 1
+		} else {
+			acc[idx] = s
+			carry = 0
+		}
+	}
+	return carry
+}
+
+// sumLimbs is the general path: two normalized base-10^18 accumulators of
+// digitLimbs(L)+1 limbs each, in one scratch allocation.
+func sumLimbs(values []Decimal, p sumPlan, budget limits, op string) (Decimal, error) {
 	emin := int64(p.shape.MinExponent)
 	width, count, err := sumScratch(p.envelope, op)
 	if err != nil {
@@ -323,6 +403,9 @@ func sumLimbs(values []Decimal, p sumPlan, op string) (Decimal, error) {
 	if count <= len(stack) {
 		scratch = stack[:count]
 	} else {
+		if err := budget.checkAlloc(op, uint64(count)*8); err != nil {
+			return Decimal{}, err
+		}
 		scratch = make([]uint64, count)
 	}
 	positive, negative := scratch[:width], scratch[width:]
@@ -336,69 +419,55 @@ func sumLimbs(values []Decimal, p sumPlan, op string) (Decimal, error) {
 			acc = negative
 		}
 		offset := uint64(int64(v.exponent()) - emin)
-		q, r := offset/9, offset%9
-		scale := pow10Words[r]
 		view := coefficientViewOf(v)
-		for j := range view.count {
-			x := uint64(view.limb(j)) * scale
-			acc[q+uint64(j)] += x % decimalLimbBase
-			acc[q+uint64(j)+1] += x / decimalLimbBase
-		}
-		if uint64(i)%(1<<31) == 1<<31-1 {
-			sumNormalize(positive)
-			sumNormalize(negative)
-		}
+		sumAccumulateShifted(acc, &view, offset)
 	}
-	sumNormalize(positive)
-	sumNormalize(negative)
 	resultNegative := false
 	if sumLimbsLess(positive, negative) {
 		positive, negative = negative, positive
 		resultNegative = true
 	}
 	if width <= sumStackLimbs {
-		var out [sumStackLimbs]uint32
+		var out [sumStackLimbs]uint64
 		sumDifference(out[:width], positive, negative)
 		return publishScratch(out[:width], int32(emin), resultNegative), nil
 	}
-	out := make([]uint32, width)
+	if err := publishAllocCheck(budget, p.envelope, width, op); err != nil {
+		return Decimal{}, err
+	}
+	out := make([]uint64, width)
 	sumDifference(out, positive, negative)
 	return publishOwned(out, int32(emin), resultNegative), nil
 }
 
-// sumDifference writes positive − negative (normalized base-10^9, positive
+// sumDifference writes positive − negative (normalized base-10^18, positive
 // not smaller) into out.
-func sumDifference(out []uint32, positive, negative []uint64) {
+func sumDifference(out, positive, negative []uint64) {
 	var borrow uint64
 	for j := range positive {
-		d := positive[j] + decimalLimbBase - negative[j] - borrow
-		out[j] = uint32(d % decimalLimbBase)
-		borrow = 1 - d/decimalLimbBase
+		pv, nv := positive[j], negative[j]
+		if pv < nv+borrow {
+			out[j] = pv + decimalLimbBase - nv - borrow
+			borrow = 1
+		} else {
+			out[j] = pv - nv - borrow
+			borrow = 0
+		}
 	}
 }
 
 // sumScratch plans the general path's buffers for a digit envelope: two
-// accumulators of width = t(L) + 1 limbs, admitted physically as one
-// allocation of 2·width limbs. sumLimbs and EstimateSum share it, so the
-// estimate refuses exactly when the call would.
+// accumulators of width = digitLimbs(L) + 1 limbs, admitted physically as one
+// allocation of 2·width limbs.
 func sumScratch(envelope uint64, op string) (width uint64, count int, err error) {
-	width = 1 + (envelope-1)/9 + 1
+	width = digitLimbs(envelope) + 1
 	count, err = arithmeticPhysicalLimbCount(2*width, op)
 	return width, count, err
 }
 
 // sumStackLimbs bounds the accumulators and result kept on the stack, so
-// a sum of up to about 280 digits allocates only its published holder.
+// a sum of up to ~550 digits allocates only its published slice.
 const sumStackLimbs = 32
-
-func sumNormalize(acc []uint64) {
-	var carry uint64
-	for j := range acc {
-		v := acc[j] + carry
-		acc[j] = v % decimalLimbBase
-		carry = v / decimalLimbBase
-	}
-}
 
 func sumLimbsLess(a, b []uint64) bool {
 	for j, v := range slices.Backward(a) {

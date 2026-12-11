@@ -32,9 +32,9 @@ type mulFamilyRow struct {
 
 // mulFamilyRows is the dedicated multiply family: public
 // Mul over square and unbalanced operands from 38 to 9,000 digits, and the
-// two other public producers of a schoolbook product, SqrtWithContext
-// (r² for the remainder) and RoundToMultiple (quotient × multiple).
-// MulWithContext multiplies through the context digit stream, not the
+// two other public producers of a schoolbook product, Context.Sqrt
+// (r² for the remainder) and Context.RoundToMultiple (quotient × multiple).
+// Context.Mul multiplies through the context digit stream, not the
 // schoolbook kernel, so its row is a control.
 func mulFamilyRows() []mulFamilyRow {
 	r := randv2.New(randv2.NewPCG(20260918, 60))
@@ -44,7 +44,7 @@ func mulFamilyRows() []mulFamilyRow {
 	}
 	exact := func(want *big.Int) func(decimal.Decimal) error {
 		return func(got decimal.Decimal) error {
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil {
 				return err
 			}
@@ -65,22 +65,22 @@ func mulFamilyRows() []mulFamilyRow {
 		})
 	}
 
-	// SqrtWithContext at precision 300 of a 601-digit integer: the result
+	// Context.Sqrt at precision 300 of a 601-digit integer: the result
 	// c·10^e lies strictly within half an ulp of √x and has 300 digits.
 	sx := mulFamilyDigits(r, 601)
 	sqrtIn := decimal.MustParse(sx)
-	ctx300, err := decimal.NewContext(300, decimal.TiesToEven, nil, 0)
+	ctx300, err := decimal.NewContext(decimal.ContextConfig{Precision: 300, Rounding: decimal.TiesToEven})
 	if err != nil {
 		panic(err)
 	}
 	rows = append(rows, mulFamilyRow{
 		name: "sqrt/601p300",
 		run: func() (decimal.Decimal, error) {
-			v, _, err := sqrtIn.SqrtWithContext(ctx300)
+			v, _, err := ctx300.Sqrt(sqrtIn)
 			return v, err
 		},
 		check: func(got decimal.Decimal) error {
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil {
 				return err
 			}
@@ -112,27 +112,28 @@ func mulFamilyRows() []mulFamilyRow {
 	case c > 0, c == 0 && q.Bit(0) == 1:
 		q.Add(q, big.NewInt(1))
 	}
+	exactCtx := decimal.ExactContext()
 	rows = append(rows, mulFamilyRow{
 		name: "roundmultiple/300by38",
 		run: func() (decimal.Decimal, error) {
-			v, _, err := dv.RoundToMultiple(mv, decimal.TiesToEven)
+			v, _, err := exactCtx.RoundToMultiple(dv, mv)
 			return v, err
 		},
 		check: exact(new(big.Int).Mul(q, bigOf(mx))),
 	})
 
-	// Control: MulWithContext at precision 700 keeps the 600-digit product
+	// Control: Context.Mul at precision 700 keeps the 600-digit product
 	// exact but computes it in the context stream.
 	cx, cy := mulFamilyDigits(r, 300), mulFamilyDigits(r, 300)
 	ca, cb := decimal.MustParse(cx), decimal.MustParse(cy)
-	ctx700, err := decimal.NewContext(700, decimal.TiesToEven, nil, 0)
+	ctx700, err := decimal.NewContext(decimal.ContextConfig{Precision: 700, Rounding: decimal.TiesToEven})
 	if err != nil {
 		panic(err)
 	}
 	rows = append(rows, mulFamilyRow{
 		name: "mulcontext/300x300",
 		run: func() (decimal.Decimal, error) {
-			v, _, err := ca.MulWithContext(cb, ctx700)
+			v, _, err := ctx700.Mul(ca, cb)
 			return v, err
 		},
 		check: exact(new(big.Int).Mul(bigOf(cx), bigOf(cy))),

@@ -5,6 +5,8 @@ package decimal
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math/big"
@@ -14,12 +16,31 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/0xCarbon/decimal/internal/codec"
 )
 
-var _ json.Marshaler = Decimal{}
-var _ json.Unmarshaler = (*Decimal)(nil)
+var (
+	_ json.Marshaler         = Decimal{}
+	_ json.Unmarshaler       = (*Decimal)(nil)
+	_ jsonv2.MarshalerTo     = Decimal{}
+	_ jsonv2.UnmarshalerFrom = (*Decimal)(nil)
+	_ json.Marshaler         = NullDecimal{}
+	_ json.Unmarshaler       = (*NullDecimal)(nil)
+	_ jsonv2.MarshalerTo     = NullDecimal{}
+	_ jsonv2.UnmarshalerFrom = (*NullDecimal)(nil)
+	_ json.Marshaler         = QuotedDecimal{}
+	_ json.Unmarshaler       = (*QuotedDecimal)(nil)
+	_ jsonv2.MarshalerTo     = QuotedDecimal{}
+	_ jsonv2.UnmarshalerFrom = (*QuotedDecimal)(nil)
+	_ json.Marshaler         = NullQuotedDecimal{}
+	_ json.Unmarshaler       = (*NullQuotedDecimal)(nil)
+	_ jsonv2.MarshalerTo     = NullQuotedDecimal{}
+	_ jsonv2.UnmarshalerFrom = (*NullQuotedDecimal)(nil)
+)
 
 func TestInteropJSONMarshalRoundTripCohort(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		input, digits, canonical string
 		exponent                 int32
@@ -57,6 +78,7 @@ func TestInteropJSONMarshalRoundTripCohort(t *testing.T) {
 }
 
 func TestInteropJSONFramingAndBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, raw, canonical, digits string
 		exponent                     int32
@@ -70,7 +92,7 @@ func TestInteropJSONFramingAndBudget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(tc.raw)
-			got, err := ParseJSONWithBudget(raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: uint64(len(tc.digits))})
+			got, err := BudgetContext(Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: uint64(len(tc.digits))}).ParseJSON(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -91,28 +113,28 @@ func TestInteropJSONFramingAndBudget(t *testing.T) {
 	}
 
 	raw := []byte(` "\u0031.10" `)
-	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw) - 1)}, "ParseJSONWithBudget", ErrInsufficientStorage)
+	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw) - 1)}, "Context.ParseJSON", ErrInsufficientStorage)
 	// A decoded digit-cap refusal is a resource refusal of bytes: an
 	// *Error without a copy.
-	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: 2}, "ParseJSONWithBudget", ErrInsufficientStorage)
-	checkJSONOperationError(t, []byte(`01`), Budget{MaxInputBytes: 1}, "ParseJSONWithBudget", ErrInsufficientStorage)
-	checkJSONParseError(t, []byte(`01`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, "01")
-	checkJSONParseError(t, []byte(`"123e9999999999999999999"`), Budget{MaxDigits: 1}, "ParseJSONWithBudget", ErrExponentRange, "123e9999999999999999999")
+	checkJSONOperationError(t, raw, Budget{MaxInputBytes: uint64(len(raw)), MaxDigits: 2}, "Context.ParseJSON", ErrInsufficientStorage)
+	checkJSONOperationError(t, []byte(`01`), Budget{MaxInputBytes: 1}, "Context.ParseJSON", ErrInsufficientStorage)
+	checkJSONParseError(t, []byte(`01`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, "01")
+	checkJSONParseError(t, []byte(`"123e9999999999999999999"`), Budget{MaxDigits: 1}, "Context.ParseJSON", ErrExponentRange, "123e9999999999999999999")
 	for _, raw := range [][]byte{[]byte(`null`), []byte(`true`), []byte(`[]`), []byte(`{}`), []byte("\v\"1\"")} {
-		checkJSONParseError(t, raw, Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(bytes.Trim(raw, " \t\r\n")))
+		checkJSONParseError(t, raw, Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(bytes.Trim(raw, " \t\r\n")))
 	}
-	checkJSONParseError(t, []byte(`"null"`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, "null")
+	checkJSONParseError(t, []byte(`"null"`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, "null")
 	badUTF8 := []byte{'"', 0xff, '"'}
 	if !json.Valid(badUTF8) {
 		t.Fatal("active Go JSON validity path changed")
 	}
-	checkJSONParseError(t, badUTF8, Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(badUTF8))
-	checkJSONParseError(t, []byte(`"\ud800"`), Budget{}, "ParseJSONWithBudget", ErrConversionSyntax, string(utf8.RuneError))
+	checkJSONParseError(t, badUTF8, Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(badUTF8))
+	checkJSONParseError(t, []byte(`"\ud800"`), Budget{}, "Context.ParseJSON", ErrConversionSyntax, string(utf8.RuneError))
 }
 
 func checkJSONOperationError(t *testing.T, raw []byte, budget Budget, op string, code ErrorCode) {
 	t.Helper()
-	got, err := ParseJSONWithBudget(raw, budget)
+	got, err := BudgetContext(budget).ParseJSON(raw)
 	var oe *Error
 	if !errors.Is(err, code) || !errors.As(err, &oe) || oe.Op != op || oe.Code != code || oe.Condition != InsufficientStorage || got.coefficientDigits() != "0" || got.exponent() != 0 {
 		t.Fatalf("operation error: result=%q error=%#v", got.String(), err)
@@ -121,7 +143,7 @@ func checkJSONOperationError(t *testing.T, raw []byte, budget Budget, op string,
 
 func checkJSONParseError(t *testing.T, raw []byte, budget Budget, op string, code ErrorCode, input string) {
 	t.Helper()
-	got, err := ParseJSONWithBudget(raw, budget)
+	got, err := BudgetContext(budget).ParseJSON(raw)
 	var pe *Error
 	condition := ConversionSyntax
 	if code == ErrExponentRange {
@@ -135,6 +157,7 @@ func checkJSONParseError(t *testing.T, raw []byte, budget Budget, op string, cod
 }
 
 func TestInteropJSONReceiverAtomicityAndPointerSlot(t *testing.T) {
+	t.Parallel()
 	previous := MustParse(strings.Repeat("9", 70) + ".00")
 	before := previous.slow
 	for _, tc := range []struct {
@@ -181,6 +204,7 @@ func TestInteropJSONReceiverAtomicityAndPointerSlot(t *testing.T) {
 }
 
 func TestJSONDecodeEnvelopeBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		raw, decoded, maxObject uint64
 		ok                      bool
@@ -189,14 +213,15 @@ func TestJSONDecodeEnvelopeBoundaries(t *testing.T) {
 		{(1 << 32) - 1, (1 << 32) - 3, (1 << 32) - 1, true},
 		{^uint64(0), ^uint64(0) - 2, ^uint64(0), false},
 	} {
-		_, ok := jsonDecodeEnvelope(tc.raw, tc.decoded, tc.maxObject)
+		_, ok := codec.JSONDecodeEnvelope(tc.raw, tc.decoded, tc.maxObject)
 		if ok != tc.ok {
-			t.Fatalf("jsonDecodeEnvelope(%d,%d,%d)=%v", tc.raw, tc.decoded, tc.maxObject, ok)
+			t.Fatalf("codec.JSONDecodeEnvelope(%d,%d,%d)=%v", tc.raw, tc.decoded, tc.maxObject, ok)
 		}
 	}
 }
 
 func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
+	t.Parallel()
 	atoms := []string{"0", "1", ".", "e", "-", "+", `\u0031`, `\uD800`, `\uD834\uDD1E`, `\n`, "é", `/`, `\/`}
 	count := 0
 	for _, a := range atoms {
@@ -209,12 +234,12 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 			if err := json.Unmarshal(token, &want); err != nil {
 				t.Fatal(err)
 			}
-			n, ok := walkJSONQuoted(token, nil)
+			n, ok := codec.WalkJSONQuoted(token, nil)
 			if !ok {
 				t.Fatalf("count refused %q", token)
 			}
 			buf := make([]byte, n)
-			m, ok := walkJSONQuoted(token, buf)
+			m, ok := codec.WalkJSONQuoted(token, buf)
 			if !ok || m != n || string(buf) != want {
 				t.Fatalf("decode %q = %q, want %q", token, buf, want)
 			}
@@ -227,12 +252,12 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 		if err := json.Unmarshal(token, &want); err != nil {
 			t.Fatal(err)
 		}
-		n, ok := walkJSONQuoted(token, nil)
+		n, ok := codec.WalkJSONQuoted(token, nil)
 		if !ok {
 			t.Fatalf("hex count refused %q", token)
 		}
 		buf := make([]byte, n)
-		m, ok := walkJSONQuoted(token, buf)
+		m, ok := codec.WalkJSONQuoted(token, buf)
 		if !ok || m != n || string(buf) != want {
 			t.Fatalf("hex decode %q = %q, want %q", token, buf, want)
 		}
@@ -246,6 +271,7 @@ func TestJSONQuotedDecoderMatchesStdlib(t *testing.T) {
 // TestJSONNullIntoPointerField decodes JSON null into a pointer
 // slot directly.
 func TestJSONNullIntoPointerField(t *testing.T) {
+	t.Parallel()
 	preloaded := MustParse(strings.Repeat("9", 70) + ".00")
 	holder := preloaded.slow
 	err := preloaded.UnmarshalJSON([]byte(`null`))
@@ -271,6 +297,7 @@ func TestJSONNullIntoPointerField(t *testing.T) {
 
 // TestInteropJSONQuotedInputAccepted accepts quoted JSON input.
 func TestInteropJSONQuotedInputAccepted(t *testing.T) {
+	t.Parallel()
 	var got Decimal
 	if err := got.UnmarshalJSON([]byte(`"2.50"`)); err != nil {
 		t.Fatal(err)
@@ -283,17 +310,18 @@ func TestInteropJSONQuotedInputAccepted(t *testing.T) {
 // TestInteropJSONQuotedLiberalBeforeParser applies the quoted-literal
 // syntax before the parser.
 func TestInteropJSONQuotedLiberalBeforeParser(t *testing.T) {
-	scaled, err := ParseJSONWithBudget([]byte(`"1.10"`), Budget{})
+	t.Parallel()
+	scaled, err := BudgetContext(Budget{}).ParseJSON([]byte(`"1.10"`))
 	if err != nil || scaled.coefficientDigits() != "110" || scaled.exponent() != -2 {
 		t.Fatalf("quoted 1.10 scale changed: digits=%q exponent=%d error=%v", scaled.coefficientDigits(), scaled.exponent(), err)
 	}
-	got, err := ParseJSONWithBudget([]byte(`"01"`), Budget{})
+	got, err := BudgetContext(Budget{}).ParseJSON([]byte(`"01"`))
 	if err != nil || got.coefficientDigits() != "1" || got.exponent() != 0 {
 		t.Fatalf("quoted liberal decimal=%q, %v", got.String(), err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`01`), Budget{})
+	_, err = BudgetContext(Budget{}).ParseJSON([]byte(`01`))
 	var parse *Error
-	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Op != "ParseJSONWithBudget" || parse.Input != "01" {
+	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Op != "Context.ParseJSON" || parse.Input != "01" {
 		t.Fatalf("bare invalid JSON number=%#v", err)
 	}
 }
@@ -301,33 +329,34 @@ func TestInteropJSONQuotedLiberalBeforeParser(t *testing.T) {
 // TestInteropJSONRawPrechargeAndDecodedDigitCap covers the raw-byte
 // precharge and the decoded digit cap.
 func TestInteropJSONRawPrechargeAndDecodedDigitCap(t *testing.T) {
+	t.Parallel()
 	raw := []byte(` "\u0031.10" `)
 	R := uint64(len(raw))
-	value, err := ParseJSONWithBudget(raw, Budget{MaxInputBytes: R - 1})
+	value, err := BudgetContext(Budget{MaxInputBytes: R - 1}).ParseJSON(raw)
 	var operation *Error
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) ||
-		operation.Op != "ParseJSONWithBudget" || operation.Condition != InsufficientStorage ||
+		operation.Op != "Context.ParseJSON" || operation.Condition != InsufficientStorage ||
 		value.coefficientDigits() != "0" || value.exponent() != 0 {
 		t.Fatalf("R-1 precharge: value=%q error=%#v", value.String(), err)
 	}
 	// The decoded digit-cap refusal is a resource refusal of bytes: an
 	// *Error without a copy.
-	value, err = ParseJSONWithBudget(raw, Budget{MaxInputBytes: R, MaxDigits: 2})
+	value, err = BudgetContext(Budget{MaxInputBytes: R, MaxDigits: 2}).ParseJSON(raw)
 	operation = nil
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) ||
-		operation.Op != "ParseJSONWithBudget" || operation.Condition != InsufficientStorage ||
+		operation.Op != "Context.ParseJSON" || operation.Condition != InsufficientStorage ||
 		value.coefficientDigits() != "0" || value.exponent() != 0 {
 		t.Fatalf("decoded d-1 cap: value=%q error=%#v", value.String(), err)
 	}
-	value, err = ParseJSONWithBudget(raw, Budget{MaxInputBytes: R, MaxDigits: 3})
+	value, err = BudgetContext(Budget{MaxInputBytes: R, MaxDigits: 3}).ParseJSON(raw)
 	if err != nil || value.coefficientDigits() != "110" || value.exponent() != -2 {
 		t.Fatalf("R/d exact admission: value=%q error=%v", value.String(), err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`01`), Budget{MaxInputBytes: 1})
+	_, err = BudgetContext(Budget{MaxInputBytes: 1}).ParseJSON([]byte(`01`))
 	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) {
 		t.Fatalf("invalid JSON must still be precharged before framing: %v", err)
 	}
-	_, err = ParseJSONWithBudget([]byte(`"12x"`), Budget{MaxDigits: 1})
+	_, err = BudgetContext(Budget{MaxDigits: 1}).ParseJSON([]byte(`"12x"`))
 	var parse *Error
 	if !errors.Is(err, ErrConversionSyntax) || !errors.As(err, &parse) || parse.Input != "12x" {
 		t.Fatalf("decoded syntax must precede digit cap: %v", err)
@@ -338,6 +367,7 @@ func TestInteropJSONRawPrechargeAndDecodedDigitCap(t *testing.T) {
 // to encoding/json on random strings over the number alphabet: a string is a
 // number token exactly when json.Valid accepts it and it starts like one.
 func TestJSONNumberAgainstEncodingJSON(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261005))
 	const alphabet = "-+0123456789.eE"
 	accepted := 0
@@ -376,6 +406,7 @@ func TestJSONNumberAgainstEncodingJSON(t *testing.T) {
 //   - after each receiver failure a preexisting slow-band Decimal keeps its
 //     holder, exponent, sign and text.
 func TestInteropJSONInboundCarriersAndReceiverOwnership(t *testing.T) {
+	t.Parallel()
 	syntax := []byte("\"\\u0031_0\"")
 	rangeToken := []byte("\"\\u0031e2147483648\"")
 	digits := []byte("\"\\u0031234\"")
@@ -390,19 +421,19 @@ func TestInteropJSONInboundCarriersAndReceiverOwnership(t *testing.T) {
 	if !errors.Is(err, ErrInvalidOperation) || !errors.As(err, &op) || op.Op != "UnmarshalJSON" || op.Condition != InvalidOperation {
 		t.Fatalf("nil receiver: %#v", err)
 	}
-	value, err := ParseJSONWithBudget(digits, Budget{MaxInputBytes: uint64(len(digits)) - 1})
+	value, err := BudgetContext(Budget{MaxInputBytes: uint64(len(digits)) - 1}).ParseJSON(digits)
 	op = nil
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "ParseJSONWithBudget" ||
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.ParseJSON" ||
 		op.Condition != InsufficientStorage || !isZeroValue(value) {
 		t.Fatalf("predecode R-1 refusal: %v, %#v", value, err)
 	}
-	value, err = ParseJSONWithBudget(digits, Budget{MaxDigits: 3})
+	value, err = BudgetContext(Budget{MaxDigits: 3}).ParseJSON(digits)
 	op = nil
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "ParseJSONWithBudget" ||
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.ParseJSON" ||
 		op.Condition != InsufficientStorage || op.Input != "" || !isZeroValue(value) {
 		t.Fatalf("decoded coefficient cap: %v, %#v", value, err)
 	}
-	if value, err = ParseJSONWithBudget(digits, Budget{MaxDigits: 4}); err != nil || value.String() != "1234" {
+	if value, err = BudgetContext(Budget{MaxDigits: 4}).ParseJSON(digits); err != nil || value.String() != "1234" {
 		t.Fatalf("decoded coefficient at cap: %v, %v", value, err)
 	}
 	holder := MustParse(strings.Repeat("9", 70) + ".00")
@@ -457,7 +488,8 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 		return []byte("\"1" + body + "\"")
 	}
 	allocs := func(raw []byte, budget Budget) (float64, uint64) {
-		run := func() { _, _ = ParseJSONWithBudget(raw, budget) }
+		ctx := BudgetContext(budget)
+		run := func() { _, _ = ctx.ParseJSON(raw) }
 		// Both operands of the byte comparison need an uncontaminated
 		// sample. A zero limit takes the least of all three cold readings;
 		// unrelated goroutines can only add to TotalAlloc.
@@ -477,7 +509,7 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 		t.Fatalf("predecode refusal bytes grow with R: %v", refusalBytes)
 	}
 	escaped, plain := token(d, true), token(d, false)
-	if n, ok := walkJSONQuoted(escaped, nil); !ok || n != d {
+	if n, ok := codec.WalkJSONQuoted(escaped, nil); !ok || n != d {
 		t.Fatalf("escaped token decodes to %d bytes, %v; want %d", n, ok, d)
 	}
 	escapedCount, escapedBytes := allocs(escaped, Budget{})
@@ -490,7 +522,7 @@ func TestJSONQuotedDecoderAllocationPlan(t *testing.T) {
 	if capCount != 2 || capBytes+1<<10 < d || capBytes > d+8<<10 {
 		t.Fatalf("decoded digit-cap refusal: %v allocations, %d bytes; want the decode buffer and the error only", capCount, capBytes)
 	}
-	if count := testing.AllocsPerRun(20, func() { _, _ = ParseJSONWithBudget([]byte("\"\\u0031.10\""), Budget{}) }); count != 0 {
+	if count := testing.AllocsPerRun(20, func() { _, _ = BudgetContext(Budget{}).ParseJSON([]byte("\"\\u0031.10\"")) }); count != 0 {
 		t.Fatalf("short escaped token: %v allocations, want 0", count)
 	}
 }
@@ -508,14 +540,14 @@ type jsonFastPins struct {
 // and big.Rat for its value.
 func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFastPins) {
 	pins.cases++
-	token := trimJSONSpace([]byte(raw))
+	token := codec.TrimJSONSpace([]byte(raw))
 	_, inline := decodeJSONInline(token, 0)
 	_, fast := decodeJSONInline(token, budget.MaxDigits)
 	fast = fast && (budget.MaxInputBytes == 0 || uint64(len(raw)) <= budget.MaxInputBytes)
-	got, gotErr := parseJSONWithBudget([]byte(raw), budget.text(), "ParseJSONWithBudget")
-	general, generalErr := parseJSONGeneral([]byte(raw), budget.text(), "ParseJSONWithBudget")
+	got, gotErr := parseJSONWithBudget([]byte(raw), budgetText(budget), "Context.ParseJSON")
+	general, generalErr := parseJSONGeneral([]byte(raw), budgetText(budget), "Context.ParseJSON")
 	if !sameParseFailure(gotErr, generalErr) || got.words != general.words || got.meta != general.meta ||
-		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slow.limbs, general.slow.limbs) {
+		(got.slow == nil) != (general.slow == nil) || got.slow != nil && !slices.Equal(got.slowLimbs(), general.slowLimbs()) {
 		t.Fatalf("%q under %+v: (%+v %#x, %v) differs from the general path (%+v %#x, %v)", raw, budget,
 			got.words, uint64(got.meta), gotErr, general.words, uint64(general.meta), generalErr)
 	}
@@ -542,7 +574,9 @@ func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFast
 		pins.fastBare++
 	}
 	want := parseOracle(text, Budget{MaxDigits: budget.MaxDigits})
-	if want.code != nil || got.slow != nil || got.words != (uint128{lo: want.coefficient.Uint64()}) || !want.coefficient.IsUint64() ||
+	gotCoeff := new(big.Int).Lsh(new(big.Int).SetUint64(got.words.hi), 64)
+	gotCoeff.Or(gotCoeff, new(big.Int).SetUint64(got.words.lo))
+	if want.code != nil || got.slow != nil || gotCoeff.Cmp(want.coefficient) != 0 ||
 		got.exponent() != want.exponent || got.negative() != want.negative {
 		t.Fatalf("%q: fast path (%+v E%d negative=%v), oracle %+v", raw, got.words, got.exponent(), got.negative(), want)
 	}
@@ -565,6 +599,18 @@ func checkJSONDecodeFast(t *testing.T, raw string, budget Budget, pins *jsonFast
 // identity. Fast-path counts for bare and quoted tokens and for deferrals
 // must exceed floors, and the fast path allocates nothing.
 func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
+	for _, raw := range []string{
+		"123456.78", `"123456.78"`, "-0.000", `"1.5e-3"`,
+		"1234567890123456.123456", `"1234567890123456.123456"`,
+		"-1234567890123456789012345678.123456", `"-1234567890123456789012345678.123456"`,
+	} {
+		b := []byte(raw)
+		var d Decimal
+		if n := testing.AllocsPerRun(100, func() { _ = d.UnmarshalJSON(b) }); n != 0 {
+			t.Errorf("UnmarshalJSON(%s) allocates %v", raw, n)
+		}
+	}
+	t.Parallel()
 	var pins jsonFastPins
 	alphabet := []byte("019.+-eE\"\\ u")
 	var exhaustive func(prefix []byte)
@@ -614,11 +660,11 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 		tokens = append(tokens, string(b))
 	}
 	for range 3000 {
-		// Valid tokens the fast path must defer: 20-40 digits, escapes.
-		v := strconv.Itoa(1+rng.Intn(9)) + strconv.FormatUint(rng.Uint64(), 10) + "." + strconv.Itoa(rng.Intn(1_000_000))
+		// Valid tokens the fast path must defer: 39+ digits, escapes.
+		v := strconv.Itoa(1+rng.Intn(9)) + strconv.FormatUint(rng.Uint64(), 10) + strconv.FormatUint(rng.Uint64(), 10) + "." + strconv.Itoa(100_000+rng.Intn(900_000))
 		tokens = append(tokens, v, `"`+v+`"`, `"\u003`+v+`"`, `"`+v[:2]+`\u002e5"`)
 	}
-	for digits := 1; digits <= 21; digits++ {
+	for digits := 1; digits <= 41; digits++ {
 		body := "9" + strings.Repeat("1", digits-1)
 		tokens = append(tokens, body, "-"+body, `"`+body+`"`, "0."+body, body[:1]+"."+body[1:]+"E-3")
 	}
@@ -629,7 +675,7 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 				checkJSONDecodeFast(t, raw, Budget{MaxInputBytes: uint64(n)}, &pins)
 			}
 		}
-		token := trimJSONSpace([]byte(raw))
+		token := codec.TrimJSONSpace([]byte(raw))
 		if len(token) > 1 && token[0] == '"' {
 			token = token[1 : len(token)-1]
 		}
@@ -651,19 +697,11 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 	// Error, the digit refusal of a quoted or bare token too.
 	for _, raw := range []string{"12.50", `"12.50"`} {
 		for _, budget := range []Budget{{MaxInputBytes: uint64(len(raw) - 1)}, {MaxDigits: 3}} {
-			_, err := ParseJSONWithBudget([]byte(raw), budget)
+			_, err := BudgetContext(budget).ParseJSON([]byte(raw))
 			var oe *Error
-			if !errors.As(err, &oe) || oe.Op != "ParseJSONWithBudget" || !errors.Is(err, ErrInsufficientStorage) || oe.Condition != InsufficientStorage {
+			if !errors.As(err, &oe) || oe.Op != "Context.ParseJSON" || !errors.Is(err, ErrInsufficientStorage) || oe.Condition != InsufficientStorage {
 				t.Fatalf("%s under %+v: %#v", raw, budget, err)
 			}
-		}
-	}
-
-	for _, raw := range []string{"123456.78", `"123456.78"`, "-0.000", `"1.5e-3"`} {
-		b := []byte(raw)
-		var d Decimal
-		if n := testing.AllocsPerRun(100, func() { _ = d.UnmarshalJSON(b) }); n != 0 {
-			t.Errorf("UnmarshalJSON(%s) allocates %v", raw, n)
 		}
 	}
 }
@@ -673,6 +711,7 @@ func TestJSONDecodeFastPathMatchesGeneralPath(t *testing.T) {
 // a populated value, invalid input leaves both fields unchanged, and a bare
 // Decimal still refuses null.
 func TestNullDecimalJSON(t *testing.T) {
+	t.Parallel()
 	type row struct {
 		Price NullDecimal `json:"price"`
 	}
@@ -709,6 +748,7 @@ func TestNullDecimalJSON(t *testing.T) {
 // (*Decimal).UnmarshalJSON and (*NullDecimal).UnmarshalJSON to their fallback
 // paths across bare, quoted, whitespace-framed, null and malformed inputs.
 func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261207))
 	tokens := [][]byte{
 		[]byte(`0`), []byte(`-0`), []byte(`-0.00`), []byte(`"0"`), []byte(`"-0.00"`),
@@ -717,6 +757,8 @@ func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
 		[]byte(`+1.23`), []byte(`01`), []byte(`1.`), []byte(`.5`), []byte(`bad`),
 		[]byte(`12345678901234567890123456789012345`),
 		[]byte(`"12345678901234567890123456789012345"`),
+		[]byte(`12345678901234567890123456789012345678901`),
+		[]byte(`"12345678901234567890123456789012345678901"`),
 	}
 	for range 1000 {
 		s := strconv.Itoa(rng.Intn(2_000_000)-1_000_000) + "." + strconv.Itoa(10+rng.Intn(90))
@@ -738,16 +780,17 @@ func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
 		if (gnErr == nil) != (wnErr == nil) || gotN.Valid != wantN.Valid || !sameCohort(gotN.Decimal, wantN.Decimal) {
 			t.Fatalf("NullDecimal.UnmarshalJSON(%q) = (%+v, %v); fallback = (%+v, %v)", raw, gotN, gnErr, wantN, wnErr)
 		}
-		if len(raw) > 0 && raw[0] > ' ' && raw[len(raw)-1] > ' ' {
-			if string(raw) == "null" {
+		token := codec.TrimJSONSpace(raw)
+		if len(token) > 0 {
+			if string(token) == "null" {
 				nullFast++
-			} else if raw[0] == '"' && len(raw) >= 2 && raw[len(raw)-1] == '"' {
-				if _, _, _, ok := parseInline(raw[1 : len(raw)-1]); ok {
+			} else if token[0] == '"' && len(token) >= 2 && token[len(token)-1] == '"' {
+				if _, _, _, st := parseInline128(token[1:len(token)-1], false); st == inlineOK {
 					quotedFast++
 				} else {
 					fallbackHit++
 				}
-			} else if _, _, _, ok := parseJSONBareInline(raw); ok {
+			} else if _, _, _, st := parseInline128(token, true); st == inlineOK {
 				bareFast++
 			} else {
 				fallbackHit++
@@ -756,7 +799,548 @@ func TestUnmarshalJSONFastPathMatchesFallback(t *testing.T) {
 			fallbackHit++
 		}
 	}
-	if bareFast < 500 || quotedFast < 500 || nullFast < 1 || fallbackHit < 10 {
+	if bareFast < 500 || quotedFast < 500 || nullFast < 2 || fallbackHit < 10 {
 		t.Fatalf("vacuous UnmarshalJSON coverage: bare=%d quoted=%d null=%d fallback=%d", bareFast, quotedFast, nullFast, fallbackHit)
+	}
+}
+
+func TestNullDecimalJSONWhitespaceNull(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"null", " null ", "\t\r\nnull\n "} {
+		n := NullOf(MustParse("99.95"))
+		if err := n.UnmarshalJSON([]byte(raw)); err != nil || n.Valid || !isZeroValue(n.Decimal) {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%q) = (%+v, %v), want invalid zero", raw, n, err)
+		}
+		nf := NullOf(MustParse("99.95"))
+		if err := nf.unmarshalJSONFallback([]byte(raw)); err != nil || nf.Valid || !isZeroValue(nf.Decimal) {
+			t.Fatalf("NullDecimal.unmarshalJSONFallback(%q) = (%+v, %v), want invalid zero", raw, nf, err)
+		}
+	}
+	// Non-JSON whitespace (vertical tab) must still be refused.
+	n := NullOf(MustParse("12.34"))
+	if err := n.UnmarshalJSON([]byte("\vnull")); !errors.Is(err, ErrConversionSyntax) || !n.Valid || n.Decimal.String() != "12.34" {
+		t.Fatalf("NullDecimal.UnmarshalJSON(\\vnull) = (%+v, %v), want ErrConversionSyntax", n, err)
+	}
+}
+
+func TestAppendJSONAndAppendJSONString(t *testing.T) {
+	// Verify zero allocations for inline values before marking parallel.
+	inlineCases := []Decimal{
+		MustParse("0"),
+		MustParse("-0.00"),
+		MustParse("12345.67"),
+		MustParse("-1234567890123456789012345678.123456"),
+		MustParse("1.5E+20"),
+	}
+	buf := make([]byte, 0, 128)
+	for _, d := range inlineCases {
+		if n := testing.AllocsPerRun(50, func() {
+			out, err := d.AppendJSON(buf[:0])
+			if err != nil || len(out) == 0 {
+				t.Fatalf("AppendJSON(%v): %q, %v", d, out, err)
+			}
+		}); n != 0 {
+			t.Fatalf("AppendJSON(%v) allocs = %v, want 0", d, n)
+		}
+		if n := testing.AllocsPerRun(50, func() {
+			out, err := d.AppendJSONString(buf[:0])
+			if err != nil || len(out) < 2 || out[0] != '"' || out[len(out)-1] != '"' {
+				t.Fatalf("AppendJSONString(%v): %q, %v", d, out, err)
+			}
+		}); n != 0 {
+			t.Fatalf("AppendJSONString(%v) allocs = %v, want 0", d, n)
+		}
+	}
+	t.Parallel()
+	slow := MustParse("-" + strings.Repeat("9876543210", 6) + ".250")
+	for _, d := range append(inlineCases, slow) {
+		want := d.String()
+		got, err := d.AppendJSON([]byte("k:"))
+		if err != nil || string(got) != "k:"+want {
+			t.Fatalf("AppendJSON(%v) = (%q, %v), want %q", d, got, err, "k:"+want)
+		}
+		gotStr, err := d.AppendJSONString([]byte("k:"))
+		if err != nil || string(gotStr) != `k:"`+want+`"` {
+			t.Fatalf("AppendJSONString(%v) = (%q, %v), want %q", d, gotStr, err, `k:"`+want+`"`)
+		}
+	}
+}
+
+func TestJSONv2MarshalUnmarshalAndStringifyNumbers(t *testing.T) {
+	// Verify 0 allocs/op on reused jsontext.Encoder / jsontext.Decoder for inline values.
+	inlineD := MustParse("-1234567890123456789012345678.123456")
+	inlineN := NullOf(inlineD)
+	nullN := NullDecimal{}
+	var outBuf bytes.Buffer
+	outBuf.Grow(128)
+	enc := jsontext.NewEncoder(&outBuf)
+	if n := testing.AllocsPerRun(50, func() {
+		outBuf.Reset()
+		enc.Reset(&outBuf)
+		if err := inlineD.MarshalJSONTo(enc); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("Decimal.MarshalJSONTo(inline) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		outBuf.Reset()
+		enc.Reset(&outBuf, jsonv2.StringifyNumbers(true))
+		if err := inlineD.MarshalJSONTo(enc); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("Decimal.MarshalJSONTo(inline, StringifyNumbers) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		outBuf.Reset()
+		enc.Reset(&outBuf)
+		if err := nullN.MarshalJSONTo(enc); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal(null).MarshalJSONTo allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		outBuf.Reset()
+		enc.Reset(&outBuf)
+		if err := inlineN.MarshalJSONTo(enc); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal(valid).MarshalJSONTo allocs = %v, want 0", n)
+	}
+
+	rawBare := []byte("-1234567890123456789012345678.123456")
+	rawQuoted := []byte(`"-1234567890123456789012345678.123456"`)
+	rawNull := []byte("null")
+	var rdr bytes.Reader
+	dec := jsontext.NewDecoder(&rdr)
+	var decD Decimal
+	var decN NullDecimal
+	if n := testing.AllocsPerRun(50, func() {
+		rdr.Reset(rawBare)
+		dec.Reset(&rdr)
+		if err := decD.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("Decimal.UnmarshalJSONFrom(bare) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		rdr.Reset(rawQuoted)
+		dec.Reset(&rdr, jsonv2.StringifyNumbers(true))
+		if err := decD.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("Decimal.UnmarshalJSONFrom(StringifyNumbers) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		rdr.Reset(rawNull)
+		dec.Reset(&rdr)
+		if err := decN.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal.UnmarshalJSONFrom(null) allocs = %v, want 0", n)
+	}
+	if n := testing.AllocsPerRun(50, func() {
+		rdr.Reset(rawBare)
+		dec.Reset(&rdr)
+		if err := decN.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("NullDecimal.UnmarshalJSONFrom(valid) allocs = %v, want 0", n)
+	}
+
+	t.Parallel()
+
+	values := []Decimal{
+		MustParse("0"),
+		MustParse("0.00"),
+		MustParse("-123.450"),
+		MustParse("1234567890123456.123456"),
+		MustParse("-1234567890123456789012345678.123456"),
+		MustParse(strings.Repeat("9", 70) + ".00"),
+	}
+	for _, v := range values {
+		// Default v2: bare JSON number.
+		raw, err := jsonv2.Marshal(v)
+		if err != nil || string(raw) != v.String() {
+			t.Fatalf("jsonv2.Marshal(%v) = (%q, %v)", v, raw, err)
+		}
+		var back Decimal
+		if err := jsonv2.Unmarshal(raw, &back); err != nil || !sameCohort(back, v) {
+			t.Fatalf("jsonv2.Unmarshal(%q) = (%v, %v)", raw, back, err)
+		}
+		// StringifyNumbers(true): quoted JSON string.
+		rawStr, err := jsonv2.Marshal(v, jsonv2.StringifyNumbers(true))
+		if err != nil || string(rawStr) != `"`+v.String()+`"` {
+			t.Fatalf("jsonv2.Marshal(%v, StringifyNumbers) = (%q, %v)", v, rawStr, err)
+		}
+		var backStr Decimal
+		if err := jsonv2.Unmarshal(rawStr, &backStr, jsonv2.StringifyNumbers(true)); err != nil || !sameCohort(backStr, v) {
+			t.Fatalf("jsonv2.Unmarshal(%q, StringifyNumbers) = (%v, %v)", rawStr, backStr, err)
+		}
+		// With StringifyNumbers(true), bare JSON number MUST be refused.
+		kept := MustParse("7.5")
+		if err := jsonv2.Unmarshal(raw, &kept, jsonv2.StringifyNumbers(true)); !errors.Is(err, ErrConversionSyntax) || !sameCohort(kept, MustParse("7.5")) {
+			t.Fatalf("jsonv2.Unmarshal bare under StringifyNumbers = (%v, %v), want ErrConversionSyntax", kept, err)
+		}
+		// Without StringifyNumbers, quoted JSON string is also accepted.
+		var backFromQuoted Decimal
+		if err := jsonv2.Unmarshal(rawStr, &backFromQuoted); err != nil || !sameCohort(backFromQuoted, v) {
+			t.Fatalf("jsonv2.Unmarshal(%q) = (%v, %v)", rawStr, backFromQuoted, err)
+		}
+	}
+
+	// Struct fields with `json:",string"` tag in encoding/json/v2.
+	type order struct {
+		Bare     Decimal     `json:"bare"`
+		Str      Decimal     `json:"str,string"`
+		NullBare NullDecimal `json:"null_bare"`
+		NullStr  NullDecimal `json:"null_str,string"`
+		EmptyStr NullDecimal `json:"empty_str,string"`
+	}
+	in := order{
+		Bare:     MustParse("10.50"),
+		Str:      MustParse("12345678901234567890.123456"),
+		NullBare: NullOf(MustParse("-3.25")),
+		NullStr:  NullOf(MustParse("99.990")),
+		EmptyStr: NullDecimal{},
+	}
+	encoded, err := jsonv2.Marshal(in)
+	wantJSON := `{"bare":10.50,"str":"12345678901234567890.123456","null_bare":-3.25,"null_str":"99.990","empty_str":null}`
+	if err != nil || string(encoded) != wantJSON {
+		t.Fatalf("jsonv2.Marshal(order) = (%s, %v), want %s", encoded, err, wantJSON)
+	}
+	decoded := order{EmptyStr: NullOf(MustParse("1"))}
+	if err := jsonv2.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("jsonv2.Unmarshal(order): %v", err)
+	}
+	if !sameCohort(decoded.Bare, in.Bare) || !sameCohort(decoded.Str, in.Str) ||
+		!decoded.NullBare.Valid || !sameCohort(decoded.NullBare.Decimal, in.NullBare.Decimal) ||
+		!decoded.NullStr.Valid || !sameCohort(decoded.NullStr.Decimal, in.NullStr.Decimal) ||
+		decoded.EmptyStr.Valid || !isZeroValue(decoded.EmptyStr.Decimal) {
+		t.Fatalf("jsonv2 round-trip order mismatch: %+v", decoded)
+	}
+
+	// Bare Decimal refuses null; NullDecimal accepts null; escaped string works.
+	kept := MustParse("42.0")
+	if err := jsonv2.Unmarshal([]byte("null"), &kept); !errors.Is(err, ErrConversionSyntax) || !sameCohort(kept, MustParse("42.0")) {
+		t.Fatalf("jsonv2.Unmarshal(null, &Decimal) = (%v, %v), want ErrConversionSyntax", kept, err)
+	}
+	var esc Decimal
+	if err := jsonv2.Unmarshal([]byte(`"\u0031.25"`), &esc, jsonv2.StringifyNumbers(true)); err != nil || esc.String() != "1.25" {
+		t.Fatalf("jsonv2 escaped StringifyNumbers = (%v, %v)", esc, err)
+	}
+	// Nil receiver checks.
+	if err := (*Decimal)(nil).UnmarshalJSONFrom(jsontext.NewDecoder(strings.NewReader("1"))); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil Decimal.UnmarshalJSONFrom = %v", err)
+	}
+	if err := (*NullDecimal)(nil).UnmarshalJSONFrom(jsontext.NewDecoder(strings.NewReader("null"))); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil NullDecimal.UnmarshalJSONFrom = %v", err)
+	}
+}
+
+func TestQuotedDecimalAndNullQuotedDecimal(t *testing.T) {
+	// Zero-alloc check for QuotedDecimal / NullQuotedDecimal under json/v2.
+	q := QuotedDecimal{Decimal: MustParse("-12345678901234567890.123456")}
+	nqValid := NullQuotedDecimal{Decimal: q.Decimal, Valid: true}
+	nqNull := NullQuotedDecimal{}
+	var outBuf bytes.Buffer
+	outBuf.Grow(128)
+	enc := jsontext.NewEncoder(&outBuf)
+	for name, fn := range map[string]func() error{
+		"QuotedDecimal.MarshalJSONTo":            func() error { return q.MarshalJSONTo(enc) },
+		"NullQuotedDecimal(valid).MarshalJSONTo": func() error { return nqValid.MarshalJSONTo(enc) },
+		"NullQuotedDecimal(null).MarshalJSONTo":  func() error { return nqNull.MarshalJSONTo(enc) },
+	} {
+		if n := testing.AllocsPerRun(50, func() {
+			outBuf.Reset()
+			enc.Reset(&outBuf)
+			if err := fn(); err != nil {
+				t.Fatal(err)
+			}
+		}); n != 0 {
+			t.Fatalf("%s allocs = %v, want 0", name, n)
+		}
+	}
+
+	t.Parallel()
+
+	type payload struct {
+		Amount QuotedDecimal     `json:"amount"`
+		Opt    NullQuotedDecimal `json:"opt"`
+		Empty  NullQuotedDecimal `json:"empty"`
+	}
+	slow := MustParse("-" + strings.Repeat("1234567890", 5) + ".50")
+	for _, tc := range []struct {
+		name string
+		val  Decimal
+	}{
+		{"money", MustParse("12345.67")},
+		{"wide34", MustParse("-1234567890123456789012345678.123456")},
+		{"slow", slow},
+	} {
+		in := payload{
+			Amount: QuotedDecimal{Decimal: tc.val},
+			Opt:    NullQuotedDecimal{Decimal: tc.val, Valid: true},
+			Empty:  NullQuotedDecimal{},
+		}
+		want := fmt.Sprintf(`{"amount":%q,"opt":%q,"empty":null}`, tc.val.String(), tc.val.String())
+		// v1 encoding/json round-trip.
+		v1Bytes, err := json.Marshal(in)
+		if err != nil || string(v1Bytes) != want {
+			t.Fatalf("v1 json.Marshal(%s) = (%s, %v), want %s", tc.name, v1Bytes, err, want)
+		}
+		v1Back := payload{Empty: NullQuotedDecimal{Decimal: MustParse("1"), Valid: true}}
+		if err := json.Unmarshal(v1Bytes, &v1Back); err != nil {
+			t.Fatalf("v1 json.Unmarshal(%s): %v", tc.name, err)
+		}
+		if !sameCohort(v1Back.Amount.Decimal, tc.val) || !v1Back.Opt.Valid || !sameCohort(v1Back.Opt.Decimal, tc.val) || v1Back.Empty.Valid {
+			t.Fatalf("v1 round-trip(%s) mismatch: %+v", tc.name, v1Back)
+		}
+		// v1 accepts bare JSON numbers too.
+		bareJSON := fmt.Sprintf(`{"amount":%s,"opt":%s,"empty": null }`, tc.val.String(), tc.val.String())
+		var v1Bare payload
+		if err := json.Unmarshal([]byte(bareJSON), &v1Bare); err != nil ||
+			!sameCohort(v1Bare.Amount.Decimal, tc.val) || !v1Bare.Opt.Valid || !sameCohort(v1Bare.Opt.Decimal, tc.val) || v1Bare.Empty.Valid {
+			t.Fatalf("v1 bare unmarshal(%s) = (%+v, %v)", tc.name, v1Bare, err)
+		}
+		// v2 encoding/json/v2 round-trip.
+		v2Bytes, err := jsonv2.Marshal(in)
+		if err != nil || string(v2Bytes) != want {
+			t.Fatalf("v2 jsonv2.Marshal(%s) = (%s, %v), want %s", tc.name, v2Bytes, err, want)
+		}
+		v2Back := payload{Empty: NullQuotedDecimal{Decimal: MustParse("1"), Valid: true}}
+		if err := jsonv2.Unmarshal(v2Bytes, &v2Back); err != nil {
+			t.Fatalf("v2 jsonv2.Unmarshal(%s): %v", tc.name, err)
+		}
+		if !sameCohort(v2Back.Amount.Decimal, tc.val) || !v2Back.Opt.Valid || !sameCohort(v2Back.Opt.Decimal, tc.val) || v2Back.Empty.Valid {
+			t.Fatalf("v2 round-trip(%s) mismatch: %+v", tc.name, v2Back)
+		}
+	}
+
+	// Atomicity and error cases.
+	keptQ := QuotedDecimal{Decimal: MustParse("5.5")}
+	if err := keptQ.UnmarshalJSON([]byte("null")); !errors.Is(err, ErrConversionSyntax) || !sameCohort(keptQ.Decimal, MustParse("5.5")) {
+		t.Fatalf("QuotedDecimal(null) = (%+v, %v)", keptQ, err)
+	}
+	keptNQ := NullQuotedDecimal{Decimal: MustParse("5.5"), Valid: true}
+	if err := keptNQ.UnmarshalJSON([]byte(`"bad"`)); !errors.Is(err, ErrConversionSyntax) || !keptNQ.Valid || !sameCohort(keptNQ.Decimal, MustParse("5.5")) {
+		t.Fatalf("NullQuotedDecimal(bad) = (%+v, %v)", keptNQ, err)
+	}
+	if err := (*QuotedDecimal)(nil).UnmarshalJSON([]byte(`"1"`)); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil QuotedDecimal.UnmarshalJSON = %v", err)
+	}
+	if err := (*NullQuotedDecimal)(nil).UnmarshalJSON([]byte(`null`)); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil NullQuotedDecimal.UnmarshalJSON = %v", err)
+	}
+	if err := (*QuotedDecimal)(nil).UnmarshalJSONFrom(jsontext.NewDecoder(strings.NewReader(`"1"`))); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil QuotedDecimal.UnmarshalJSONFrom = %v", err)
+	}
+	if err := (*NullQuotedDecimal)(nil).UnmarshalJSONFrom(jsontext.NewDecoder(strings.NewReader(`null`))); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("nil NullQuotedDecimal.UnmarshalJSONFrom = %v", err)
+	}
+}
+
+func BenchmarkJSONv2Inline(b *testing.B) {
+	val := MustParse("-1234567890123456789012345678.123456")
+	nval := NullOf(val)
+	rawBare := []byte("-1234567890123456789012345678.123456")
+	rawQuoted := []byte(`"-1234567890123456789012345678.123456"`)
+
+	b.Run("MarshalJSONTo/bare", func(b *testing.B) {
+		var buf bytes.Buffer
+		buf.Grow(64)
+		enc := jsontext.NewEncoder(&buf)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			buf.Reset()
+			enc.Reset(&buf)
+			if err := val.MarshalJSONTo(enc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("MarshalJSONTo/string", func(b *testing.B) {
+		var buf bytes.Buffer
+		buf.Grow(64)
+		enc := jsontext.NewEncoder(&buf)
+		opts := jsonv2.StringifyNumbers(true)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			buf.Reset()
+			enc.Reset(&buf, opts)
+			if err := val.MarshalJSONTo(enc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("UnmarshalJSONFrom/bare-34d", func(b *testing.B) {
+		var rdr bytes.Reader
+		dec := jsontext.NewDecoder(&rdr)
+		var d Decimal
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rdr.Reset(rawBare)
+			dec.Reset(&rdr)
+			if err := d.UnmarshalJSONFrom(dec); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("UnmarshalJSONFrom/string-34d", func(b *testing.B) {
+		var rdr bytes.Reader
+		dec := jsontext.NewDecoder(&rdr)
+		opts := jsonv2.StringifyNumbers(true)
+		var d Decimal
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rdr.Reset(rawQuoted)
+			dec.Reset(&rdr, opts)
+			if err := d.UnmarshalJSONFrom(dec); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("NullDecimal/MarshalJSONTo/valid", func(b *testing.B) {
+		var buf bytes.Buffer
+		buf.Grow(64)
+		enc := jsontext.NewEncoder(&buf)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			buf.Reset()
+			enc.Reset(&buf)
+			if err := nval.MarshalJSONTo(enc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("NullDecimal/MarshalJSONTo/null", func(b *testing.B) {
+		var buf bytes.Buffer
+		buf.Grow(64)
+		enc := jsontext.NewEncoder(&buf)
+		var null NullDecimal
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			buf.Reset()
+			enc.Reset(&buf)
+			if err := null.MarshalJSONTo(enc); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestJSONInlineWideOverwriteSlowAndFraming(t *testing.T) {
+	t.Parallel()
+
+	slowVal := MustParse("-" + strings.Repeat("1234567890", 6) + ".50")
+	if slowVal.slow == nil {
+		t.Fatal("expected slow-band Decimal fixture")
+	}
+
+	wideTokens := []string{
+		"1234567890123456.123456",
+		"-1234567890123456.123456",
+		"1234567890123456789012345678.123456",
+		"-1234567890123456789012345678.123456",
+		"1234567890123456789012345678901234",
+		"-12345678901234567890123456789012345678",
+		"123456789012345678901234567890123.12345",
+		"123456789012345678901234567.1234",
+		"123456789012345678901234567890.1234567",
+		" 1234567890123456789012345678.123456 ",
+		`"1234567890123456789012345678.123456"`,
+		`"-1234567890123456789012345678901234"`,
+	}
+	for _, tok := range wideTokens {
+		want, err := parseJSONGeneral([]byte(tok), textLimits{}, "UnmarshalJSON")
+		if err != nil {
+			t.Fatalf("parseJSONGeneral(%s): %v", tok, err)
+		}
+		// Overwrite a populated slow-band Decimal via UnmarshalJSON.
+		d := slowVal
+		if err := d.UnmarshalJSON([]byte(tok)); err != nil {
+			t.Fatalf("UnmarshalJSON(%s): %v", tok, err)
+		}
+		if d.slow != nil || !sameCohort(d, want) {
+			t.Fatalf("UnmarshalJSON(%s) onto slow receiver = (%s, slow=%v), want (%s, slow=nil)", tok, d, d.slow != nil, want)
+		}
+		// Overwrite a populated slow-band NullDecimal via UnmarshalJSON.
+		nd := NullOf(slowVal)
+		if err := nd.UnmarshalJSON([]byte(tok)); err != nil {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%s): %v", tok, err)
+		}
+		if !nd.Valid || nd.Decimal.slow != nil || !sameCohort(nd.Decimal, want) {
+			t.Fatalf("NullDecimal.UnmarshalJSON(%s) = (%+v), want valid %s", tok, nd, want)
+		}
+		// Overwrite a populated slow-band Decimal via UnmarshalJSONFrom.
+		d2 := slowVal
+		dec := jsontext.NewDecoder(strings.NewReader(tok))
+		if err := d2.UnmarshalJSONFrom(dec); err != nil {
+			t.Fatalf("UnmarshalJSONFrom(%s): %v", tok, err)
+		}
+		if d2.slow != nil || !sameCohort(d2, want) {
+			t.Fatalf("UnmarshalJSONFrom(%s) onto slow receiver = (%s, slow=%v), want (%s, slow=nil)", tok, d2, d2.slow != nil, want)
+		}
+	}
+
+	// Leading-zero, plus-sign, trailing-dot, and framing rejections must match
+	// parseJSONGeneral and leave a slow receiver untouched.
+	invalidWide := []string{
+		"0123456789012345.123456",
+		"-0123456789012345678901234567.123456",
+		"0123456789012345678901234567890123",
+		"+1234567890123456789012345678.123456",
+		"1234567890123456789012345678.",
+		".1234567890123456789012345678",
+		"1234567890123456789012345678.123456.",
+		"1234567890123456789012345678..123456",
+		"0.12345678901234567890.123456",
+		"null",
+		"",
+		" ",
+		"\t1234567890123456789012345678.123456x",
+	}
+	for _, tok := range invalidWide {
+		if _, err := parseJSONGeneral([]byte(tok), textLimits{}, "UnmarshalJSON"); err == nil {
+			t.Fatalf("parseJSONGeneral(%q) unexpectedly succeeded", tok)
+		}
+		d := slowVal
+		if err := d.UnmarshalJSON([]byte(tok)); !errors.Is(err, ErrConversionSyntax) {
+			t.Fatalf("UnmarshalJSON(%q) err = %v, want ErrConversionSyntax", tok, err)
+		}
+		if d.slow == nil || !sameCohort(d, slowVal) {
+			t.Fatalf("UnmarshalJSON(%q) mutated slow receiver on error", tok)
+		}
+	}
+
+	// Verify framing parity across all single-byte leading/trailing ASCII values.
+	for b := range 128 {
+		for _, tok := range [][]byte{
+			append([]byte{byte(b)}, []byte("123456789012345678901234567.123456")...),
+			append([]byte("123456789012345678901234567.123456"), byte(b)),
+		} {
+			want, werr := parseJSONGeneral(tok, textLimits{}, "UnmarshalJSON")
+			var got Decimal
+			gerr := got.UnmarshalJSON(tok)
+			if (gerr == nil) != (werr == nil) {
+				t.Fatalf("UnmarshalJSON(%q): err=%v, parseJSONGeneral err=%v", tok, gerr, werr)
+			}
+			if werr == nil && !sameCohort(got, want) {
+				t.Fatalf("UnmarshalJSON(%q) = %s, want %s", tok, got, want)
+			}
+		}
 	}
 }

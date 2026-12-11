@@ -28,30 +28,42 @@ zero, 0/0 and non-finite text are errors, never values.
 
 ## Representation: two bands, one value
 
-`Decimal` holds the coefficient inline in two 64-bit words when it is
-below 2^128, and otherwise in an immutable holder of base-10⁹ limbs. The
-boundary is invisible: every operation has one meaning on both sides.
+`Decimal` (32 bytes, `PtrBytes == 8` on 64-bit targets) holds the
+coefficient inline in two 64-bit words when it is below 2¹²⁸ (up to 38 full
+digits), and otherwise points directly to a single `noscan` slice of
+immutable base-10¹⁸ `uint64` limbs (with a zero-`unsafe` `-tags purego`
+twin). The boundary is invisible: every operation has one meaning on both
+sides.
 
 - **Why not a `math/big` carrier.** It allocates per operation, and
   pointer `==` splits equal values into different map keys. `math/big` is
   used at the boundaries (`big.Int`, `big.Rat`) and as the test oracle.
 - **Why not a fixed 96-bit decimal (.NET, rust_decimal).** A hard
   coefficient wall of 28–29 digits turns ordinary growth into an error.
+  For GC-sensitive columnar storage that explicitly wants fixed width with
+  zero pointers, `core/fixed` provides `noscan` `Dec64` (16B, 19 digits)
+  and `Dec128` (24B, 38 digits) with zero-alloc conversions to `Decimal`.
 - **Why not DPD or BID.** The IEEE interchange encodings are a separable
   codec layer, not a carrier.
-- **Non-comparable by construction.** `Decimal` cannot be used with `==`
-  or as a map key: two members of one cohort would otherwise be different
-  keys. Equality, ordering and hashing are methods (`Equal`, `Compare`,
-  `Hasher`), and the [cookbook](cookbook.md#keys-for-maps) shows the key
-  recipes.
+- **Non-comparable by construction, with explicit `Key()`.** `Decimal`
+  cannot be used with `==` or as a map key: two members of one cohort would
+  otherwise be different keys. Equality, ordering and hashing are methods
+  (`Equal`, `Compare`, `Hasher`), `Decimal.Key()` produces a comparable
+  canonical `Key` for native `map[decimal.Key]V` (zero allocations for
+  inline values), and the [cookbook](cookbook.md#keys-for-maps) shows every
+  key recipe.
 - **Allocation follows size.** An operation on inline operands with an
-  inline result allocates nothing; a larger result allocates its holder,
-  and its limbs too beyond the holder's built-in ones. The benchmark suite
-  pins every allocation class, including the operand-bound and
+  inline result allocates nothing; a larger result allocates a single
+  `noscan` `[]uint64` limb slice under the default layout. The benchmark
+  suite pins every allocation class, including the operand-bound and
   `math/big`-bound ones.
-- **Safe Go only.** No `unsafe`, no assembly, no cgo. A portable-SIMD digit
-  scanner is built with `GOEXPERIMENT=simd`; its scalar twin (a plain
-  build) defines the semantics, and both profiles pass the same suite with
+- **Pure Go with narrow, audited allowlists.** No assembly, no cgo, and no
+  third-party dependencies. Narrow `unsafe` slice reconstruction lives
+  strictly in `internal/unsafeutil` with a zero-`unsafe` `//go:build purego`
+  twin. Multi-ISA vector kernels (`AVX-512` → `AVX2` → `AVX-128` on `amd64`,
+  `NEON` on `arm64`) use `simd/archsimd` strictly inside `internal/simd`
+  with bit-identical SWAR/scalar twins; `GOEXPERIMENT=simd`, scalar
+  (`GOEXPERIMENT=`) and `-tags purego` all pass the same suite with
   bit-identical results.
 
 ## Precision model: exact until told otherwise
@@ -104,10 +116,10 @@ zeros is allowed and reported as `Rounded`.
 
 ## Errors and conditions
 
-No library operation panics on any input; `MustParse`, for literals, is
-the named exception. Failures are typed errors that wrap an `ErrorCode`
-for `errors.Is`. Events that do not abort, such as `Inexact` and
-`Rounded`, are returned with the result; nothing accumulates in a flag
+No library operation panics on any input; only the `Must*` constructors
+(`MustParse`, `MustNewContext`) panic. Failures are typed errors that wrap
+an `ErrorCode` for `errors.Is`. Events that do not abort, such as `Inexact`
+and `Rounded`, are returned with the result; nothing accumulates in a flag
 register or in package state. A context's traps turn a chosen condition
 into an error, and domain violations are never silent.
 
@@ -115,30 +127,34 @@ into an error, and domain violations are never silent.
   existing Go decimal libraries panic on inputs such as a zero divisor or
   an oversized exponent.
 - **Why not GDA status flags.** Sticky flags need mutable shared state,
-  which contradicts immutable values and concurrent use.
+  which contradicts immutable values and concurrent use. Callers who want
+  sticky conditions and a single end-of-formula error check opt into a
+  goroutine-local `Session` via `ctx.NewSession()`.
 
 ## Budgets: refuse before allocating
 
 Operations whose result or working storage can outgrow their inputs
-have budgeted forms (for text, `Text` with a byte limit beside `String`).
-A budget caps the digits and work units a call may use; size arithmetic,
+obey a `Budget` attached to a `Context` (`Context.WithBudget` or
+`BudgetContext`). A budget caps input bytes, input digits, result digits,
+output bytes, heap allocation bytes and work units; size arithmetic,
 addressability and the budget are checked before anything is allocated,
-and a refusal returns `ErrInsufficientStorage`. A zero budget field
-means no caller quota, not a global cap.
+and a refusal returns `ErrInsufficientStorage` with the exhausted axis in
+`Error.Resource`. A zero budget field means no caller quota, not a global
+cap.
 
-- **Why budgets are per call.** A global cap would be hidden state. The
-  budget travels in the call's `Context` for operations that round to a
-  precision, because `Context{}` already means exact and a second budgeted
-  form per operation would only default an argument; it never changes a
-  numeric result. Operations with a fixed target or no rounding take it as
-  a parameter.
-- **One budget type.** `Budget` names the axes of `Cost`
+- **Why budgets are per call on `Context`.** A global cap would be hidden
+  state, and proliferating parallel `…WithBudget` variants would double
+  the API surface. Every configurable or budgeted operation runs on
+  `Context`, where `ExactContext()` (the zero `Context{}`) is exact and
+  `BudgetContext(b)` adds a budget without changing numeric results.
+- **One budget type.** `Budget` names the six axes of `Cost`
   (`MaxInputBytes`, `MaxInputDigits`, `MaxDigits`, `MaxOutputBytes`,
-  `MaxWork`); each family reads its own axes and ignores the rest, and
-  `Cost.Budget()` builds one that admits the estimated call.
-- **Why the budget is predictable.** `Shape` and the `Estimate` functions
-  compute a call's `Cost` from operand shapes before the call, and a
-  budget built from that cost always admits it.
+  `MaxAllocBytes`, `MaxWork`); each family reads its own axes and ignores
+  the rest, and `Cost.Budget()` builds one that admits the estimated call.
+- **Why the budget is predictable.** `ShapeOf` and the `core/cost`
+  `Estimate` functions compute a call's `Cost` from operand shapes and
+  `ctx.Spec()` before the call, and a budget built from that cost always
+  admits it.
 - **Why finite-precision calls stay bounded.** Their work does not grow
   with quantities the result does not need: context `Add` and `Sub`
   reduce an operand that lies wholly below the rounding position to one
@@ -146,22 +162,25 @@ means no caller quota, not a global cap.
   exponent gap.
 - **Adaptive evaluation charges its own units.** The adaptive functions
   (`Exp`, `Ln`, `Log10`, `PowDecimal` and the trigonometric and hyperbolic
-  functions) read `MaxDigits` and `MaxWork` from the context's
-  `Budget` in evaluation units charged before each stage.
+  functions) read `MaxDigits`, `MaxAllocBytes` and `MaxWork` from the
+  context's `Budget` in evaluation units charged before each stage.
 
 ## Correct rounding through certified enclosures
 
-`Decimal.Sqrt`, `Decimal.Pow`, `Decimal.Exp`, `Decimal.Ln`,
-`Decimal.Log10`, `Decimal.PowDecimal` and the trigonometric and hyperbolic
-functions are correctly rounded in every mode under a finite context: the
-exact result, rounded once. A square root is decided exactly from the
-integer root and its remainder. An integer power is bracketed between
-powers truncated down and up at a working width that doubles until the
-bracket decides the rounding; at the bracket's bound the exact path
-decides. The other functions compute directed lower and upper bounds with
-analytic tails, raise the working precision until the bounds decide the
-rounding, and decide exact results separately. Each claim, with its
-argument, checker test and named oracle cases, is listed in the
+`Decimal.Sqrt`, `Decimal.Pow`, `Context.Sqrt`, `Context.Pow`,
+`Context.Exp`, `Context.Ln`, `Context.Log10`, `Context.PowDecimal` and
+the trigonometric and hyperbolic functions on `Context` are correctly
+rounded in every mode under a finite context: the exact result, rounded
+once. A square root is decided exactly from the integer root and its
+remainder. An integer power is bracketed between powers truncated down and
+up at a working width that doubles until the bracket decides the rounding;
+at the bracket's bound the exact path decides. The transcendental functions
+run on certified binary-radix midpoint-radius balls in `core/ball`
+(stack-only Tier-1 `Ball128`/`Ball256` with Tang/Gal tables for `p ≤ 34`,
+escalating automatically to Tier-2 Paterson–Stockmeyer, AGM and
+binary-splitting Chudnovsky π with doubling working precision until the
+ball proves the rounding), deciding exact results separately. Each claim,
+with its argument, checker test and named oracle cases, is listed in the
 [correct-rounding reference](reference/correct-rounding.md).
 
 - **Why not an error bound.** A result that may be off by a unit in the
@@ -171,48 +190,64 @@ argument, checker test and named oracle cases, is listed in the
   preparatory work nor the constants, reductions and retries. A separate
   quota, the evaluation budget, bounds the attempt honestly: the call
   succeeds or refuses within it.
-- **Why the bare forms refuse.** Without a context there is no precision
-  to round to, so `Exp`, `Sqrt` and the rest return the exact value or an
+- **Why exact forms refuse.** Without a finite precision there is no
+  precision to round to, so `Decimal.Sqrt`, `Decimal.Pow` and the
+  transcendental methods under `ExactContext` return the exact value or an
   error.
 
 ## API shape
 
 - **Immutable values with value receivers.** Every arithmetic method
-  returns a new value, and values are safe to share between goroutines.
-  The decoding methods (`Scan`, `UnmarshalText` and peers) replace their
-  receiver only on success.
+  returns a new value, and `Decimal` and `Context` values are safe to share
+  between goroutines. The decoding methods (`Scan`, `Compose`,
+  `UnmarshalText`, `UnmarshalJSON`, `UnmarshalJSONFrom`, `UnmarshalBinary`)
+  replace their receiver only on success.
 - **The signature tells you whether a call can round.** Operations fall
-  into four families: selections that cannot grow or fail (`Neg`, `Max`),
-  exact-or-error operations that return `(Decimal, error)` (`Add`, `Div`),
-  and instructed and context operations that return
-  `(Decimal, Conditions, error)` (`Quantize`; `AddWithContext`). No bare
-  form rounds silently: bare arithmetic is exact or returns an error, and
-  the bare conversions that must round (`Float64`, `Fixed`, `Scientific`)
-  document the rounding, with `Float64` also returning `Conditions`.
-- **Budgets travel with the call.** As described in
-  [Budgets](#budgets-refuse-before-allocating), context-based operations
-  carry their `Budget` on `Context`, fixed-target and non-rounding
-  operations provide `…WithBudget` forms, `Text` takes a byte limit, and
-  display methods take a `Budget` in `DisplayOptions`.
-- **A usable zero value.** `var d decimal.Decimal` is 0.
+  into four families: selections that cannot grow or fail (`Neg`, `Max`,
+  `Clamp`), exact-or-error operations on `Decimal` that return
+  `(Decimal, error)` (`Add`, `Div`), instructed rounding on `Decimal`
+  (`Quantize`, `Round`), and `Context` operations that return
+  `(Decimal, Conditions, error)` (`ctx.Add`, `ctx.Div`, `ctx.Exp`, …). No
+  bare form rounds silently: bare arithmetic is exact or returns an error,
+  and the bare display and float conversions that must round (`Float64`,
+  `Fixed`, `Scientific`) document the rounding, with `Float64` also
+  returning `Conditions`.
+- **Context-first configuration and budgets.** Precision, rounding mode,
+  exponent guards, traps and `Budget` all travel together on a compact
+  (24-byte) `Context`, keeping `Decimal` slim and avoiding combinatorial
+  `…WithContext` / `…WithBudget` / `…WithOptions` explosions.
+- **A usable zero value.** `var d decimal.Decimal` is 0, and
+  `var ctx decimal.Context` is `ExactContext()`.
 - **Why not a pointer carrier with a separate context (apd) or `math/big`
   style receivers.** Mutable receivers bring aliasing hazards back.
-- **No iterators.** The API has no `iter.Seq` surfaces: a single-pass
-  sequence cannot keep `SumWithBudget`'s refusal before allocation.
+- **Streaming accumulation via `Accumulator`.** `Sum` and `Context.Sum`
+  take slices so `ShapeOfSum` and `core/cost.EstimateSum` can check budgets
+  before allocation. For streaming inputs (`iter.Seq[Decimal]`),
+  `Accumulator` (`Add`, `AddMul`, `AddSeq`) keeps inline sums in a
+  zero-allocation 256-bit register and enforces `Context.Budget`
+  incrementally before growing slow-path buffers.
 
 ## Interoperation at the boundary
 
 `Value` sends canonical text to `database/sql`; `Scan` accepts text,
 integers, the exact value of a `float64` and exact `math/big` sources; JSON
-is a bare number on output and a number or string on input, never through
-a `float64`. Engine-specific rules (division scale, assignment rounding)
-stay with the caller, composed from `Context` and `Quantize`; there are no
-engine profiles. The [interop guide](interop.md) has the driver matrix.
+is a bare number on output by default and a number or string on input,
+never through a `float64`, with per-field `QuotedDecimal` /
+`NullQuotedDecimal` and Go 1.27 `encoding/json/v2` `json:",string"` /
+`StringifyNumbers` for JS/TS consumers; compact self-delimiting binary wire
+encoding (`AppendBinary`/`MarshalBinary`/`UnmarshalBinary`) preserves
+cohorts in 3–5 bytes for typical money values. Engine-specific rules
+(division scale, assignment rounding) stay with the caller, composed from
+`Context` and `Quantize`; there are no engine profiles. The
+[interop guide](interop.md) has the driver matrix.
 
 ## Scope and compatibility
 
-One package, `github.com/0xCarbon/decimal`, importing only the standard
-library and building with `CGO_ENABLED=0` on every target. Money logic,
+One module, `github.com/0xCarbon/decimal`, with the root `decimal` package
+and six exported power-user `core/` packages (`core/arith`, `core/ball`,
+`core/cost`, `core/fixed`, `core/limbs`, `core/text`; see the
+[power-user `core/` guide](core-guide.md)), importing only the standard
+library and building with `CGO_ENABLED=0` on every target. Money policy,
 rational or symbolic computation, binary floating-point emulation, locale
 services and GPU work are non-goals.
 
@@ -226,8 +261,9 @@ each with a failing test and a labeled entry in the
 ships as a minor release, and a fix that would need an incompatible API
 is declined and documented.
 
-There is no migration guide from other decimal libraries; the
-documentation describes only Decimal's own semantics.
+Teams porting from `shopspring/decimal`, `cockroachdb/apd/v3` or
+`govalues/decimal` can use the side-by-side recipes in the
+[migration guide](migration.md).
 
 ## How the claims are checked
 

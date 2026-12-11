@@ -1,6 +1,6 @@
 # Incumbent comparison
 
-This module runs the decimal benchmark portfolio (families F1–F8) against
+This module runs the decimal benchmark portfolio (families F1–F12) against
 four other Go decimal libraries in the same test binary:
 
 | Library | Version |
@@ -12,7 +12,10 @@ four other Go decimal libraries in the same test binary:
 
 It is a separate module (`replace github.com/0xCarbon/decimal => ../..`)
 so that the library and its own benchmarks keep no third-party
-dependencies. Nothing imports it.
+dependencies. Nothing imports it. Both `benchmarks/` and
+`benchmarks/incumbents/` import shared datasets, fixtures, `math/big`
+oracles, and `decimal` benchmark runners directly from
+`github.com/0xCarbon/decimal/benchmarks/workloads`.
 
 ## Running
 
@@ -29,19 +32,22 @@ commands (`BENCH_COUNT`, `BENCH_TIME` and `BENCH` adjust them) and writes
 `dist/incumbents.txt`.
 
 Sub-benchmarks are named `Family/library/variant`, for example
-`BenchmarkF6TightArith/apd/mul19`. The `decimal` rows of each family run
-first, then each incumbent's matching rows.
+`BenchmarkF6TightArith/apd/mul19` or `BenchmarkF9Transcendentals/ericlagergren/atan-p16`.
+The `decimal` rows of each family run first, then each incumbent's matching rows.
 
 ## Matched accuracy
 
 Every row runs on the portfolio's committed-seed corpus and must produce
 the same result as an independent `math/big` oracle before it is timed:
 
-- every row: every value equals the oracle's value;
+- F1–F8, F10–F12: every value equals the oracle's value;
 - F4 display rows: the text equals the oracle's text byte for byte;
 - F7 JSON and F8 database rows: the value round-trips exactly; an
   emitter that differs only in presentation (quoted JSON numbers, dropped
-  trailing zeros) is timed and labeled "value-matched".
+  trailing zeros) is timed and labeled "value-matched";
+- F9 transcendentals: `decimal` is verified for exact 0.5-ULP correct
+  rounding against a 1400-bit `math/big.Float` oracle; incumbents are
+  checked within 1 ULP at the target precision and labeled accordingly.
 
 A row whose check fails, or whose library has no API for the variant, is
 never timed; `TestIncumbentMatchedAccuracy` prints it as `EXCLUDED` with
@@ -62,6 +68,10 @@ before timing.
 | F6TightArith | add19, mul19, mulsmall, div2dp, divby4, cmp19 | 19-digit add, multiply, multiply by a small integer, divide rounding to two decimals, exact division by 4, compare |
 | F7JSON | plain, quoted | JSON encode and decode of a bare and of a quoted number |
 | F8Database | valuer-scan, sqldecimal-compose, null-roundtrip | a `database/sql` round trip through an in-memory fake driver: `Value`/`Scan`, the decompose convention, and a nullable wrapper |
+| F9Transcendentals | 19 ops × p16, p34, p100, p300 | Exp, Ln, Log10, Pow, PowDecimal, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Sqrt |
+| F10WideArith | div-p16/34/100, quorem, addgap, mulctx-200d/1500d, frombigint/bigint, fromrat/rat | wide division, integer division/remainder, zero-gap context add, >128-limb context multiply, big.Int & big.Rat conversions |
+| F11IOSIMD | parse/json/scan 22d/34d, appendtext financial scales, slow Fixed/Scientific, fmt.Fprintf, Context.FromFloat64, 6B–64KB scan sweep | 20–38 digit inline I/O, financial formatting, float64 ingress, and SIMD/SWAR digit-scan throughput |
+| F12GCBatch | gc-slice-1m, sum-samescale-1k, sum-mixedscale-1k | live 1M-element slice GC mark/scan pause and batch Sum throughput |
 
 ## Comparing
 
@@ -72,24 +82,3 @@ by unit (ns/op, B/op, allocs/op). A row is reported as dominated only when
 whose samples lie wholly below `decimal`'s is printed as a SHORTFALL; any
 overlap is "unseparated", and fewer than `-min-samples` (default 10)
 observations per side is "insufficient".
-
-For numbers you intend to publish:
-
-- use a quiet machine: no other load, a fixed CPU frequency where
-  possible, and the benchmark pinned to cores nothing else uses;
-- run at least 10 rounds; to interleave rounds, build the test binary once
-  (`go test -c -o incumbents.test .`) and run it repeatedly with
-  `-test.count 1`, appending to one file, so drift affects every library
-  alike;
-- report the CPU, OS, Go version and build profile (the Makefile's default
-  is `GOEXPERIMENT=simd`) with the raw output.
-
-## Refreshing the portfolio copies
-
-The `decimal_*_test.go` files are generated copies of `../*_test.go`.
-`sync.sh` (run by `go generate ./...` here, or `make generate` at the
-root) copies them into this package and renames each family that
-`incumbents_test.go` re-declares from `BenchmarkF<n><Name>` to
-`decimalF<n><Name>`; every other benchmark and test of the portfolio
-becomes unexported, so `go test` here runs only the comparison and
-`TestIncumbentMatchedAccuracy`. CI fails when the copies are stale.

@@ -7,35 +7,27 @@ import (
 	"math/bits"
 )
 
-// RoundToPrecision rounds to at most precision significant digits under the
-// selected mode. A value that already fits returns unchanged, cohort included,
-// with no Conditions (GDA plus); precision 0 is the identity. Otherwise the
-// value is rounded once, with Inexact|Rounded and the direction, or Rounded
-// alone for a zero-only discard, which Exact permits. RoundToPrecision(3,
-// TiesToEven) of 12345 is 1.23E+4; of 1.20 it is 1.20.
-func (d Decimal) RoundToPrecision(precision uint32, mode RoundingMode) (Decimal, Conditions, error) {
-	if mode > Exact {
-		return quantizeInvalidMode("RoundToPrecision")
-	}
-	return d.roundToPrecision(Context{precision: precision, rounding: mode}, "RoundToPrecision")
-}
-
-// RoundToPrecisionWithContext rounds to ctx's precision under its mode,
-// guards and traps. A value that fits within the precision and guards
-// returns unchanged; Context{} is the identity.
-func (d Decimal) RoundToPrecisionWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.roundToPrecision(ctx, "RoundToPrecisionWithContext")
+// RoundToPrecision rounds d to c's precision under its mode, guards and traps.
+// A value that fits within the precision and guards returns unchanged;
+// ExactContext (precision 0) is the identity.
+func (c Context) RoundToPrecision(d Decimal) (Decimal, Conditions, error) {
+	return d.roundToPrecision(c, "Context.RoundToPrecision")
 }
 
 // roundToPrecision is GDA plus: context addition of a zero at the value's
 // own exponent, so the exact sum is the value in its cohort and the context
-// finisher rounds it once. An inline value is that exact sum as it stands,
-// so it takes the context addition's inline steps directly, under the same
-// budget gate: returned as it is when it fits, or rounded once in words.
+// finisher rounds it once.
 func (d Decimal) roundToPrecision(ctx Context, op string) (Decimal, Conditions, error) {
+	if ctx.rounding > Exact {
+		return contextFailure(op, ErrInvalidContext)
+	}
 	if ctx.precision != 0 {
-		if d.slow == nil && ctx.arith.admits(inlineResultDigits, inlineContextAddSubWork) {
+		budget := ctx.limits()
+		if d.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 			if rounded, events, served := contextFinishInline(d, ctx); served {
+				if budget.MaxDigits != 0 && rounded.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				if events == 0 {
 					return rounded, 0, nil
 				}
@@ -55,18 +47,19 @@ func (d Decimal) roundToPrecision(ctx Context, op string) (Decimal, Conditions, 
 // refusal, guard exception, and Exact-mode refusal defers (ok=false) to
 // contextAddSub.
 func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
-	limbs := d.slow.limbs
-	if uint64(len(limbs)) > math.MaxUint64/18 {
+	ls := d.slowLimbs()
+	if uint64(len(ls)) > math.MaxUint64/36 {
 		return Decimal{}, 0, false
 	}
-	n := limbsDigits(limbs)
+	n := limbsDigits(ls)
 	p := uint64(ctx.precision)
 	if n <= p {
 		return Decimal{}, 0, false
 	}
-	if ctx.arith.MaxDigits|ctx.arith.MaxWork != 0 {
+	budget := ctx.limits()
+	if budget.MaxDigits|budget.MaxWork != 0 {
 		work, ok := contextFinalCharge(n, p)
-		if !ok || !ctx.arith.admits(p, work) {
+		if !ok || !budget.admits(p, work) {
 			return Decimal{}, 0, false
 		}
 	}
@@ -75,33 +68,33 @@ func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
 	if target > math.MaxInt32 {
 		return Decimal{}, 0, false
 	}
-	if ctx.guarded {
+	if ctx.guarded() {
 		adjusted := int64(d.exponent()) + int64(n) - 1
-		if adjusted < int64(ctx.guards.Emin) || adjusted > int64(ctx.guards.Emax) {
+		if adjusted < int64(ctx.emin) || adjusted > int64(ctx.emax) {
 			return Decimal{}, 0, false
 		}
 	}
-	whole := int(cut / 9)
-	part := int(cut % 9)
+	whole := int(cut / decimalLimbDigits)
+	part := int(cut % decimalLimbDigits)
 	sticky := false
 	var rem, half, keptLow uint64
 	if part == 0 {
 		for i := range whole - 1 {
-			if limbs[i] != 0 {
+			if ls[i] != 0 {
 				sticky = true
 				break
 			}
 		}
-		rem = uint64(limbs[whole-1])
+		rem = ls[whole-1]
 		half = decimalLimbBase >> 1
 	} else {
 		for i := range whole {
-			if limbs[i] != 0 {
+			if ls[i] != 0 {
 				sticky = true
 				break
 			}
 		}
-		keptLow, rem = divPow10Word(uint64(limbs[whole]), part)
+		keptLow, rem = divPow10Word(ls[whole], part)
 		half = pow10Words[part] >> 1
 	}
 	inexact := rem != 0 || sticky
@@ -114,20 +107,20 @@ func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
 	if part != 0 {
 		start = whole + 1
 	}
-	for i := len(limbs) - 1; i >= start; i-- {
+	for i := len(ls) - 1; i >= start; i-- {
 		if q.hi == 0 {
 			hi, lo := bits.Mul64(q.lo, decimalLimbBase)
-			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			lo, c := bits.Add64(lo, ls[i], 0)
 			q = uint128{lo, hi + c}
 		} else {
 			c0, lo := bits.Mul64(q.lo, decimalLimbBase)
 			hi := q.hi*decimalLimbBase + c0
-			lo, c := bits.Add64(lo, uint64(limbs[i]), 0)
+			lo, c := bits.Add64(lo, ls[i], 0)
 			q = uint128{lo, hi + c}
 		}
 	}
 	if part != 0 {
-		scale := pow10Words[9-part]
+		scale := pow10Words[decimalLimbDigits-part]
 		if q.hi == 0 {
 			hi, lo := bits.Mul64(q.lo, scale)
 			lo, c := bits.Add64(lo, keptLow, 0)
@@ -165,97 +158,48 @@ func roundSlowToInline(d Decimal, ctx Context) (Decimal, Conditions, bool) {
 		}
 		q = pow10Wide[p-1]
 	}
-	if ctx.guarded && target+int64(p)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && target+int64(p)-1 > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	return inlineDecimal(q, int32(target), negative), events, true
 }
 
-// The inline RoundToMultiple path serves a budgeted call when the budget
-// admits these bounds of the general path's charges over every shape it
-// returns for. The quotient r of N_r digits comes from the inline
-// DivToExponent kernel, whose whole tariff B + 2N_r + 1 is at most
-// inlineDivWork (the bound of DivToExponent's own gate, for the same
-// kernel). The product r·Cm
-// stays below 2^128, so N_r + digits(m) ≤ 40: that is the largest result
-// digit count the general path checks, the quotient's own cap is then at
-// least N_r, and Mul charges at most nine tile pairs plus those 40 digits,
-// 49. A zero quotient charges less on both axes.
-const (
-	roundToMultipleInlineDigits = 40
-	roundToMultipleInlineWork   = inlineDivWork + 9 + 40
-)
-
-// RoundToMultiple rounds to the multiple of m nearest the value under the
-// mode: r·m where the integer r is decided once on the
-// exact rational d/m, never on a truncated quotient, so there is no double
-// rounding. The result has m's exponent. It is exact with no Conditions
-// when d/m is integral, and otherwise reports Inexact|Rounded and the
-// direction. m must be positive; zero or negative m is ErrInvalidOperation.
-// Cash rounding of 2.525 to 0.05 is 2.50 under TiesToEven and 2.55 under
-// TiesAwayFromZero.
-func (d Decimal) RoundToMultiple(m Decimal, mode RoundingMode) (Decimal, Conditions, error) {
-	return d.roundToMultiple(m, mode, limits{}, "RoundToMultiple")
-}
-
-// RoundToMultipleWithBudget adds an operation-local budget: the
-// DivToExponent charge of d/m at exponent 0 with W = B + 2N_r + 1 for the
-// quotient's N_r digits, plus the Mul charge of r·m. The digit cap bounds
-// the result, which has at most N_r + digits(m) digits.
-func (d Decimal) RoundToMultipleWithBudget(m Decimal, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	return d.roundToMultiple(m, mode, budget.arith(), "RoundToMultipleWithBudget")
+// RoundToMultiple rounds d to the multiple of m nearest the value under c's
+// rounding mode and budget (and traps): r·m where the integer r is decided
+// once on the exact rational d/m, never on a truncated quotient, so there is
+// no double rounding. The result has m's exponent. m must be positive; zero
+// or negative m returns ErrInvalidOperation. Cash rounding of 2.525 to 0.05 is
+// 2.50 under TiesToEven and 2.55 under TiesAwayFromZero.
+func (c Context) RoundToMultiple(d, m Decimal) (Decimal, Conditions, error) {
+	result, events, err := d.roundToMultiple(m, c.rounding, c.limits(), "Context.RoundToMultiple")
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return contextOutcome(result, events, c.traps, "Context.RoundToMultiple")
 }
 
 func (d Decimal) roundToMultiple(m Decimal, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {
-	if mode <= Exact && !m.negative() && inlineDivShape(d, m) {
-		// r = round(d/Cm) at m's exponent by the inline DivToExponent
-		// kernel, then r·Cm by the inline product: the general path's two
-		// steps on words. An Exact refusal and every overflow defer, and so
-		// does a budget that admits neither the bounds above nor the
-		// general path's own charges for this quotient.
+	if mode <= Exact && !m.negative() && inlineDivShape(d, m) && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
 		unit := m.withExponent(0)
-		if r, events, refused, ok := inlineDivToExponent(d, unit, m.exponent(), mode); ok && !refused &&
-			(budget.admits(roundToMultipleInlineDigits, roundToMultipleInlineWork) || roundToMultipleInlineAdmitted(d, m, r, budget)) {
+		if r, events, refused, ok := inlineDivToExponent(d, unit, m.exponent(), mode); ok && !refused {
 			if events&Inexact == 0 {
 				events = 0
 			}
 			if r.isZero() {
+				if budget.MaxDigits != 0 && 1 > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return zeroDecimal(m.exponent()), events, nil
 			}
 			if product, ok := inlineMul(r.withExponent(0), unit); ok {
+				if budget.MaxDigits != 0 && product.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
+				}
 				return product.withExponent(m.exponent()), events, nil
 			}
 		}
 	}
 	return d.roundToMultipleLimbs(m, mode, budget, op)
-}
-
-// roundToMultipleInlineAdmitted reports whether budget admits
-// roundToMultipleLimbs's charges for nonzero inline d and m whose rounded
-// quotient is r: the division plan's precharge B at m's exponent, and
-// either W = B + 3 and one digit for a zero quotient, or the N_r + dm
-// result digits and W = B + 2N_r + 1 plus the Mul charge of r·Cm. Those
-// final caps imply the earlier ones: the precharge alone, and the
-// quotient's digit cap, since a quotient planned above it has more than
-// cap − dm digits.
-//
-//go:noinline
-func roundToMultipleInlineAdmitted(d, m, r Decimal, budget limits) bool {
-	dm := inlineDigits(m.words)
-	s := divSource{dx: inlineDigits(d.words), dy: dm, ideal: int64(d.exponent())}
-	p := s.plan(int64(m.exponent()))
-	if !p.ok {
-		return false
-	}
-	if r.isZero() {
-		work, ok := contextFinalCharge(p.charge, 1)
-		return ok && budget.admits(1, work)
-	}
-	nr := inlineDigits(r.words)
-	quotientWork, ok1 := contextFinalCharge(p.charge, nr)
-	mulWork, ok2 := mulWorkCharge(nr, dm, nr+dm)
-	total, ok3 := arithmeticAdd(quotientWork, mulWork)
-	return ok1 && ok2 && ok3 && budget.admits(nr+dm, total)
 }
 
 // roundToMultipleLimbs is the general RoundToMultiple path. It owns every
@@ -275,18 +219,18 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 	// The digit envelope is N_r + dm, so a quotient may have
 	// at most cap − dm digits. At or below dm digits only a zero quotient
 	// fits, which needs |d| < m; otherwise refuse before any scratch.
-	quotientBudget := limits{MaxWork: budget.MaxWork}
+	quotientBudget := limits{MaxWork: budget.MaxWork, MaxAllocBytes: budget.MaxAllocBytes}
 	if limit := budget.MaxDigits; limit != 0 {
 		quotientBudget.MaxDigits = limit - min(limit-1, dm)
 		if limit <= dm && !d.isZero() {
 			dv := coefficientViewOf(d)
 			if compareMagnitude(&dv, int64(d.exponent()), &mv, int64(m.exponent())) >= 0 {
-				return contextFailure(op, ErrInsufficientStorage)
+				return Decimal{}, 0, budgetError(op, AxisDigits, budget.MaxDigits)
 			}
 		}
 	}
 	unit := m.withExponent(0).withNegative(false)
-	var stack [divStackLimbs]uint32
+	var stack [divStackLimbs]uint64
 	o, events, charge, err := d.divToExponentRound(&stack, unit, m.exponent(), mode, quotientBudget, op)
 	if err != nil {
 		return Decimal{}, 0, err
@@ -298,22 +242,25 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 	}
 	r := trimLimbs(o.r)
 	if len(r) == 0 {
-		if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(charge, 1, budget.MaxWork) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkDigits(op, 1, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if !contextFinalWork(charge, 1, budget.MaxWork) {
+			return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 		}
 		return zeroDecimal(m.exponent()), events, nil
 	}
 	nr := limbsDigits(r)
 	digits, ok := arithmeticAdd(nr, dm)
-	if !admitted(budget.MaxDigits, digits, ok) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, digits, ok); err != nil {
+		return Decimal{}, 0, err
 	}
 	if budget.MaxWork != 0 {
 		quotientWork, ok1 := contextFinalCharge(charge, nr)
 		mulWork, ok2 := mulWorkCharge(nr, dm, digits)
 		total, ok3 := arithmeticAdd(quotientWork, mulWork)
-		if !admitted(budget.MaxWork, total, ok1 && ok2 && ok3) {
-			return contextFailure(op, ErrInsufficientStorage)
+		if err := budget.checkWork(op, total, ok1 && ok2 && ok3); err != nil {
+			return Decimal{}, 0, err
 		}
 	}
 	quotient := coefficientView{slow: r, count: len(r)}
@@ -323,22 +270,25 @@ func (d Decimal) roundToMultipleLimbs(m Decimal, mode RoundingMode, budget limit
 	}
 	negative := d.negative()
 	if digits <= 38 {
-		var inline [6]uint32
+		var inline [4]uint64
 		out := inline[:count]
 		if !fillMultiply(out, &quotient, &mv) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return publishInlineArithmetic(out, m.exponent(), negative), events, nil
 	}
-	if count <= slowSmallLimbs+1 {
-		var scratch [slowSmallLimbs + 1]uint32
+	if err := publishAllocCheck(budget, digits, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
+	}
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
 		if !fillMultiply(out, &quotient, &mv) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return publishScratch(out, m.exponent(), negative), events, nil
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	if !fillMultiply(out, &quotient, &mv) {
 		return contextFailure(op, ErrInsufficientStorage)
 	}

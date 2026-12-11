@@ -23,9 +23,9 @@ func TestRoundingBoundaryVectors(t *testing.T) {
 	}
 	for _, v := range vs {
 		t.Run(v.ID, func(t *testing.T) {
-			name := "DivToExponent"
+			name := "Context.DivToExponent"
 			if v.Target == "digits" {
-				name = "DivWithContext"
+				name = "Context.Div"
 			}
 			var op opSpec
 			for _, candidate := range ops {

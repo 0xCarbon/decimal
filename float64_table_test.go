@@ -5,6 +5,8 @@ package decimal
 import (
 	"math/big"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/tables"
 )
 
 // TestFloat64PowersTable checks every entry of the binary64 power table
@@ -12,9 +14,10 @@ import (
 // 2^128), 5^q lies in [M, M + 1)·2^s with s = float64PowerExponent(q),
 // equality exactly where float64PowerExact holds, and M + 1 never wraps.
 func TestFloat64PowersTable(t *testing.T) {
+	t.Parallel()
 	five := big.NewInt(5)
-	for q := int64(float64TableMin); q <= float64TableMax; q++ {
-		entry := float64Powers[q-float64TableMin]
+	for q := int64(tables.Float64TableMin); q <= tables.Float64TableMax; q++ {
+		entry := tables.Float64Power(int(q - tables.Float64TableMin))
 		m := new(big.Int).Lsh(new(big.Int).SetUint64(entry[0]), 64)
 		m.Or(m, new(big.Int).SetUint64(entry[1]))
 		if m.BitLen() != 128 || entry[0] == ^uint64(0) && entry[1] == ^uint64(0) {

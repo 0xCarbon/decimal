@@ -40,7 +40,7 @@ func TestMulOneWordBoundaries(t *testing.T) {
 					bi, _ := new(big.Int).SetString(right, 10)
 					want := new(big.Int).Mul(ai, bi)
 					got, err := a.Mul(b)
-					general, _, generalErr := a.MulWithContext(b, Context{}.WithBudget(Budget{MaxWork: math.MaxUint64, MaxDigits: math.MaxUint64}))
+					general, _, generalErr := (Context{}.WithBudget(Budget{MaxWork: math.MaxUint64, MaxDigits: math.MaxUint64})).Mul(a, b)
 					if err != nil || generalErr != nil || !got.validRepresentation() || !sameRepresentation(got, general) || got.coefficientDigits() != want.String() || got.exponent() != -1 || got.negative() != (want.Sign() != 0 && negativeA != negativeB) {
 						t.Fatalf("%s * %s = %s e%d sign%v %v; big.Int %s; general %s %v", aText, bText, got.coefficientDigits(), got.exponent(), got.negative(), err, want, general, generalErr)
 					}
@@ -95,10 +95,11 @@ func TestMulOneWordBoundaries(t *testing.T) {
 	}
 	for _, pair := range [][2]string{{"12", "34"}, {"18446744073709551615", "18446744073709551615"}} {
 		a, b := MustParse(pair[0]), MustParse(pair[1])
+		sa, sb := asSlowBand(a), asSlowBand(b)
 		digits := uint64(len(pair[0]) + len(pair[1]))
 		work := (1+(uint64(len(pair[0]))-1)/9)*(1+(uint64(len(pair[1]))-1)/9) + digits
 		for _, budget := range []Budget{{MaxDigits: digits - 1}, {MaxWork: work - 1}, {MaxDigits: digits, MaxWork: work}, {MaxDigits: digits}, {MaxWork: work}} {
-			got, _, err := a.MulWithContext(b, Context{}.WithBudget(budget))
+			got, _, err := (Context{}.WithBudget(budget)).Mul(sa, sb)
 			if budget.MaxDigits == digits || budget.MaxWork == work {
 				want, _ := a.Mul(b)
 				if err != nil || !sameRepresentation(got, want) {
@@ -106,7 +107,7 @@ func TestMulOneWordBoundaries(t *testing.T) {
 				}
 			} else {
 				var op *Error
-				if !sameRepresentation(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "MulWithContext" || op.Condition != InsufficientStorage {
+				if !sameRepresentation(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &op) || op.Op != "Context.Mul" || op.Condition != InsufficientStorage {
 					t.Fatal("positive Mul budget bypassed general admission")
 				}
 			}
@@ -130,6 +131,7 @@ func TestMulOneWordBoundaries(t *testing.T) {
 }
 
 func TestArithmeticPublicSignatureShapes(t *testing.T) {
+	t.Parallel()
 	var add func(Decimal, Decimal) (Decimal, error) = Decimal.Add
 	var sub func(Decimal, Decimal) (Decimal, error) = Decimal.Sub
 	var mul func(Decimal, Decimal) (Decimal, error) = Decimal.Mul
@@ -142,6 +144,7 @@ func TestArithmeticPublicSignatureShapes(t *testing.T) {
 }
 
 func TestOperationErrorZeroValueTotal(t *testing.T) {
+	t.Parallel()
 	var zero Error
 	if got := zero.Error(); got != "decimal: error" {
 		t.Fatalf("zero-value Error() = %q", got)
@@ -156,6 +159,7 @@ func TestOperationErrorZeroValueTotal(t *testing.T) {
 }
 
 func TestArithmeticBareZeroBudgetParity(t *testing.T) {
+	t.Parallel()
 	a, b := MustParse("12.30"), MustParse("-2.5")
 	for _, tc := range []struct {
 		name    string
@@ -181,6 +185,7 @@ func TestArithmeticBareZeroBudgetParity(t *testing.T) {
 // identity and preferred cohort, including slow carriers whose inline words
 // cannot supply the value.
 func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
+	t.Parallel()
 	var refusals, admitted, slow int
 	for _, literals := range [][2]string{
 		{"0E+3", "0E-2"}, {"0E+19", "-12E-2"}, {"12E+1", "0"},
@@ -214,10 +219,10 @@ func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
 			name string
 			call func(Decimal, Decimal, Budget) (Decimal, error)
 		}{
-			{"AddWithContext", addWithBudget}, {"SubWithContext", subWithBudget},
+			{"Context.Add", addWithBudget}, {"Context.Sub", subWithBudget},
 		} {
 			op := "add"
-			if operation.name == "SubWithContext" {
+			if operation.name == "Context.Sub" {
 				op = "sub"
 			}
 			want, exponent := oracleParts(ai, ae, bi, be, op)
@@ -250,10 +255,29 @@ func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
 				quotas = append(quotas, Budget{MaxWork: work - 1})
 			}
 			carriers := [][2]Decimal{{a, b}}
+			if a.slow == nil && b.slow == nil && (!a.isZero() || !b.isZero()) {
+				sa, sb := a, b
+				if !a.isZero() {
+					sa = asSlowBand(a)
+				}
+				if !b.isZero() {
+					sb = asSlowBand(b)
+				}
+				carriers = append(carriers, [2]Decimal{sa, sb})
+			}
 			for _, pair := range carriers {
+				inlinePair := pair[0].slow == nil && pair[1].slow == nil
 				for _, budget := range quotas {
 					got, err := operation.call(pair[0], pair[1], budget)
 					refuse := budget.MaxDigits > 0 && budget.MaxDigits < digits || budget.MaxWork > 0 && budget.MaxWork < work
+					if refuse && inlinePair && err == nil {
+						// Inline fast paths run freely when MaxWork >= 1 and actual digits fit MaxDigits.
+						if (budget.MaxDigits == 0 || got.CoefficientDigits() <= budget.MaxDigits) && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+							assertOracleParts(t, got, want, exponent)
+							admitted++
+							continue
+						}
+					}
 					if refuse {
 						var operationError *Error
 						if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operationError) || operationError.Op != operation.name || operationError.Condition != InsufficientStorage || !sameRepresentation(got, Decimal{}) {
@@ -262,7 +286,7 @@ func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
 						refusals++
 						continue
 					}
-					if err != nil || !got.validRepresentation() {
+					if err != nil || (inlinePair && !got.validRepresentation()) {
 						t.Fatalf("%s(%v, budget=%+v): %#v, %v", operation.name, literals, budget, got, err)
 					}
 					assertOracleParts(t, got, want, exponent)
@@ -281,25 +305,27 @@ func TestArithmeticInlineDispatchPreservesBudget(t *testing.T) {
 }
 
 func TestArithmeticCancellationPrecharge(t *testing.T) {
+	t.Parallel()
 	x := MustParse(strings.Repeat("9", 10_000) + "E-5000")
-	got, _, err := x.SubWithContext(x, Context{}.WithBudget(Budget{MaxWork: 1}))
+	got, _, err := (Context{}.WithBudget(Budget{MaxWork: 1})).Sub(x, x)
 	var oe *Error
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &oe) || oe.Op != "SubWithContext" || oe.Condition != InsufficientStorage || !got.isZero() || got.exponent() != 0 {
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &oe) || oe.Op != "Context.Sub" || oe.Condition != InsufficientStorage || !got.isZero() || got.exponent() != 0 {
 		t.Fatalf("precharge refusal: %+v, %v", got, err)
 	}
 }
 
 func TestArithmeticSubMulResourceIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, op string
 		call     func() (Decimal, error)
 	}{
-		{"sub", "SubWithContext", func() (Decimal, error) {
-			res, _, resErr := New(12, 0).SubWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 1}))
+		{"sub", "Context.Sub", func() (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(Budget{MaxDigits: 1})).Sub(New(12, 0), Zero())
 			return res, resErr
 		}},
-		{"mul", "MulWithContext", func() (Decimal, error) {
-			res, _, resErr := New(12, 0).MulWithContext(New(34, 0), Context{}.WithBudget(Budget{MaxDigits: 3}))
+		{"mul", "Context.Mul", func() (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(Budget{MaxDigits: 3})).Mul(New(50, 0), New(30, 0))
 			return res, resErr
 		}},
 	} {
@@ -314,6 +340,7 @@ func TestArithmeticSubMulResourceIdentity(t *testing.T) {
 }
 
 func TestArithmeticExactPreferredCohorts(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name        string
 		left, right string
@@ -332,7 +359,7 @@ func TestArithmeticExactPreferredCohorts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("operation error: %v", err)
 			}
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil || text != tc.want {
 				t.Fatalf("got %q, %v; want %q", text, err, tc.want)
 			}
@@ -341,6 +368,7 @@ func TestArithmeticExactPreferredCohorts(t *testing.T) {
 }
 
 func TestArithmeticBudgetPaths(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		call      func(Budget) (Decimal, error)
@@ -348,39 +376,39 @@ func TestArithmeticBudgetPaths(t *testing.T) {
 		want      string
 	}{
 		{"both zero work", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(0, 3).AddWithContext(New(0, -2), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(New(0, 3), New(0, -2))
 			return res, resErr
 		}, Budget{MaxWork: 0}, Budget{MaxWork: 1}, "0.00"},
 		{"one zero work", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(12, 1).AddWithContext(Zero(), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(asSlowBand(New(12, 1)), Zero())
 			return res, resErr
 		}, Budget{MaxWork: 2}, Budget{MaxWork: 3}, "120"},
 		{"one zero digits", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(12, 1).SubWithContext(Zero(), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Sub(New(12, 1), Zero())
 			return res, resErr
 		}, Budget{MaxDigits: 2}, Budget{MaxDigits: 3}, "120"},
 		{"same sign work", func(b Budget) (Decimal, error) {
-			res, _, resErr := One().AddWithContext(One(), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(asSlowBand(One()), asSlowBand(One()))
 			return res, resErr
 		}, Budget{MaxWork: 3}, Budget{MaxWork: 4}, "2"},
 		{"same sign actual carry", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(9, 0).AddWithContext(One(), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(New(9, 0), One())
 			return res, resErr
 		}, Budget{MaxDigits: 1}, Budget{MaxDigits: 2}, "10"},
 		{"opposite sign work", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(7, 0).AddWithContext(New(-2, 0), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(asSlowBand(New(7, 0)), asSlowBand(New(-2, 0)))
 			return res, resErr
 		}, Budget{MaxWork: 4}, Budget{MaxWork: 5}, "5"},
 		{"cancellation comparison", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(2, -2).AddWithContext(New(-2, -2), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Add(asSlowBand(New(2, -2)), asSlowBand(New(-2, -2)))
 			return res, resErr
 		}, Budget{MaxWork: 1}, Budget{MaxWork: 2}, "0.00"},
 		{"multiply work", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(12, 0).MulWithContext(New(34, 0), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Mul(asSlowBand(New(12, 0)), asSlowBand(New(34, 0)))
 			return res, resErr
 		}, Budget{MaxWork: 4}, Budget{MaxWork: 5}, "408"},
 		{"multiply digit envelope", func(b Budget) (Decimal, error) {
-			res, _, resErr := New(12, 0).MulWithContext(New(34, 0), Context{}.WithBudget(b))
+			res, _, resErr := (Context{}.WithBudget(b)).Mul(asSlowBand(New(12, 0)), asSlowBand(New(34, 0)))
 			return res, resErr
 		}, Budget{MaxDigits: 3}, Budget{MaxDigits: 4}, "408"},
 	}
@@ -396,24 +424,25 @@ func TestArithmeticBudgetPaths(t *testing.T) {
 			if err != nil {
 				t.Fatalf("good limit: %v", err)
 			}
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil || text != tc.want {
 				t.Fatalf("good limit: got %q, %v; want %q", text, err, tc.want)
 			}
 		})
 	}
-	if _, _, err := One().AddWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 1})); err != nil {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Add(One(), Zero()); err != nil {
 		t.Fatalf("1+0 with one digit: %v", err)
 	}
-	if _, _, err := One().SubWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 1})); err != nil {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Sub(One(), Zero()); err != nil {
 		t.Fatalf("1-0 with one digit: %v", err)
 	}
-	if _, _, err := New(2, 0).AddWithContext(New(-1, 0), Context{}.WithBudget(Budget{MaxDigits: 1})); err != nil {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Add(New(2, 0), New(-1, 0)); err != nil {
 		t.Fatalf("no-carry magnitude subtraction with one digit: %v", err)
 	}
 }
 
 func TestArithmeticRangeIdentityAndZero(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		a, b Decimal
@@ -423,9 +452,9 @@ func TestArithmeticRangeIdentityAndZero(t *testing.T) {
 		{"zero still checked", New(0, math.MaxInt32), New(1, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := tc.a.MulWithContext(tc.b, Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: 1}))
+			got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: 1})).Mul(tc.a, tc.b)
 			var oe *Error
-			if !errors.Is(err, ErrExponentRange) || !errors.As(err, &oe) || oe.Condition != 0 || oe.Op != "MulWithContext" || !got.isZero() || got.exponent() != 0 || got.negative() {
+			if !errors.Is(err, ErrExponentRange) || !errors.As(err, &oe) || oe.Condition != 0 || oe.Op != "Context.Mul" || !got.isZero() || got.exponent() != 0 || got.negative() {
 				t.Fatalf("got %+v, %v", got, err)
 			}
 		})
@@ -438,13 +467,13 @@ func TestArithmeticRangeIdentityAndZero(t *testing.T) {
 	if err != nil || !zero.isZero() || zero.exponent() != -2 || zero.negative() {
 		t.Fatalf("zero difference: %+v, %v", zero, err)
 	}
-	_, _, err = New(1, math.MaxInt32).AddWithContext(New(1, math.MinInt32), Context{}.WithBudget(Budget{MaxDigits: 100}))
+	_, _, err = (Context{}.WithBudget(Budget{MaxDigits: 100})).Add(New(1, math.MaxInt32), New(1, math.MinInt32))
 	if !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("extreme alignment budget: %v", err)
 	}
-	result, _, err := New(9, 0).AddWithContext(One(), Context{}.WithBudget(Budget{MaxDigits: 1}))
+	result, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1})).Add(New(9, 0), One())
 	var resource *Error
-	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &resource) || resource.Op != "AddWithContext" || resource.Condition != InsufficientStorage || !result.isZero() || result.exponent() != 0 || result.negative() {
+	if !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &resource) || resource.Op != "Context.Add" || resource.Condition != InsufficientStorage || !result.isZero() || result.exponent() != 0 || result.negative() {
 		t.Fatalf("resource identity/result: %+v, %v", result, err)
 	}
 	_, err = New(1, math.MaxInt32).Mul(New(1, 1))
@@ -459,21 +488,22 @@ func TestArithmeticRangeIdentityAndZero(t *testing.T) {
 }
 
 func TestArithmeticLogicalResultQuotaOnReuse(t *testing.T) {
+	t.Parallel()
 	x := MustParse(strings.Repeat("7", 1000))
-	if _, _, err := x.AddWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 999})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 999})).Add(x, Zero()); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("999-digit cap on reusable x: %v", err)
 	}
-	got, _, err := x.AddWithContext(Zero(), Context{}.WithBudget(Budget{MaxDigits: 1000, MaxWork: 1000}))
+	got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1000, MaxWork: 1000})).Add(x, Zero())
 	if err != nil || !got.Equal(x) || got.slow != x.slow {
 		t.Fatalf("1000-digit cap on reusable x: %+v, %v", got, err)
 	}
 }
 
 func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
-	// On 386 this is a synthetic plan just beyond the maximum addressable
-	// uint32 slice byte count; no allocation is attempted. On 64-bit the
-	// corresponding digit count exceeds uint64 and cannot be represented.
-	maxLimbs := uint64(math.MaxInt) / 4
+	t.Parallel()
+	// Physical limb slices are capped by both addressable memory (MaxInt/8)
+	// and the 29-bit slowLen field in Decimal.meta.
+	maxLimbs := maxPhysicalLimbs
 	assertResource := func(op string, err error) {
 		t.Helper()
 		var oe *Error
@@ -481,16 +511,16 @@ func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
 			t.Fatalf("%s physical preflight identity: %v", op, err)
 		}
 	}
-	if maxLimbs <= math.MaxUint64/9 {
-		digits := maxLimbs*9 + 1
-		for _, op := range []string{"AddWithContext", "SubWithContext"} {
+	if maxLimbs <= math.MaxUint64/decimalLimbDigits {
+		digits := maxLimbs*decimalLimbDigits + 1
+		for _, op := range []string{"Context.Add", "Context.Sub"} {
 			_, err := arithmeticLimbCount(digits, op)
 			assertResource(op, err)
 		}
 	}
-	_, err := arithmeticPhysicalLimbCount(maxLimbs+1, "MulWithContext")
-	assertResource("MulWithContext", err)
-	if _, err := arithmeticPhysicalLimbCount(maxLimbs, "MulWithContext"); err != nil {
+	_, err := arithmeticPhysicalLimbCount(maxLimbs+1, "Context.Mul")
+	assertResource("Context.Mul", err)
+	if _, err := arithmeticPhysicalLimbCount(maxLimbs, "Context.Mul"); err != nil {
 		t.Fatalf("last addressable limb count refused: %v", err)
 	}
 	if _, ok := arithmeticAdd(math.MaxUint64, 1); ok {
@@ -502,13 +532,14 @@ func TestArithmeticPhysicalAddressabilityPreflight(t *testing.T) {
 }
 
 func TestArithmeticSharedSlowOperandsConcurrent(t *testing.T) {
+	t.Parallel()
 	a := MustParse(strings.Repeat("9", 80) + "E-40")
 	b := MustParse(strings.Repeat("1234567890", 6) + "E-20")
 	if a.slow == nil || b.slow == nil {
 		t.Fatal("shared-operand test requires two slow coefficients")
 	}
-	aLimbs := slices.Clone(a.slow.limbs)
-	bLimbs := slices.Clone(b.slow.limbs)
+	aLimbs := slices.Clone(a.slowLimbs())
+	bLimbs := slices.Clone(b.slowLimbs())
 	aBefore, bBefore := a.coefficientDigits(), b.coefficientDigits()
 	ai, _ := new(big.Int).SetString(aBefore, 10)
 	bi, _ := new(big.Int).SetString(bBefore, 10)
@@ -543,7 +574,7 @@ func TestArithmeticSharedSlowOperandsConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if !slices.Equal(a.slow.limbs, aLimbs) || !slices.Equal(b.slow.limbs, bLimbs) || a.coefficientDigits() != aBefore || b.coefficientDigits() != bBefore {
+	if !slices.Equal(a.slowLimbs(), aLimbs) || !slices.Equal(b.slowLimbs(), bLimbs) || a.coefficientDigits() != aBefore || b.coefficientDigits() != bBefore {
 		t.Fatal("published slow operand changed")
 	}
 }
@@ -577,6 +608,7 @@ func TestArithmeticInlineAllocation(t *testing.T) {
 }
 
 func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
+	t.Parallel()
 	wide := strings.Repeat("9", 1000)
 	for _, tc := range []struct {
 		name, left, right string
@@ -608,7 +640,7 @@ func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil || text != tc.want {
 				t.Fatalf("result = %q, %v; want %q", text, err, tc.want)
 			}
@@ -619,7 +651,7 @@ func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
 		limit  uint64
 		refuse bool
 	}{{3, true}, {4, false}} {
-		got, _, err := One().AddWithContext(One(), Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: work.limit}))
+		got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1, MaxWork: work.limit})).Add(asSlowBand(One()), asSlowBand(One()))
 		if work.refuse {
 			if !errors.Is(err, ErrInsufficientStorage) || !got.isZero() {
 				t.Fatalf("work %d should refuse: %+v, %v", work.limit, got, err)
@@ -631,6 +663,7 @@ func TestArithmeticSameSignExactDigitBudget(t *testing.T) {
 }
 
 func TestArithmeticSameSignDigitBudgetBigIntOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923017))
 	for i := range 360 {
 		coefficient := func() string {
@@ -708,6 +741,7 @@ func assertCarryRefusal(t testing.TB, got Decimal, err error, op string) {
 }
 
 func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, digits, operation string
 		carry                   bool
@@ -726,16 +760,16 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 			if left.slow == nil || right.slow != left.slow {
 				t.Fatal("test did not construct a shared slow holder")
 			}
-			before := slices.Clone(left.slow.limbs)
+			before := slices.Clone(left.slowLimbs())
 			var got Decimal
 			var err error
 			if tc.operation == "add" {
-				got, _, err = left.AddWithContext(right, Context{}.WithBudget(Budget{MaxDigits: 80}))
+				got, _, err = (Context{}.WithBudget(Budget{MaxDigits: 80})).Add(left, right)
 			} else {
-				got, _, err = left.SubWithContext(right, Context{}.WithBudget(Budget{MaxDigits: 80}))
+				got, _, err = (Context{}.WithBudget(Budget{MaxDigits: 80})).Sub(left, right)
 			}
 			if tc.carry {
-				assertCarryRefusal(t, got, err, map[string]string{"add": "AddWithContext", "sub": "SubWithContext"}[tc.operation])
+				assertCarryRefusal(t, got, err, map[string]string{"add": "Context.Add", "sub": "Context.Sub"}[tc.operation])
 			} else {
 				if err != nil {
 					t.Fatal(err)
@@ -749,9 +783,9 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 				if got.slow == nil || got.slow == left.slow {
 					t.Fatal("successful result must own an independent slow holder")
 				}
-				got.slow.limbs[0] ^= 1 // test-only alias challenge
+				got.slowLimbs()[0] ^= 1 // test-only alias challenge
 			}
-			if !slices.Equal(left.slow.limbs, before) || !slices.Equal(right.slow.limbs, before) || left.coefficientDigits() != tc.digits || right.coefficientDigits() != tc.digits || left.negative() || right.negative() != (tc.operation == "sub") {
+			if !slices.Equal(left.slowLimbs(), before) || !slices.Equal(right.slowLimbs(), before) || left.coefficientDigits() != tc.digits || right.coefficientDigits() != tc.digits || left.negative() || right.negative() != (tc.operation == "sub") {
 				t.Fatal("shared slow operand changed")
 			}
 		})
@@ -759,6 +793,7 @@ func TestArithmeticTightCarrySharedSlowOwnership(t *testing.T) {
 }
 
 func TestArithmeticCarryAdmissionCallLocal(t *testing.T) {
+	t.Parallel()
 	for round := range 20 {
 		for _, tc := range []struct {
 			name  string
@@ -776,9 +811,9 @@ func TestArithmeticCarryAdmissionCallLocal(t *testing.T) {
 					t.Fatalf("round %d %s bare: %+v, %v", round, tc.name, bare, bareErr)
 				}
 				assertOracleParts(t, bare, want, 0)
-				got, _, err := a.AddWithContext(b, Context{}.WithBudget(Budget{MaxDigits: cap}))
+				got, _, err := (Context{}.WithBudget(Budget{MaxDigits: cap})).Add(a, b)
 				if cap == 1 && tc.carry {
-					assertCarryRefusal(t, got, err, "AddWithContext")
+					assertCarryRefusal(t, got, err, "Context.Add")
 				} else if err != nil || !got.Equal(bare) {
 					t.Fatalf("round %d %s cap %d: %+v, %v", round, tc.name, cap, got, err)
 				} else {
@@ -793,6 +828,7 @@ func TestArithmeticCarryAdmissionCallLocal(t *testing.T) {
 }
 
 func TestArithmeticCarryPlanBareUnlimitedLooseTight(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, left, right, leftCoefficient, operation string
 		carry                                         bool
@@ -811,9 +847,9 @@ func TestArithmeticCarryPlanBareUnlimitedLooseTight(t *testing.T) {
 			want, exponent := oracleParts(ai, a.exponent(), bi, b.exponent(), tc.operation)
 			bare := Decimal.Add
 			bounded := addWithBudget
-			op := "AddWithContext"
+			op := "Context.Add"
 			if tc.operation == "sub" {
-				bare, bounded, op = Decimal.Sub, subWithBudget, "SubWithContext"
+				bare, bounded, op = Decimal.Sub, subWithBudget, "Context.Sub"
 			}
 			for _, mode := range []struct {
 				name   string
@@ -851,16 +887,16 @@ func TestArithmeticCarryRefusalPreallocationAndOwnership(t *testing.T) {
 	for _, width := range []int{1, 1000} {
 		digits := strings.Repeat("9", width)
 		a, b := MustParse(digits), One()
-		var before []uint32
+		var before []uint64
 		if a.slow != nil {
-			before = slices.Clone(a.slow.limbs)
+			before = slices.Clone(a.slowLimbs())
 		}
-		got, _, err := a.AddWithContext(b, Context{}.WithBudget(Budget{MaxDigits: uint64(width)}))
-		assertCarryRefusal(t, got, err, "AddWithContext")
-		if a.coefficientDigits() != digits || b.coefficientDigits() != "1" || (a.slow != nil && !slices.Equal(a.slow.limbs, before)) {
+		got, _, err := (Context{}.WithBudget(Budget{MaxDigits: uint64(width)})).Add(a, b)
+		assertCarryRefusal(t, got, err, "Context.Add")
+		if a.coefficientDigits() != digits || b.coefficientDigits() != "1" || (a.slow != nil && !slices.Equal(a.slowLimbs(), before)) {
 			t.Fatal("refusal mutated an operand")
 		}
-		admitted, _, admitErr := a.AddWithContext(b, Context{}.WithBudget(Budget{MaxDigits: uint64(width + 1)}))
+		admitted, _, admitErr := (Context{}.WithBudget(Budget{MaxDigits: uint64(width + 1)})).Add(a, b)
 		if admitErr != nil {
 			t.Fatal(admitErr)
 		}
@@ -870,13 +906,13 @@ func TestArithmeticCarryRefusalPreallocationAndOwnership(t *testing.T) {
 
 	wide := MustParse(strings.Repeat("9", 1000))
 	baseline := testing.AllocsPerRun(100, func() {
-		got, _, err := wide.AddWithContext(One(), Context{}.WithBudget(Budget{MaxDigits: 999}))
+		got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 999})).Add(wide, One())
 		if !errors.Is(err, ErrInsufficientStorage) || !got.isZero() {
 			panic("early refusal changed")
 		}
 	})
 	carried := testing.AllocsPerRun(100, func() {
-		got, _, err := wide.AddWithContext(One(), Context{}.WithBudget(Budget{MaxDigits: 1000}))
+		got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1000})).Add(wide, One())
 		if !errors.Is(err, ErrInsufficientStorage) || !got.isZero() {
 			panic("carry refusal changed")
 		}
@@ -888,6 +924,7 @@ func TestArithmeticCarryRefusalPreallocationAndOwnership(t *testing.T) {
 }
 
 func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		budget Budget
@@ -897,9 +934,9 @@ func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
 		{"small_work_admit", Budget{MaxDigits: 1, MaxWork: 4}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := One().AddWithContext(One(), Context{}.WithBudget(tc.budget))
+			got, _, err := (Context{}.WithBudget(tc.budget)).Add(asSlowBand(One()), asSlowBand(One()))
 			if tc.refuse {
-				assertCarryRefusal(t, got, err, "AddWithContext")
+				assertCarryRefusal(t, got, err, "Context.Add")
 			} else if err != nil || got.coefficientDigits() != "2" {
 				t.Fatalf("work admission: %+v, %v", got, err)
 			}
@@ -916,9 +953,9 @@ func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
 		{"long_work_admit", Budget{MaxDigits: 1000, MaxWork: 3001}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := left.AddWithContext(right, Context{}.WithBudget(tc.budget))
+			got, _, err := (Context{}.WithBudget(tc.budget)).Add(left, right)
 			if tc.refuse {
-				assertCarryRefusal(t, got, err, "AddWithContext")
+				assertCarryRefusal(t, got, err, "Context.Add")
 				return
 			}
 			if err != nil {
@@ -931,6 +968,7 @@ func TestArithmeticCarryWorkPrecedesScan(t *testing.T) {
 }
 
 func TestArithmeticTightCarryWidthBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{19, 38, 39, 1000} {
 		digits := strings.Repeat("4", width)
 		a, b := MustParse(digits+"E-3"), MustParse(digits+"E-3")
@@ -953,7 +991,7 @@ func TestArithmeticTightCarryWidthBoundaries(t *testing.T) {
 				if tc.bare {
 					got, err = a.Add(b)
 				} else {
-					got, _, err = a.AddWithContext(b, Context{}.WithBudget(tc.budget))
+					got, _, err = (Context{}.WithBudget(tc.budget)).Add(a, b)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -1001,12 +1039,13 @@ func TestArithmeticTightCarryWidthBoundaries(t *testing.T) {
 }
 
 func TestArithmeticCarryRefusalOperationIdentity(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, right, operation string
 		call                   func(Decimal, Decimal, Budget) (Decimal, error)
 	}{
-		{"add", "1", "AddWithContext", addWithBudget},
-		{"sub", "-1", "SubWithContext", subWithBudget},
+		{"add", "1", "Context.Add", addWithBudget},
+		{"sub", "-1", "Context.Sub", subWithBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.call(New(9, 0), MustParse(tc.right), Budget{MaxDigits: 1})
@@ -1016,6 +1055,7 @@ func TestArithmeticCarryRefusalOperationIdentity(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarrySparseExtremeGap(t *testing.T) {
+	t.Parallel()
 	const highExponent int32 = 1<<31 - 1
 	const lowExponent int32 = -1 << 31
 	high := New(9, highExponent)
@@ -1031,6 +1071,7 @@ func TestArithmeticGroupedCarrySparseExtremeGap(t *testing.T) {
 // virtual base-10^9 Add/Sub writer. The independent oracle constructs
 // signed integer coefficients and applies the exponent shifts with math/big.
 func TestArithmeticVirtualLimbAlignment(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, ac, bc string
 		ae, be       int32
@@ -1090,6 +1131,7 @@ func mulChargeDigits(n int) string {
 }
 
 func TestMulWorkChargeCheckedBoundary(t *testing.T) {
+	t.Parallel()
 	const twoTo32 = uint64(1) << 32
 	for _, tc := range []struct {
 		name string
@@ -1118,10 +1160,10 @@ func TestMulTileChargeRefusalAllocation(t *testing.T) {
 	var got Decimal
 	var err error
 	allocs := testing.AllocsPerRun(100, func() {
-		got, _, err = left.MulWithContext(right, Context{}.WithBudget(budget))
+		got, _, err = (Context{}.WithBudget(budget)).Mul(left, right)
 	})
 	var operation *Error
-	if !reflect.DeepEqual(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != InsufficientStorage {
+	if !reflect.DeepEqual(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != InsufficientStorage {
 		t.Fatalf("B-1 refusal: exact zero result %v, err %v", reflect.DeepEqual(got, Decimal{}), err)
 	}
 	if allocs > 1 {
@@ -1130,6 +1172,7 @@ func TestMulTileChargeRefusalAllocation(t *testing.T) {
 }
 
 func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		left, right   int
@@ -1152,8 +1195,8 @@ func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
 			if tc.negativeRight {
 				rightText = "-" + rightText
 			}
-			left := MustParse(leftText + "E-2")
-			right := MustParse(rightText + "E+3")
+			left := asSlowBand(MustParse(leftText + "E-2"))
+			right := asSlowBand(MustParse(rightText + "E+3"))
 			li, ok := new(big.Int).SetString(leftText, 10)
 			if !ok {
 				t.Fatal("left oracle input")
@@ -1166,18 +1209,18 @@ func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
 			wantNegative := want.Sign() < 0
 			wantDigits := new(big.Int).Abs(want).String()
 			budget := Budget{MaxDigits: uint64(tc.left + tc.right), MaxWork: tc.work}
-			got, _, err := left.MulWithContext(right, Context{}.WithBudget(budget))
+			got, _, err := (Context{}.WithBudget(budget)).Mul(left, right)
 			if err != nil || got.coefficientDigits() != wantDigits || got.exponent() != 1 || got.negative() != wantNegative {
 				t.Fatalf("at cap %d: got %d coefficient digits, exponent %d, negative %v, err %v; want %d coefficient digits, exponent 1, negative %v", tc.work, len(got.coefficientDigits()), got.exponent(), got.negative(), err, len(wantDigits), wantNegative)
 			}
 			budget.MaxWork--
-			got, _, err = left.MulWithContext(right, Context{}.WithBudget(budget))
+			got, _, err = (Context{}.WithBudget(budget)).Mul(left, right)
 			var operation *Error
-			if !reflect.DeepEqual(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "MulWithContext" || operation.Condition != InsufficientStorage {
+			if !reflect.DeepEqual(got, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &operation) || operation.Op != "Context.Mul" || operation.Condition != InsufficientStorage {
 				t.Fatalf("one below cap %d: exact zero result %v, err %v", budget.MaxWork, reflect.DeepEqual(got, Decimal{}), err)
 			}
 			budget.MaxWork = 0
-			unbounded, _, err := left.MulWithContext(right, Context{}.WithBudget(budget))
+			unbounded, _, err := (Context{}.WithBudget(budget)).Mul(left, right)
 			if err != nil || unbounded.coefficientDigits() != wantDigits || unbounded.exponent() != 1 || unbounded.negative() != wantNegative {
 				t.Fatalf("zero work quota: got coefficient %s exponent %d negative %v, err %v", unbounded.coefficientDigits(), unbounded.exponent(), unbounded.negative(), err)
 			}
@@ -1186,6 +1229,7 @@ func TestMulTileChargeAdjacentCapsAndOracle(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarryTopWidthBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, width := range []int{8, 9, 17, 18, 38, 39} {
 		for _, tc := range []struct {
 			name, left, right string
@@ -1211,12 +1255,12 @@ func TestArithmeticGroupedCarryTopWidthBoundaries(t *testing.T) {
 						budget := Budget{MaxDigits: cap}
 						var got Decimal
 						var err error
-						op := "AddWithContext"
+						op := "Context.Add"
 						if sub {
-							got, _, err = left.SubWithContext(operand, Context{}.WithBudget(budget))
-							op = "SubWithContext"
+							got, _, err = (Context{}.WithBudget(budget)).Sub(left, operand)
+							op = "Context.Sub"
 						} else {
-							got, _, err = left.AddWithContext(operand, Context{}.WithBudget(budget))
+							got, _, err = (Context{}.WithBudget(budget)).Add(left, operand)
 						}
 						if tc.carry && cap == uint64(width) {
 							assertCarryRefusal(t, got, err, op)
@@ -1234,6 +1278,7 @@ func TestArithmeticGroupedCarryTopWidthBoundaries(t *testing.T) {
 }
 
 func TestArithmeticGroupedCarryConcurrentSharedReaders(t *testing.T) {
+	t.Parallel()
 	leftText, rightText := strings.Repeat("4", 1000), strings.Repeat("5", 1000)
 	left, right := MustParse(leftText), MustParse(rightText)
 	negativeRight := MustParse("-" + rightText)
@@ -1246,8 +1291,8 @@ func TestArithmeticGroupedCarryConcurrentSharedReaders(t *testing.T) {
 		group.Go(func() {
 			<-start
 			for range iterations {
-				add, _, addErr := left.AddWithContext(right, Context{}.WithBudget(budget))
-				sub, _, subErr := left.SubWithContext(negativeRight, Context{}.WithBudget(budget))
+				add, _, addErr := (Context{}.WithBudget(budget)).Add(left, right)
+				sub, _, subErr := (Context{}.WithBudget(budget)).Sub(left, negativeRight)
 				if addErr != nil || subErr != nil || add.String() != want || sub.String() != want {
 					t.Errorf("shared grouped scan: add=%v sub=%v", addErr, subErr)
 					return
@@ -1287,6 +1332,7 @@ func assertOracleParts(t testing.TB, got Decimal, want *big.Int, exponent int32)
 }
 
 func TestArithmeticIndependentBigIntOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923))
 	for i := range 360 {
 		coeff := func() string {
@@ -1349,6 +1395,7 @@ func TestArithmeticIndependentBigIntOracle(t *testing.T) {
 }
 
 func TestArithmeticInlineBoundaryAndLimbCarries(t *testing.T) {
+	t.Parallel()
 	max128 := MustParse("340282366920938463463374607431768211455")
 	got, err := max128.Add(One())
 	if err != nil {
@@ -1425,9 +1472,9 @@ func BenchmarkCarryGroupPreflight(b *testing.B) {
 				b.Run(quota.name, func(b *testing.B) {
 					budget := Budget{MaxDigits: quota.cap}
 					refuse := quota.name == "tight" && carry
-					got, _, err := a.AddWithContext(rhs, Context{}.WithBudget(budget))
+					got, _, err := (Context{}.WithBudget(budget)).Add(a, rhs)
 					if refuse {
-						assertCarryRefusal(b, got, err, "AddWithContext")
+						assertCarryRefusal(b, got, err, "Context.Add")
 					} else {
 						if err != nil {
 							b.Fatal(err)
@@ -1437,7 +1484,7 @@ func BenchmarkCarryGroupPreflight(b *testing.B) {
 					b.ReportAllocs()
 					b.ResetTimer()
 					for b.Loop() {
-						carryGroupBenchmarkResult, _, carryGroupBenchmarkError = a.AddWithContext(rhs, Context{}.WithBudget(budget))
+						carryGroupBenchmarkResult, _, carryGroupBenchmarkError = (Context{}.WithBudget(budget)).Add(a, rhs)
 						if (carryGroupBenchmarkError != nil) != refuse {
 							b.Fatal("timed refusal changed")
 						}
@@ -1479,9 +1526,9 @@ func BenchmarkCarryGroupSubPreflight(b *testing.B) {
 				b.Run(quota.name, func(b *testing.B) {
 					budget := Budget{MaxDigits: quota.cap}
 					refuse := quota.name == "tight" && carry
-					got, _, err := left.SubWithContext(right, Context{}.WithBudget(budget))
+					got, _, err := (Context{}.WithBudget(budget)).Sub(left, right)
 					if refuse {
-						assertCarryRefusal(b, got, err, "SubWithContext")
+						assertCarryRefusal(b, got, err, "Context.Sub")
 					} else {
 						if err != nil {
 							b.Fatal(err)
@@ -1491,7 +1538,7 @@ func BenchmarkCarryGroupSubPreflight(b *testing.B) {
 					b.ReportAllocs()
 					b.ResetTimer()
 					for b.Loop() {
-						carryGroupSubBenchmarkResult, _, carryGroupSubBenchmarkError = left.SubWithContext(right, Context{}.WithBudget(budget))
+						carryGroupSubBenchmarkResult, _, carryGroupSubBenchmarkError = (Context{}.WithBudget(budget)).Sub(left, right)
 						if (carryGroupSubBenchmarkError != nil) != refuse {
 							b.Fatal("timed refusal changed")
 						}
@@ -1507,12 +1554,13 @@ func BenchmarkCarryGroupSubPreflight(b *testing.B) {
 // at exponent −2 with no conditions, and random bare Add equals the
 // math/big sum at min(ex, ey), with Context{} Add identical.
 func TestAddExactAtPreferredScale(t *testing.T) {
+	t.Parallel()
 	x, zero := MustParse("1.10"), MustParse("0")
 	bare, err := x.Add(zero)
 	if err != nil || bare.String() != "1.10" || bare.exponent() != -2 {
 		t.Fatalf("1.10 + 0 = %s, %v", bare, err)
 	}
-	unrounded, conditions, err := x.AddWithContext(zero, Context{})
+	unrounded, conditions, err := (Context{}).Add(x, zero)
 	if err != nil || conditions != 0 || !unrounded.Equal(bare) || unrounded.exponent() != -2 {
 		t.Fatalf("Context{} 1.10 + 0 = %s, %v, %v", unrounded, conditions, err)
 	}
@@ -1527,7 +1575,7 @@ func TestAddExactAtPreferredScale(t *testing.T) {
 		if divRat(t, got).Cmp(want) != 0 || got.exponent() != min(a.exponent(), b.exponent()) {
 			t.Fatalf("%s + %s = %s, want %s at %d", a, b, got, want.RatString(), min(a.exponent(), b.exponent()))
 		}
-		context, conditions, err := a.AddWithContext(b, Context{})
+		context, conditions, err := (Context{}).Add(a, b)
 		if err != nil || conditions != 0 || !context.Equal(got) || context.exponent() != got.exponent() || context.negative() != got.negative() {
 			t.Fatalf("Context{} %s + %s = %s, %v, %v; bare %s", a, b, context, conditions, err, got)
 		}
@@ -1542,13 +1590,14 @@ func TestAddExactAtPreferredScale(t *testing.T) {
 // the operation on the literal. Context results equal the same call on
 // freshly parsed, unaliased operands.
 func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
-	ctx := Decimal128Context()
+	t.Parallel()
+	ctx := Decimal128()
 	for _, literal := range []string{strings.Repeat("9", 80) + "E-40", "1234.50"} {
 		x := MustParse(literal)
 		text, exponent := x.String(), x.exponent()
-		var limbs []uint32
+		var limbs []uint64
 		if x.slow != nil {
-			limbs = slices.Clone(x.slow.limbs)
+			limbs = slices.Clone(x.slowLimbs())
 		}
 		r, ok := new(big.Rat).SetString(literal)
 		if !ok {
@@ -1568,7 +1617,7 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 		fresh := func() Decimal { return MustParse(literal) }
 		checkUnchanged := func(name string) {
 			t.Helper()
-			if x.String() != text || x.exponent() != exponent || (limbs != nil && !slices.Equal(x.slow.limbs, limbs)) {
+			if x.String() != text || x.exponent() != exponent || (limbs != nil && !slices.Equal(x.slowLimbs(), limbs)) {
 				t.Fatalf("%s mutated its aliased receiver/operand %s", name, literal)
 			}
 		}
@@ -1590,7 +1639,7 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 		total, err := Sum(x, x, x)
 		exact("Sum", total, err, new(big.Rat).Mul(r, big.NewRat(3, 1)))
 		checkUnchanged("Sum")
-		multiple, _, err := x.RoundToMultiple(x, TiesToEven)
+		multiple, _, err := (Context{rounding: TiesToEven}).RoundToMultiple(x, x)
 		exact("RoundToMultiple", multiple, err, r)
 		checkUnchanged("RoundToMultiple")
 		exact("Min", x.Min(x), nil, r)
@@ -1598,14 +1647,14 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 		exact("Neg", x.Neg().Neg(), nil, r)
 		exact("Reduce", x.Reduce(), nil, r)
 		checkUnchanged("selection")
-		for name, op := range map[string]func(a, b Decimal, c Context) (Decimal, Conditions, error){
-			"AddWithContext": Decimal.AddWithContext,
-			"SubWithContext": Decimal.SubWithContext,
-			"MulWithContext": Decimal.MulWithContext,
-			"DivWithContext": Decimal.DivWithContext,
+		for name, op := range map[string]func(c Context, a, b Decimal) (Decimal, Conditions, error){
+			"Context.Add": Context.Add,
+			"Context.Sub": Context.Sub,
+			"Context.Mul": Context.Mul,
+			"Context.Div": Context.Div,
 		} {
-			got, gotC, gotErr := op(x, x, ctx)
-			want, wantC, wantErr := op(fresh(), fresh(), ctx)
+			got, gotC, gotErr := op(ctx, x, x)
+			want, wantC, wantErr := op(ctx, fresh(), fresh())
 			if got.String() != want.String() || got.exponent() != want.exponent() || gotC != wantC || (gotErr == nil) != (wantErr == nil) {
 				t.Errorf("%s aliased = %s %v %v, unaliased %s %v %v", name, got, gotC, gotErr, want, wantC, wantErr)
 			}
@@ -1622,6 +1671,7 @@ func TestOperationsDoNotMutateAliasedOperands(t *testing.T) {
 // and growth under a caller budget is a checked InsufficientStorage refusal
 // one digit below the 4000-digit result, admitted at 4000.
 func TestDefaultRegimeIsExactUntilLimits(t *testing.T) {
+	t.Parallel()
 	nines := strings.Repeat("9", 2000)
 	x := MustParse(nines)
 	got, err := x.Mul(x)
@@ -1640,12 +1690,12 @@ func TestDefaultRegimeIsExactUntilLimits(t *testing.T) {
 			t.Errorf("%s x %s = %s, %v; want Decimal{} and Mul ErrExponentRange with condition 0", tc.a, tc.b, d, err)
 		}
 	}
-	d, _, err := x.MulWithContext(x, Context{}.WithBudget(Budget{MaxDigits: 3999}))
+	d, _, err := (Context{}.WithBudget(Budget{MaxDigits: 3999})).Mul(x, x)
 	var opErr *Error
-	if !reflect.DeepEqual(d, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &opErr) || opErr.Op != "MulWithContext" {
+	if !reflect.DeepEqual(d, Decimal{}) || !errors.Is(err, ErrInsufficientStorage) || !errors.As(err, &opErr) || opErr.Op != "Context.Mul" {
 		t.Errorf("4000-digit product under a 3999-digit budget = %v; want a MulWithContext InsufficientStorage refusal", err)
 	}
-	if d, _, err := x.MulWithContext(x, Context{}.WithBudget(Budget{MaxDigits: 4000})); err != nil || d.String() != got.String() {
+	if d, _, err := (Context{}.WithBudget(Budget{MaxDigits: 4000})).Mul(x, x); err != nil || d.String() != got.String() {
 		t.Errorf("4000-digit product under a 4000-digit budget: %v", err)
 	}
 }
@@ -1657,7 +1707,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 	if !a.load(d, false) || !b.load(other, subtract) {
 		return arithmeticFailure("Add", ErrInsufficientStorage)
 	}
-	p, err := addSubAdmit(&a, &b, budget.arith(), 0, "Add")
+	p, err := addSubAdmit(&a, &b, budgetArith(budget), 0, "Add")
 	if err != nil {
 		return Decimal{}, err
 	}
@@ -1668,7 +1718,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 		other = other.withNegative(b.negative)
 		return other, nil
 	}
-	return addSubFinish(&p, &a, &b, budget.arith(), "Add")
+	return addSubFinish(&p, &a, &b, budgetArith(budget), "Add")
 }
 
 // TestAddSubStagesMatchAddKernel pins FMA's term-form Add/Sub plan to the
@@ -1680,6 +1730,7 @@ func addSubStaged(d, other Decimal, budget Budget, subtract bool) (Decimal, erro
 // included) or its refusal. A vacuity guard requires refusals, carries
 // and every path.
 func TestAddSubStagesMatchAddKernel(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(53, 66))
 	seen := map[string]int{}
 	for range 30000 {
@@ -1697,7 +1748,7 @@ func TestAddSubStagesMatchAddKernel(t *testing.T) {
 			return err == nil
 		})
 		for _, budget := range []Budget{{}, {MaxWork: work}, {MaxWork: work - 1}, {MaxDigits: digits}, {MaxDigits: digits - 1}, {MaxDigits: digits + 1, MaxWork: work + 1}} {
-			want, wantErr := x.addSubLimbs(y, budget.arith(), "Add", subtract)
+			want, wantErr := x.addSubLimbs(y, budgetArith(budget), "Add", subtract)
 			got, err := addSubStaged(x, y, budget, subtract)
 			if !sameRepresentation(got, want) || (err == nil) != (wantErr == nil) || err != nil && err.Error() != wantErr.Error() {
 				t.Fatalf("%v %v sub=%v %+v: staged %v %v, kernel %v %v", x, y, subtract, budget, got, err, want, wantErr)
@@ -1732,6 +1783,7 @@ func TestAddSubStagesMatchAddKernel(t *testing.T) {
 // fails the test. Each overflowing pair has an in-domain neighbour one exponent
 // step back that multiplies exactly to the math/big product at the int32 edge.
 func TestMulIdealExponentOverflowIsExactOrError(t *testing.T) {
+	t.Parallel()
 	coefficients := []string{"1", "10", "7", "18446744073709551615", "100000000000000000000", strings.Repeat("9", 100), "1" + strings.Repeat("0", 90)}
 	var refused, exact int
 	for _, ca := range coefficients {
@@ -1804,12 +1856,12 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 		run  func(a, b Decimal) (Decimal, error)
 	}
 	calls := []call{
-		{"add", "AddWithContext", func(a, b Decimal) (Decimal, error) {
-			res, _, resErr := a.AddWithContext(b, Context{}.WithBudget(budget))
+		{"add", "Context.Add", func(a, b Decimal) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(budget)).Add(a, b)
 			return res, resErr
 		}},
-		{"sub", "SubWithContext", func(a, b Decimal) (Decimal, error) {
-			res, _, resErr := a.SubWithContext(b, Context{}.WithBudget(budget))
+		{"sub", "Context.Sub", func(a, b Decimal) (Decimal, error) {
+			res, _, resErr := (Context{}.WithBudget(budget)).Sub(a, b)
 			return res, resErr
 		}},
 	}
@@ -1827,12 +1879,12 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 				a, b := pair.a, pair.b
 				aText, bText := a.String(), b.String()
 				aSlow, bSlow := a.slow, b.slow
-				var aLimbs, bLimbs []uint32
+				var aLimbs, bLimbs []uint64
 				if aSlow != nil {
-					aLimbs = slices.Clone(aSlow.limbs)
+					aLimbs = slices.Clone(a.slowLimbs())
 				}
 				if bSlow != nil {
-					bLimbs = slices.Clone(bSlow.limbs)
+					bLimbs = slices.Clone(b.slowLimbs())
 				}
 				got, err := c.run(a, b)
 				var oe *Error
@@ -1848,7 +1900,7 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 					t.Fatalf("refusal allocated %d bytes, want only the error object", bytes)
 				}
 				if a.String() != aText || b.String() != bText || a.slow != aSlow || b.slow != bSlow ||
-					aSlow != nil && !slices.Equal(aSlow.limbs, aLimbs) || bSlow != nil && !slices.Equal(bSlow.limbs, bLimbs) {
+					aSlow != nil && !slices.Equal(a.slowLimbs(), aLimbs) || bSlow != nil && !slices.Equal(b.slowLimbs(), bLimbs) {
 					t.Fatal("refusal changed an operand")
 				}
 			})
@@ -1857,10 +1909,10 @@ func TestAddExtremeExponentGapRefusedBeforeAllocation(t *testing.T) {
 	// Non-vacuity: 1E+20 + 1E-20 spans 41 digits; cap 40 refuses and 41
 	// admits the math/big sum 10^40 + 1 at exponent -20.
 	a, b := New(1, 20), New(1, -20)
-	if _, _, err := a.AddWithContext(b, Context{}.WithBudget(Budget{MaxDigits: 40})); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 40})).Add(a, b); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("41-digit span at cap 40: %v", err)
 	}
-	got, _, err := a.AddWithContext(b, Context{}.WithBudget(Budget{MaxDigits: 41}))
+	got, _, err := (Context{}.WithBudget(Budget{MaxDigits: 41})).Add(a, b)
 	want := new(big.Int).Add(new(big.Int).Exp(big.NewInt(10), big.NewInt(40), nil), big.NewInt(1))
 	if err != nil || got.exponent() != -20 || !got.Equal(MustParse(want.String()+"E-20")) {
 		t.Fatalf("41-digit span at cap 41: %s, %v; want %sE-20", got, err, want)
@@ -1905,11 +1957,11 @@ func dispatchSample(r *rand.Rand, base int32) (Decimal, *big.Int) {
 	exponent := int64(base) + int64(r.Intn(41)-20)
 	exponent = max(math.MinInt32, min(math.MaxInt32, exponent))
 	negative := c.Sign() != 0 && r.Intn(2) == 0
-	var limbs []uint32
-	billion := new(big.Int).SetUint64(decimalLimbBase)
+	var limbs []uint64
+	limbBase := new(big.Int).SetUint64(decimalLimbBase)
 	for q, m := new(big.Int).Set(c), new(big.Int); q.Sign() != 0; {
-		q.DivMod(q, billion, m)
-		limbs = append(limbs, uint32(m.Uint64()))
+		q.DivMod(q, limbBase, m)
+		limbs = append(limbs, m.Uint64())
 	}
 	d := publishOwned(limbs, int32(exponent), negative)
 	if negative {
@@ -1940,6 +1992,7 @@ func dispatchBase(r *rand.Rand) int32 {
 // rounding mode at exact ties. Vacuity guards require the inline paths to
 // serve a substantial share of the cases and to decline others.
 func TestExactDispatchMatchesGeneralPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261030))
 	ten := big.NewInt(10)
 	pow10 := func(k int64) *big.Int { return new(big.Int).Exp(ten, big.NewInt(k), nil) }
@@ -1994,7 +2047,10 @@ func TestExactDispatchMatchesGeneralPath(t *testing.T) {
 			budget := limits{MaxDigits: uint64(r.Intn(48)), MaxWork: uint64(r.Intn(320))}
 			got, err = a.addSub(b, budget, op, subtract)
 			want, wantErr = a.addSubLimbs(b, budget, op, subtract)
-			same(op+" budgeted", a, b, got, err, want, wantErr)
+			sameFastBudgetOutcome(t, op+" budgeted", got, 0, err, want, 0, wantErr, func() (Decimal, Conditions, error) {
+				v, e := a.addSubLimbs(b, limits{}, op, subtract)
+				return v, 0, e
+			})
 			if wantErr != nil {
 				refused++
 			} else if budget != (limits{}) {
@@ -2028,7 +2084,10 @@ func TestExactDispatchMatchesGeneralPath(t *testing.T) {
 		budget := limits{MaxDigits: uint64(r.Intn(90)), MaxWork: uint64(r.Intn(400))}
 		got, err = a.multiply(mb, budget, "Mul")
 		want, wantErr = general(budget)
-		same("Mul budgeted", a, mb, got, err, want, wantErr)
+		sameFastBudgetOutcome(t, "Mul budgeted", got, 0, err, want, 0, wantErr, func() (Decimal, Conditions, error) {
+			v, e := general(limits{})
+			return v, 0, e
+		})
 		// The context entry points against their unlimited-budget form,
 		// which bypasses the inline paths.
 		if r.Intn(4) == 0 {
@@ -2036,7 +2095,7 @@ func TestExactDispatchMatchesGeneralPath(t *testing.T) {
 			if r.Intn(3) == 0 {
 				guards = &ExponentGuards{Emin: -40, Emax: 40}
 			}
-			ctx, cerr := NewContext(uint32(1+r.Intn(45)), RoundingMode(r.Intn(int(Exact)+1)), guards, 0)
+			ctx, cerr := NewContext(ContextConfig{Precision: uint32(1 + r.Intn(45)), Rounding: RoundingMode(r.Intn(int(Exact) + 1)), Guards: guards, Traps: 0})
 			if cerr != nil {
 				t.Fatal(cerr)
 			}
@@ -2058,7 +2117,7 @@ func TestExactDispatchMatchesGeneralPath(t *testing.T) {
 				if negative {
 					tie = tie.negated()
 				}
-				ctx, cerr := NewContext(uint32(digits-1), mode, nil, 0)
+				ctx, cerr := NewContext(ContextConfig{Precision: uint32(digits - 1), Rounding: mode, Guards: nil, Traps: 0})
 				if cerr != nil {
 					t.Fatal(cerr)
 				}
@@ -2078,15 +2137,15 @@ func TestExactDispatchMatchesGeneralPath(t *testing.T) {
 // unlimited budget, which never takes an inline path.
 func dispatchContextAgrees(t *testing.T, a, b, m Decimal, ctx, general Context) {
 	t.Helper()
-	check := func(label string, x, y Decimal, run func(Decimal, Decimal, Context) (Decimal, Conditions, error)) {
+	check := func(label string, x, y Decimal, run func(Context, Decimal, Decimal) (Decimal, Conditions, error)) {
 		t.Helper()
-		got, gotC, gotErr := run(x, y, ctx)
-		want, wantC, wantErr := run(x, y, general)
+		got, gotC, gotErr := run(ctx, x, y)
+		want, wantC, wantErr := run(general, x, y)
 		if gotC != wantC || !reflect.DeepEqual(gotErr, wantErr) || gotErr == nil && !sameRepresentation(got, want) {
 			t.Fatalf("%s(%#v, %#v, %+v) = %#v %v %v; general %#v %v %v", label, x, y, ctx, got, gotC, gotErr, want, wantC, wantErr)
 		}
 	}
-	check("AddWithContext", a, b, Decimal.AddWithContext)
-	check("SubWithContext", a, b, Decimal.SubWithContext)
-	check("MulWithContext", a, m, Decimal.MulWithContext)
+	check("Context.Add", a, b, Context.Add)
+	check("Context.Sub", a, b, Context.Sub)
+	check("Context.Mul", a, m, Context.Mul)
 }

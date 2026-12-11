@@ -77,7 +77,7 @@ func unmarshalDigitsCheck(d decimal.Decimal, want *big.Int, exponent int32) erro
 	if d.CoefficientDigits() != uint64(digits) || d.Exponent() != exponent {
 		return fmt.Errorf("parsed %d digits at exponent %d, want %d at %d", d.CoefficientDigits(), d.Exponent(), digits, exponent)
 	}
-	observed, err := d.Text(0)
+	observed, err := d.Text()
 	if err != nil {
 		return err
 	}

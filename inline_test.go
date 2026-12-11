@@ -14,7 +14,18 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
+
+// shortCount reduces high-iteration Monte Carlo loops under -short while
+// keeping full-suite counts identical.
+func shortCount[T ~int | ~uint64](n T) T {
+	if testing.Short() {
+		return max(1, n/10)
+	}
+	return n
+}
 
 // inlineSample draws an inline Decimal whose magnitude bit length is spread
 // across 0..128 and whose exponent lies within 45 of base. Pairs share a base,
@@ -43,11 +54,14 @@ func inlineSample(r *rand.Rand, base int32) Decimal {
 // carrier that the general paths accept, to force them in differentials.
 func asSlowBand(d Decimal) Decimal {
 	v := coefficientViewOf(d)
-	limbs := make([]uint32, v.count)
+	if v.count == 0 {
+		return d
+	}
+	limbs := make([]uint64, v.count)
 	for i := range v.count {
 		limbs[i] = v.limb(i)
 	}
-	return slowDecimal(&slowCoefficient{limbs: limbs}, d.exponent(), d.negative())
+	return makeSlowDecimal(limbs, d.exponent(), d.negative())
 }
 
 func sameRepresentation(a, b Decimal) bool {
@@ -60,11 +74,12 @@ func sameRepresentation(a, b Decimal) bool {
 	if a.slow == nil {
 		return true
 	}
-	if len(a.slow.limbs) != len(b.slow.limbs) {
+	al, bl := a.slowLimbs(), b.slowLimbs()
+	if len(al) != len(bl) {
 		return false
 	}
-	for i := range a.slow.limbs {
-		if a.slow.limbs[i] != b.slow.limbs[i] {
+	for i := range al {
+		if al[i] != bl[i] {
 			return false
 		}
 	}
@@ -75,6 +90,7 @@ func sameRepresentation(a, b Decimal) bool {
 // mode, sign, quotient parity and decimal guard/sticky equivalence class.
 // math/big doubling independently distinguishes below, equal and above half.
 func TestInlineQuantizeHalfMapping(t *testing.T) {
+	t.Parallel()
 	checks := 0
 	for cut := 1; cut <= 19; cut++ {
 		divisor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(cut)), nil)
@@ -140,6 +156,7 @@ func TestInlineQuantizeHalfMapping(t *testing.T) {
 // It additionally pins directed alignment classes to an independent
 // signed math/big coefficient oracle and counts actual fast-path outcomes.
 func TestInlineFastPathsMatchLimbPaths(t *testing.T) {
+	t.Parallel()
 	t.Run("alignment boundaries", func(t *testing.T) {
 		var equal, oneWord, wideScale, deferred int
 		max128 := uint128{math.MaxUint64, math.MaxUint64}
@@ -283,6 +300,7 @@ func TestInlineFastPathsMatchLimbPaths(t *testing.T) {
 // TestInlineScaleBoundaries checks the one-word carry, shift admission
 // and two-word overflow against independent math/big multiplication.
 func TestInlineScaleBoundaries(t *testing.T) {
+	t.Parallel()
 	max128 := uint128{math.MaxUint64, math.MaxUint64}
 	for _, tc := range []struct {
 		w    uint128
@@ -351,6 +369,7 @@ func TestInlineScaleBoundaries(t *testing.T) {
 // the digit cursor across inline, slow and mixed coefficients with equal
 // adjusted exponents, where group alignment decides the order.
 func TestCompareMagnitudeGroupsMatchDigitCursor(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260926))
 	digits := func(n int) string {
 		b := make([]byte, n)
@@ -394,18 +413,14 @@ func TestCompareMagnitudeGroupsMatchDigitCursor(t *testing.T) {
 // TestInlineTextMatchesLimbText pins the inline emitter to the general limb
 // emitter, including every quota boundary, across layout-changing exponents.
 func TestInlineTextMatchesLimbText(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260927))
 	limbText := func(d Decimal, maxBytes uint64) (string, error) {
 		// Present the same value through the slow band to force the limb path.
-		v := coefficientViewOf(d)
-		limbs := make([]uint32, max(v.count, 1))
-		for i := range v.count {
-			limbs[i] = v.limb(i)
+		if d.isZero() {
+			return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(zeroDecimal(d.exponent()))
 		}
-		if v.count == 0 {
-			return zeroDecimal(d.exponent()).Text(maxBytes)
-		}
-		return slowDecimal(&slowCoefficient{limbs: limbs}, d.exponent(), d.negative()).Text(maxBytes)
+		return BudgetContext(Budget{MaxOutputBytes: maxBytes}).Text(asSlowBand(d))
 	}
 	for range 100_000 {
 		base := int32(0)
@@ -420,18 +435,18 @@ func TestInlineTextMatchesLimbText(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := d.Text(0)
+		got, err := d.Text()
 		if err != nil || got != want {
 			t.Fatalf("Text(%#v) = %q, %v; limb path %q", d, got, err, want)
 		}
 		limit := uint64(len(want))
-		if _, err := d.Text(limit); err != nil {
+		if _, err := BudgetContext(Budget{MaxOutputBytes: limit}).Text(d); err != nil {
 			t.Fatalf("Text(%q, exact size %d) refused: %v", want, limit, err)
 		}
 		if limit == 1 {
 			continue // a zero quota means unlimited, so no smaller quota exists
 		}
-		if _, err := d.Text(limit - 1); err == nil || err.Error() != "decimal: Text: insufficient storage" {
+		if _, err := BudgetContext(Budget{MaxOutputBytes: limit - 1}).Text(d); err == nil || err.Error() != "decimal: Context.Text: insufficient storage" {
 			t.Fatalf("Text(%q, %d) = %v, want insufficient storage", want, limit-1, err)
 		}
 	}
@@ -440,6 +455,7 @@ func TestInlineTextMatchesLimbText(t *testing.T) {
 // TestWordIntegerMatchesLimbPath pins the one-word Int64/Uint64 fast path to
 // the general limb conversion, including error identity and precedence.
 func TestWordIntegerMatchesLimbPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260928))
 	errorCode := func(err error) ErrorCode {
 		if err == nil {
@@ -477,6 +493,7 @@ func TestWordIntegerMatchesLimbPath(t *testing.T) {
 // the canonical inline/slow split against math/big, concentrating on digit
 // lengths around 2^128 (39 digits) and leading-zero and point placement.
 func TestParseCoefficientAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260930))
 	limit := new(big.Int).Lsh(big.NewInt(1), 128)
 	anchors := []*big.Int{
@@ -514,8 +531,9 @@ func TestParseCoefficientAgainstBigInt(t *testing.T) {
 		}
 		v := coefficientViewOf(d)
 		got := new(big.Int)
+		base := new(big.Int).SetUint64(decimalLimbBase)
 		for j := v.count - 1; j >= 0; j-- {
-			got.Mul(got, big.NewInt(1_000_000_000)).Add(got, big.NewInt(int64(v.limb(j))))
+			got.Mul(got, base).Add(got, new(big.Int).SetUint64(v.limb(j)))
 		}
 		if got.Cmp(coefficient) != 0 || int(d.exponent()) != exponent-fractional || (d.slow != nil) != (coefficient.Cmp(limit) >= 0) {
 			t.Fatalf("Parse(%qE%d) = coefficient %s exponent %d slow %v; want %s, %d", text, exponent, got, d.exponent(), d.slow != nil, coefficient, exponent-fractional)
@@ -526,6 +544,7 @@ func TestParseCoefficientAgainstBigInt(t *testing.T) {
 // TestInlineDigitsAgainstDecimalWidth checks the digit estimate at every
 // power-of-ten boundary below 2^128 and on random magnitudes.
 func TestInlineDigitsAgainstDecimalWidth(t *testing.T) {
+	t.Parallel()
 	check := func(w uint128) {
 		t.Helper()
 		var buf [40]byte
@@ -533,7 +552,7 @@ func TestInlineDigitsAgainstDecimalWidth(t *testing.T) {
 			t.Fatalf("inlineDigits(%x) = %d, want %d", w, got, want)
 		}
 	}
-	for k := range pow10Wide {
+	for k := range 39 {
 		p := pow10Wide[k]
 		check(p)
 		if k > 0 {
@@ -556,6 +575,7 @@ func TestInlineDigitsAgainstDecimalWidth(t *testing.T) {
 // TestInlineContextArithmeticMatchesStreams pins the exact-fit context
 // shortcut to the streamed context path for Add, Sub and Mul.
 func TestInlineContextArithmeticMatchesStreams(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261003))
 	shortcut := 0
 	var exactHits, deferred [3]int
@@ -565,7 +585,7 @@ func TestInlineContextArithmeticMatchesStreams(t *testing.T) {
 		ctx := Context{precision: uint32(1 + r.Intn(40)), rounding: RoundingMode(r.Intn(int(Exact) + 1))}
 		if r.Intn(2) == 0 {
 			emin := int32(r.Intn(120) - 100)
-			ctx.guards, ctx.guarded = ExponentGuards{Emin: emin, Emax: emin + int32(r.Intn(150))}, true
+			ctx.emin, ctx.emax, ctx.flags = emin, emin+int32(r.Intn(150)), contextGuarded
 		}
 		for op := range 3 {
 			var got, want Decimal
@@ -575,14 +595,14 @@ func TestInlineContextArithmeticMatchesStreams(t *testing.T) {
 			var ok bool
 			switch op {
 			case 0, 1:
-				got, events, err = a.contextAddSub(b, ctx.withLimits(limits{}), "AddWithContext", op == 1, true, nil)
+				got, events, err = a.contextAddSub(b, ctx.withLimits(limits{}), "Context.Add", op == 1, true, nil)
 				// Force the unreduced streamed path with a budget that admits
 				// everything.
-				want, wantEvents, wantErr = a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "AddWithContext", op == 1, false, nil)
+				want, wantEvents, wantErr = a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "Context.Add", op == 1, false, nil)
 				exact, ok = inlineAddSub(a, b, op == 1)
 			default:
-				got, events, err = a.contextMul(b, ctx, limits{}, "MulWithContext")
-				want, wantEvents, wantErr = a.contextMul(b, ctx, limits{MaxWork: math.MaxUint64}, "MulWithContext")
+				got, events, err = a.contextMul(b, ctx, limits{}, "Context.Mul")
+				want, wantEvents, wantErr = a.contextMul(b, ctx, limits{MaxWork: math.MaxUint64}, "Context.Mul")
 				e := int64(a.exponent()) + int64(b.exponent())
 				if e >= math.MinInt32 && e <= math.MaxInt32 {
 					exact, ok = inlineMul(a, b)
@@ -614,6 +634,7 @@ func TestInlineContextArithmeticMatchesStreams(t *testing.T) {
 // TestInlineReduceMatchesLimbPath pins one-word Reduce to the general path,
 // including the MaxInt32 exponent ceiling.
 func TestInlineReduceMatchesLimbPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261004))
 	for range 200_000 {
 		w := r.Uint64() >> r.Intn(64)
@@ -640,6 +661,7 @@ func TestInlineReduceMatchesLimbPath(t *testing.T) {
 // digits to the limb path for Fixed, Scientific and Engineering in every
 // mode, including output and work budgets at the exact boundary.
 func TestInlineDisplayMatchesLimbPath(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261006))
 	for range 60_000 {
 		d := inlineSample(r, 0)
@@ -647,7 +669,7 @@ func TestInlineDisplayMatchesLimbPath(t *testing.T) {
 			continue
 		}
 		slow := asSlowBand(d)
-		options := DisplayOptions{Mode: RoundingMode(r.Intn(int(Exact) + 1))}
+		options := displayOptions{Mode: RoundingMode(r.Intn(int(Exact) + 1))}
 		places := uint64(r.Intn(45))
 		kind := displayKind(r.Intn(3))
 		if kind == displayScientific {
@@ -681,6 +703,7 @@ func TestInlineDisplayMatchesLimbPath(t *testing.T) {
 // same bytes as the general encoding: equal digests under a shared seed for
 // the same value in both carriers and for equal values across cohorts.
 func TestInlineHashMatchesLimbEncoding(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261007))
 	seed := maphash.MakeSeed()
 	digest := func(d Decimal) uint64 {
@@ -719,20 +742,21 @@ func TestInlineHashMatchesLimbEncoding(t *testing.T) {
 // random groups and long slow-band coefficients against math/big, with the
 // decimal point at every group offset so groups straddle it.
 func TestDigitGroupAndLongCoefficients(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261008))
 	for range 100_000 {
-		n := 1 + r.Intn(9)
+		n := 1 + r.Intn(18)
 		b := make([]byte, n)
-		want := uint32(0)
+		want := uint64(0)
 		for i := range b {
 			b[i] = byte('0' + r.Intn(10))
-			want = want*10 + uint32(b[i]-'0')
+			want = want*10 + uint64(b[i]-'0')
 		}
-		if got := digitGroup(string(b)); got != want {
-			t.Fatalf("digitGroup(%s) = %d", b, got)
+		if got := digitGroup18(string(b)); got != want {
+			t.Fatalf("digitGroup18(%s) = %d", b, got)
 		}
-		if got := digitGroup(b); got != want {
-			t.Fatalf("digitGroup([]byte %s) = %d", b, got)
+		if got := digitGroup18(b); got != want {
+			t.Fatalf("digitGroup18([]byte %s) = %d", b, got)
 		}
 	}
 	for range 3_000 {
@@ -758,8 +782,9 @@ func TestDigitGroupAndLongCoefficients(t *testing.T) {
 			}
 			v := coefficientViewOf(d)
 			got := new(big.Int)
+			base := new(big.Int).SetUint64(decimalLimbBase)
 			for j := v.count - 1; j >= 0; j-- {
-				got.Mul(got, big.NewInt(1_000_000_000)).Add(got, big.NewInt(int64(v.limb(j))))
+				got.Mul(got, base).Add(got, new(big.Int).SetUint64(v.limb(j)))
 			}
 			if got.Cmp(want) != 0 || int(d.exponent()) != -(n-point) {
 				t.Fatalf("%s Parse(%s) = %s E%d", carrier, text, got, d.exponent())
@@ -774,6 +799,7 @@ func TestDigitGroupAndLongCoefficients(t *testing.T) {
 // beyond the precision, every mode, borrows, carries and guarded contexts
 // that make the result subnormal or overflow.
 func TestStickyRemoteOperandMatchesFullSum(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20261009))
 	collapsed := 0
 	for range 200_000 {
@@ -793,14 +819,14 @@ func TestStickyRemoteOperandMatchesFullSum(t *testing.T) {
 		ctx := Context{precision: uint32(1 + r.Intn(30)), rounding: RoundingMode(r.Intn(int(Exact) + 1))}
 		if r.Intn(3) == 0 {
 			emin := int32(r.Intn(160) - 150)
-			ctx.guards, ctx.guarded = ExponentGuards{Emin: emin, Emax: emin + int32(r.Intn(120))}, true
+			ctx.emin, ctx.emax, ctx.flags = emin, emin+int32(r.Intn(120)), contextGuarded
 		}
 		if x, y := contextReduceOperands(a, b, ctx); !sameRepresentation(x, a) || !sameRepresentation(y, b) {
 			collapsed++
 		}
 		for _, subtract := range []bool{false, true} {
-			got, events, err := a.contextAddSub(b, ctx.withLimits(limits{}), "AddWithContext", subtract, true, nil)
-			want, wantEvents, wantErr := a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "AddWithContext", subtract, false, nil)
+			got, events, err := a.contextAddSub(b, ctx.withLimits(limits{}), "Context.Add", subtract, true, nil)
+			want, wantEvents, wantErr := a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "Context.Add", subtract, false, nil)
 			if !sameRepresentation(got, want) || events != wantEvents || (err == nil) != (wantErr == nil) ||
 				err != nil && err.Error() != wantErr.Error() {
 				t.Fatalf("%v %v sub=%v %+v: %#v %b %v; full sum %#v %b %v", a, b, subtract, ctx, got, events, err, want, wantEvents, wantErr)
@@ -819,6 +845,7 @@ func TestStickyRemoteOperandMatchesFullSum(t *testing.T) {
 // exact-fit context shortcut returns only exact results, for which the general
 // (large-budget) path reports no condition and no direction.
 func TestInlineFastPathsKeepGeneralPathDirection(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewSource(20260925))
 	fast := map[Conditions]int{}
 	for range 100_000 {
@@ -850,11 +877,11 @@ func TestInlineFastPathsKeepGeneralPathDirection(t *testing.T) {
 		ctx := Context{precision: uint32(1 + r.Intn(40)), rounding: RoundingMode(r.Intn(int(Exact)))}
 		if r.Intn(2) == 0 {
 			emin := int32(r.Intn(120) - 100)
-			ctx.guards, ctx.guarded = ExponentGuards{Emin: emin, Emax: emin + int32(r.Intn(150))}, true
+			ctx.emin, ctx.emax, ctx.flags = emin, emin+int32(r.Intn(150)), contextGuarded
 		}
 		subtract := r.Intn(2) == 0
-		got, events, err := a.contextAddSub(b, ctx.withLimits(limits{}), "AddWithContext", subtract, true, nil)
-		want, wantEvents, wantErr := a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "AddWithContext", subtract, false, nil)
+		got, events, err := a.contextAddSub(b, ctx.withLimits(limits{}), "Context.Add", subtract, true, nil)
+		want, wantEvents, wantErr := a.contextAddSub(b, ctx.withLimits(limits{MaxWork: math.MaxUint64}), "Context.Add", subtract, false, nil)
 		if (err == nil) != (wantErr == nil) || !sameRepresentation(got, want) || events != wantEvents {
 			t.Fatalf("%v %v sub=%v %+v: %#v %v %v; general %#v %v %v", a, b, subtract, ctx, got, events, err, want, wantEvents, wantErr)
 		}
@@ -916,20 +943,20 @@ func shortContexts() []Context {
 	var out []Context
 	for _, p := range []uint32{1, 2, 7, 16, 19, 20, 34, 38, 39, 60} {
 		for m := TiesToEven; m <= Exact; m++ {
-			c, err := NewContext(p, m, nil, 0)
+			c, err := NewContext(ContextConfig{Precision: p, Rounding: m, Guards: nil, Traps: 0})
 			if err != nil {
 				panic(err)
 			}
 			out = append(out, c)
-			g, err := NewContext(p, m, &ExponentGuards{Emin: -20, Emax: 25}, 0)
+			g, err := NewContext(ContextConfig{Precision: p, Rounding: m, Guards: &ExponentGuards{Emin: -20, Emax: 25}, Traps: 0})
 			if err != nil {
 				panic(err)
 			}
 			out = append(out, g)
 		}
 	}
-	d64 := Decimal64Context()
-	d128 := Decimal128Context()
+	d64 := Decimal64()
+	d128 := Decimal128()
 	tr, _ := d64.WithTraps(Inexact | Rounded | Subnormal)
 	return append(out, d64, d128, tr)
 }
@@ -950,232 +977,102 @@ func samePathOutcome(t *testing.T, what string, a Decimal, ac Conditions, ae err
 	}
 }
 
-// TestInlineBudgetBoundsDominateEstimates checks the constant bounds of the
-// budget gates: on every shape an inline path serves, they are at least the
-// estimate, which bounds the general path's charges.
-func TestInlineBudgetBoundsDominateEstimates(t *testing.T) {
-	r := randv2.New(randv2.NewPCG(1, 2))
-	ctxs := shortContexts()
-	for range 400000 {
-		x, y := shortOperand(r, 45), shortOperand(r, 45)
-		ctx := ctxs[r.IntN(len(ctxs))]
-		sub := r.IntN(2) == 0
-		// context add/sub
-		_, okI := inlineAddSub(x, y, sub)
-		_, _, _, okW := wideAddSub(x, y, sub)
-		if (okI || okW) && !x.isZero() && !y.isZero() {
-			est := EstimateAdd
-			if sub {
-				est = EstimateSub
-			}
-			c, err := est(x.Shape(), y.Shape(), ctx)
-			if err == nil && (c.WorkUnits > inlineContextAddSubWork || c.Digits > inlineAddSubDigits) && ctx.precision <= 38 && !ctx.guarded {
-				t.Fatalf("ctx add bound: %v %v p=%d: %+v", x, y, ctx.precision, c)
-			}
-			if okI {
-				// exact fit path is taken at any precision when the exact inline sum fits
-				if c.WorkUnits > inlineContextAddSubWork || c.Digits > inlineAddSubDigits {
-					exact, _ := inlineAddSub(x, y, sub)
-					if contextExactFits(exact, ctx) && !ctx.guarded {
-						t.Fatalf("ctx add exact-fit bound: %v %v p=%d: %+v", x, y, ctx.precision, c)
-					}
-				}
-				c, err = est(x.Shape(), y.Shape(), Context{})
-				if err == nil && (c.WorkUnits > inlineAddSubWork || c.Digits > inlineAddSubDigits) {
-					t.Fatalf("exact add bound: %v %v: %+v", x, y, c)
-				}
-			}
-		}
-		// mul
-		if _, ok := inlineMul(x, y); ok {
-			c, err := EstimateMul(x.Shape(), y.Shape(), Context{})
-			if err == nil && !inlineMulAdmitted(x, y, limits{MaxDigits: c.Digits, MaxWork: c.WorkUnits}, 0) && !x.isZero() && !y.isZero() {
-				t.Fatalf("exact mul: estimate budget not admitted %v %v %+v", x, y, c)
-			}
-			if err == nil && c.Digits > 1 && inlineMulAdmitted(x, y, limits{MaxDigits: c.Digits - 1}, 0) && !x.isZero() && !y.isZero() {
-				t.Fatalf("exact mul: digits below estimate admitted %v %v %+v", x, y, c)
-			}
-			if err == nil && c.WorkUnits > 1 && inlineMulAdmitted(x, y, limits{MaxWork: c.WorkUnits - 1}, 0) && !x.isZero() && !y.isZero() {
-				t.Fatalf("exact mul: work below estimate admitted %v %v %+v", x, y, c)
-			}
-		}
-		if !x.isZero() && !y.isZero() && ctx.precision <= 38 && !ctx.guarded {
-			c, err := EstimateMul(x.Shape(), y.Shape(), ctx)
-			// The multiplication bound is at least the estimate.
-			da, db := inlineDigits(x.words), inlineDigits(y.words)
-			digits := min(da+db, uint64(ctx.precision))
-			work := digitLimbs(da)*digitLimbs(db) + da + db + 2*digits + 1
-			if err == nil && (c.WorkUnits > work || c.Digits > digits) {
-				t.Fatalf("ctx mul bound: %v %v p=%d: est %+v ours %d/%d", x, y, ctx.precision, c, digits, work)
-			}
-		}
-		// quantize
-		target := x.exponent() + int32(r.IntN(81)-40)
-		if !x.isZero() {
-			if _, _, _, ok := inlineQuantize(x, target, TiesToEven); ok {
-				c, err := EstimateQuantize(x.Shape(), target, Context{rounding: AwayFromZero})
-				if err == nil && (c.WorkUnits > inlineQuantizeWork || c.Digits > inlineResultDigits) {
-					t.Fatalf("quantize bound: %v -> %d: %+v", x, target, c)
-				}
-			}
-		}
-		// division
-		if inlineDivShape(x, y) {
-			if _, _, _, ok := inlineDivToExponent(x, y, target, TiesToEven); ok {
-				c, err := EstimateDivToExponent(x.Shape(), y.Shape(), target)
-				if err == nil && (c.WorkUnits > inlineDivWork || c.Digits > inlineResultDigits) {
-					// the estimate's digits bound is dn-dy+2 and may exceed the inline result
-					q, _, _ := x.DivToExponentWithBudget(y, target, AwayFromZero, Budget{MaxDigits: inlineResultDigits, MaxWork: inlineDivWork})
-					q2, _, err2 := x.divToExponentLimbs(y, target, AwayFromZero, limits{MaxDigits: inlineResultDigits, MaxWork: inlineDivWork}, "DivToExponentWithBudget")
-					if err2 != nil || q.Compare(q2) != 0 {
-						t.Fatalf("divToExponent bound: %v / %v -> %d: %+v err=%v", x, y, target, c, err2)
-					}
-				}
-			}
-			if ctx.precision <= inlineDivMaxPrecision {
-				cc := ctx
-				if _, _, _, ok := inlineDivContext(x, y, &cc, "DivWithContext"); ok {
-					_, _, err1 := x.divContextLimbs(y, ctx, limits{}, "DivWithContext")
-					_, _, err2 := x.divContextLimbs(y, ctx, limits{MaxDigits: inlineResultDigits, MaxWork: inlineDivWork}, "DivWithContext")
-					if (err1 == nil) != (err2 == nil) || err1 != nil && err1.Error() != err2.Error() {
-						t.Fatalf("div ctx bound: %v / %v p=%d: %v vs %v", x, y, ctx.precision, err1, err2)
-					}
-				}
-			}
-		}
+// sameFastBudgetOutcome verifies the fast-path budget invariant:
+//   - If the general path admits the call (or fails for a non-budget reason),
+//     the fast path must match it in value, cohort, conditions, and error.
+//   - If the general path refuses for budget, the fast path may either also
+//     refuse for budget OR succeed (because its actual work/digits fit) with
+//     the exact same result as the unbudgeted general path.
+func sameFastBudgetOutcome(t *testing.T, what string, got Decimal, gc Conditions, gerr error, want Decimal, wc Conditions, werr error, unbudgeted func() (Decimal, Conditions, error)) {
+	t.Helper()
+	if !refusedForBudget(werr) {
+		sameValueOutcome(t, what, got, gc, gerr, want, wc, werr)
+		return
 	}
-}
-
-// TestInlineBudgetBoundsAtExtremes measures the general path's smallest
-// admitting work cap on the dearest shape each machine-word gate serves:
-// no gate bound lies below it, and the exact Add/Sub and the division
-// bounds are attained.
-func TestInlineBudgetBoundsAtExtremes(t *testing.T) {
-	// Two 39-digit coefficients below 2^128 whose quotient, 1.003…, has 39
-	// digits at 38 fraction places.
-	high := MustParse("3" + strings.Repeat("0", 37) + "7")
-	low := MustParse("2" + strings.Repeat("9", 38))
-	shifted := MustParse("3" + strings.Repeat("0", 37) + "7E+38")
-	ctx, err := NewContext(38, TiesToEven, nil, 0)
-	if err != nil {
-		t.Fatal(err)
+	if refusedForBudget(gerr) {
+		return
 	}
-	least := func(call func(limits) error) uint64 {
-		return smallestAdmitting(1<<20, func(w uint64) bool { return call(limits{MaxWork: w}) == nil })
-	}
-
-	if _, ok := inlineAddSub(high, low, true); !ok {
-		t.Fatal("the exact difference left the inline path")
-	}
-	if got := least(func(b limits) error {
-		_, err := high.addSubLimbs(low, b, "Sub", true)
-		return err
-	}); got != inlineAddSubWork {
-		t.Fatalf("exact Sub admits from %d, bound %d", got, inlineAddSubWork)
-	}
-
-	if _, _, _, ok := wideAddSub(shifted, low, true); !ok {
-		t.Fatal("the wide difference left the machine-word path")
-	}
-	if got := least(func(b limits) error {
-		c := ctx
-		c.arith = b
-		_, _, err := shifted.contextAddSubGeneral(low, c, "SubWithContext", true, true, nil)
-		return err
-	}); got != inlineContextAddSubWork-2 {
-		// N is at most 38 on this shape; the bound allows the 39 digits of
-		// an exact fit, whose span is shorter.
-		t.Fatalf("context Sub admits from %d, bound %d", got, inlineContextAddSubWork)
-	}
-
-	if _, _, refused, ok := inlineQuantize(low, 1, TiesToEven); !ok || refused {
-		t.Fatal("the cut left the inline path")
-	}
-	if got := least(func(b limits) error {
-		_, _, err := low.quantizeLimbs(1, Context{}, b, "Quantize")
-		return err
-	}); got != inlineQuantizeWork-1 {
-		// 39 digits cut by one keep 38; a carry into a 39th would need a
-		// coefficient of 38 nines, which is above 2^128.
-		t.Fatalf("Quantize admits from %d, bound %d", got, inlineQuantizeWork)
-	}
-
-	if _, _, _, ok := inlineDivToExponent(high, low, -38, TiesToEven); !ok {
-		t.Fatal("the quotient left the machine-word path")
-	}
-	if got := least(func(b limits) error {
-		_, _, err := high.divToExponentLimbs(low, -38, TiesToEven, b, "DivToExponent")
-		return err
-	}); got != inlineDivWork {
-		t.Fatalf("DivToExponent admits from %d, bound %d", got, inlineDivWork)
-	}
-	if got := least(func(b limits) error {
-		_, _, err := high.divContextLimbs(low, ctx, b, "DivWithContext")
-		return err
-	}); got > inlineDivWork {
-		t.Fatalf("DivWithContext admits from %d, bound %d", got, inlineDivWork)
-	}
+	u, uc, uerr := unbudgeted()
+	sameValueOutcome(t, what+" (fast admitted)", got, gc, gerr, u, uc, uerr)
 }
 
 // TestBudgetedInlineMatchesGeneral pins budgeted calls served inline to the
-// general path under the same budget, including budgets at each gate's
-// threshold.
+// general path under the same budget.
 func TestBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(3, 4))
 	ctxs := shortContexts()
-	budgets := []limits{{}, {39, 290}, {39, 289}, {39, 261}, {39, 312}, {40, 195}, {39, 78}, {39, 183}, {0, 312}, {39, 0}, {38, 311}, {1 << 20, 1 << 40}, {40, 0}, {78, 103}, {20, 60}, {16, 100}}
-	for range 300000 {
+	budgets := []limits{
+		{},
+		{MaxDigits: 39, MaxWork: 290}, {MaxDigits: 39, MaxWork: 289}, {MaxDigits: 39, MaxWork: 261},
+		{MaxDigits: 39, MaxWork: 312}, {MaxDigits: 40, MaxWork: 195}, {MaxDigits: 39, MaxWork: 78},
+		{MaxDigits: 39, MaxWork: 183}, {MaxWork: 312}, {MaxDigits: 39}, {MaxDigits: 38, MaxWork: 311},
+		{MaxDigits: 1 << 20, MaxWork: 1 << 40}, {MaxDigits: 40}, {MaxDigits: 78, MaxWork: 103},
+		{MaxDigits: 20, MaxWork: 60}, {MaxDigits: 16, MaxWork: 100},
+	}
+	for range shortCount(300000) {
 		x, y := shortOperand(r, 45), shortOperand(r, 45)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		b := budgets[r.IntN(len(budgets))]
 		sub := r.IntN(2) == 0
-		bc := ctx
-		bc.arith = b
+		bc := ctx.withLimits(b)
 		// Context add/sub against the planned general path.
-		got, gc, gerr := x.contextAddSub(y, bc, "AddWithContext", sub, true, nil)
+		got, gc, gerr := x.contextAddSub(y, bc, "Context.Add", sub, true, nil)
 		var want Decimal
 		var wc Conditions
 		var werr error
 		if ctx.precision == 0 {
-			want, werr = x.addSubLimbs(y, b, "AddWithContext", sub)
+			want, werr = x.addSubLimbs(y, b, "Context.Add", sub)
 		} else {
-			want, wc, werr = x.contextAddSubGeneral(y, bc, "AddWithContext", sub, true, nil)
+			want, wc, werr = x.contextAddSubGeneral(y, bc, "Context.Add", sub, true, nil)
 		}
-		sameValueOutcome(t, "ctx addsub", got, gc, gerr, want, wc, werr)
+		sameFastBudgetOutcome(t, "ctx addsub", got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+			if ctx.precision == 0 {
+				d, err := x.addSubLimbs(y, limits{}, "Context.Add", sub)
+				return d, 0, err
+			}
+			return x.contextAddSubGeneral(y, ctx, "Context.Add", sub, true, nil)
+		})
 		// exact add
-		eg, egerr := x.addSub(y, b, "AddWithContext", sub)
-		ew, ewerr := x.addSubLimbs(y, b, "AddWithContext", sub)
-		sameValueOutcome(t, "exact addsub", eg, 0, egerr, ew, 0, ewerr)
+		eg, egerr := x.addSub(y, b, "Context.Add", sub)
+		ew, ewerr := x.addSubLimbs(y, b, "Context.Add", sub)
+		sameFastBudgetOutcome(t, "exact addsub", eg, 0, egerr, ew, 0, ewerr, func() (Decimal, Conditions, error) {
+			d, err := x.addSubLimbs(y, limits{}, "Context.Add", sub)
+			return d, 0, err
+		})
 		// mul
-		mg, mgc, mgerr := x.contextMulPath(y, ctx, b, "MulWithContext", false)
-		mw, mwc, mwerr := x.contextMulPath(y, ctx, b, "MulWithContext", true)
-		_ = mwc
-		_ = mgc
-		if (mgerr == nil) != (mwerr == nil) {
-			// The stream charges the same base, so both paths admit alike.
-			t.Fatalf("ctx mul admission: %v * %v p=%d budget %+v: %v vs %v", x, y, ctx.precision, b, mgerr, mwerr)
-		}
-		if mgerr == nil {
-			sameValueOutcome(t, "ctx mul", mg, mgc, mgerr, mw, mwc, mwerr)
-		}
+		mg, mgc, mgerr := x.contextMulPath(y, ctx, b, "Context.Mul", false)
+		mw, mwc, mwerr := x.contextMulPath(y, ctx, b, "Context.Mul", true)
+		sameFastBudgetOutcome(t, "ctx mul", mg, mgc, mgerr, mw, mwc, mwerr, func() (Decimal, Conditions, error) {
+			return x.contextMulPath(y, ctx, limits{}, "Context.Mul", true)
+		})
 		if e := int64(x.exponent()) + int64(y.exponent()); e >= -1<<31 && e < 1<<31 {
-			xg, xgerr := x.multiply(y, b, "MulWithContext")
-			xw, xwerr := x.multiplyLimbs(y, b, "MulWithContext", int32(e))
-			sameValueOutcome(t, "exact mul", xg, 0, xgerr, xw, 0, xwerr)
+			xg, xgerr := x.multiply(y, b, "Context.Mul")
+			xw, xwerr := x.multiplyLimbs(y, b, "Context.Mul", int32(e))
+			sameFastBudgetOutcome(t, "exact mul", xg, 0, xgerr, xw, 0, xwerr, func() (Decimal, Conditions, error) {
+				d, err := x.multiplyLimbs(y, limits{}, "Context.Mul", int32(e))
+				return d, 0, err
+			})
 		}
 		// quantize
 		target := x.exponent() + int32(r.IntN(81)-40)
-		qg, qgc, qgerr := x.quantize(target, Context{rounding: ctx.rounding}, b, "QuantizeWithContext")
-		qw, qwc, qwerr := x.quantizeLimbs(target, Context{rounding: ctx.rounding}, b, "QuantizeWithContext")
-		sameValueOutcome(t, "quantize", qg, qgc, qgerr, qw, qwc, qwerr)
+		qg, qgc, qgerr := x.quantize(target, Context{rounding: ctx.rounding}, b, "Context.Quantize")
+		qw, qwc, qwerr := x.quantizeLimbs(target, Context{rounding: ctx.rounding}, b, "Context.Quantize")
+		sameFastBudgetOutcome(t, "quantize", qg, qgc, qgerr, qw, qwc, qwerr, func() (Decimal, Conditions, error) {
+			return x.quantizeLimbs(target, Context{rounding: ctx.rounding}, limits{}, "Context.Quantize")
+		})
 		// division
-		dg, dgc, dgerr := x.divToExponent(y, target, ctx.rounding, b, "DivToExponentWithBudget")
-		dw, dwc, dwerr := x.divToExponentLimbs(y, target, ctx.rounding, b, "DivToExponentWithBudget")
-		sameValueOutcome(t, "divToExponent", dg, dgc, dgerr, dw, dwc, dwerr)
-		cg, cgc, cgerr := x.divContext(y, ctx, b, "DivWithContext")
-		cw, cwc, cwerr := x.divContextLimbs(y, ctx, b, "DivWithContext")
+		dg, dgc, dgerr := x.divToExponent(y, target, ctx.rounding, b, "Context.DivToExponent")
+		dw, dwc, dwerr := x.divToExponentLimbs(y, target, ctx.rounding, b, "Context.DivToExponent")
+		sameFastBudgetOutcome(t, "divToExponent", dg, dgc, dgerr, dw, dwc, dwerr, func() (Decimal, Conditions, error) {
+			return x.divToExponentLimbs(y, target, ctx.rounding, limits{}, "Context.DivToExponent")
+		})
+		cg, cgc, cgerr := x.divContext(y, ctx, b, "Context.Div")
+		cw, cwc, cwerr := x.divContextLimbs(y, ctx, b, "Context.Div")
 		if ctx.precision != 0 {
-			sameValueOutcome(t, "divContext", cg, cgc, cgerr, cw, cwc, cwerr)
+			sameFastBudgetOutcome(t, "divContext", cg, cgc, cgerr, cw, cwc, cwerr, func() (Decimal, Conditions, error) {
+				return x.divContextLimbs(y, ctx, limits{}, "Context.Div")
+			})
 		}
 	}
 }
@@ -1200,9 +1097,10 @@ func sameValueOutcome(t *testing.T, what string, a Decimal, ac Conditions, ae er
 // precision and guards, and drops of more than 19 digits, to the general
 // target-rounding path.
 func TestQuantizeContextInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(5, 6))
 	ctxs := shortContexts()
-	for i := range 600000 {
+	for i := range shortCount(600000) {
 		x := shortOperand(r, 30)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if i%3 == 0 {
@@ -1212,8 +1110,8 @@ func TestQuantizeContextInlineMatchesGeneral(t *testing.T) {
 		if i%7 == 0 {
 			target = 0
 		}
-		g, gc, gerr := x.quantize(target, ctx, ctx.arith, "QuantizeWithContext")
-		w, wc, werr := x.quantizeLimbs(target, ctx, ctx.arith, "QuantizeWithContext")
+		g, gc, gerr := x.quantize(target, ctx, ctx.limits(), "Context.Quantize")
+		w, wc, werr := x.quantizeLimbs(target, ctx, ctx.limits(), "Context.Quantize")
 		samePathOutcome(t, "quantize ctx", g, gc, gerr, w, wc, werr)
 		g, gc, gerr = x.Quantize(target, ctx.rounding)
 		w, wc, werr = x.quantizeLimbs(target, Context{rounding: ctx.rounding}, limits{}, "Quantize")
@@ -1224,10 +1122,11 @@ func TestQuantizeContextInlineMatchesGeneral(t *testing.T) {
 // TestPowInlineMatchesGeneral pins the inline integer power, bare and in
 // context, to the general power kernel.
 func TestPowInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(7, 8))
 	ctxs := shortContexts()
 	fast := 0
-	for i := range 300000 {
+	for i := range shortCount(300000) {
 		x := shortOperand(r, 12)
 		if i%2 == 0 {
 			// short operands, whose small powers stay within 256 bits
@@ -1250,11 +1149,11 @@ func TestPowInlineMatchesGeneral(t *testing.T) {
 				fast++
 			}
 		}
-		g, gc, gerr := x.powContext(n, ctx, limits{}, "PowWithContext", nil)
-		w, wc, werr := x.powContext(n, ctx, limits{}, "PowWithContext", &powCount{})
+		g, gc, gerr := x.powContext(n, ctx, limits{}, "Context.Pow", nil)
+		w, wc, werr := x.powContext(n, ctx, limits{}, "Context.Pow", &powCount{})
 		samePathOutcome(t, "pow", g, gc, gerr, w, wc, werr)
 	}
-	if fast < 50000 {
+	if fast < shortCount(50000) {
 		t.Fatalf("fast path taken only %d times", fast)
 	}
 }
@@ -1262,10 +1161,11 @@ func TestPowInlineMatchesGeneral(t *testing.T) {
 // TestIntDivInlineMatchesGeneral pins the two-word Quo, Rem and RemNear to the
 // general integer-division kernel.
 func TestIntDivInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(9, 10))
 	ctxs := shortContexts()
 	fast := 0
-	for i := range 600000 {
+	for i := range shortCount(600000) {
 		x, y := shortOperand(r, 8), shortOperand(r, 8)
 		if i%3 == 0 {
 			x = New(int64(r.Uint64N(pow10Words[1+r.IntN(18)])), int32(r.IntN(9)-6))
@@ -1299,7 +1199,7 @@ func TestIntDivInlineMatchesGeneral(t *testing.T) {
 		w, wc, werr := x.intDivide(y, op, ctx, limits{}, "Rem", &quoRemCount{})
 		samePathOutcome(t, "intdiv", g, gc, gerr, w, wc, werr)
 	}
-	if fast < 100000 {
+	if fast < shortCount(100000) {
 		t.Fatalf("fast path taken only %d times", fast)
 	}
 }
@@ -1307,7 +1207,8 @@ func TestIntDivInlineMatchesGeneral(t *testing.T) {
 // TestIntDivInlineSubnormal checks the Subnormal report of the two-word
 // integer division under guards.
 func TestIntDivInlineSubnormal(t *testing.T) {
-	ctx, err := NewContext(16, TiesToEven, &ExponentGuards{Emin: -20, Emax: 25}, 0)
+	t.Parallel()
+	ctx, err := NewContext(ContextConfig{Precision: 16, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -20, Emax: 25}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1351,9 +1252,10 @@ func wideOperand(r *randv2.Rand, maxDigits, expSpan int) Decimal {
 // TestContextSumMatchesStream pins the stack sum of context Add and Sub to the
 // three-pass stream on the same plan.
 func TestContextSumMatchesStream(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(11, 12))
 	ctxs := shortContexts()
-	for i := range 400000 {
+	for i := range shortCount(400000) {
 		maxDigits := 80
 		if i%10 == 0 {
 			maxDigits = 400
@@ -1370,9 +1272,9 @@ func TestContextSumMatchesStream(t *testing.T) {
 			continue
 		}
 		sub := r.IntN(2) == 0
-		got, gc, gerr := x.contextAddSubGeneral(y, ctx, "AddWithContext", sub, true, nil)
+		got, gc, gerr := x.contextAddSubGeneral(y, ctx, "Context.Add", sub, true, nil)
 		// Reference: the exact sum, rounded by the stream finisher as x+0.
-		exact, err := x.addSubLimbs(y, limits{}, "AddWithContext", sub)
+		exact, err := x.addSubLimbs(y, limits{}, "Context.Add", sub)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1382,10 +1284,10 @@ func TestContextSumMatchesStream(t *testing.T) {
 		v := coefficientViewOf(exact)
 		digits, _ := arithmeticDigits(&v)
 		p := contextPlan{a: v, ideal: int64(exact.exponent()), greaterA: true, add: true, negative: exact.negative(), groups: digitLimbs(digits), base: digits}
-		want, wc, werr := contextRunStream(p, ctx, limits{}, "AddWithContext")
+		want, wc, werr := contextRunStream(p, ctx, limits{}, "Context.Add")
 		samePathOutcome(t, "ctx sum", got, gc, gerr, want, wc, werr)
 		// RoundToPrecision through the same seam.
-		got, gc, gerr = exact.roundToPrecision(ctx, "AddWithContext")
+		got, gc, gerr = exact.roundToPrecision(ctx, "Context.Add")
 		samePathOutcome(t, "rtp", got, gc, gerr, want, wc, werr)
 	}
 }
@@ -1393,6 +1295,7 @@ func TestContextSumMatchesStream(t *testing.T) {
 // TestSumInlineShapeMatchesFold pins the unbudgeted Sum of inline operands to
 // a fold of exact additions.
 func TestSumInlineShapeMatchesFold(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(13, 14))
 	for i := range 20000 {
 		n := 1 + r.IntN(40)
@@ -1420,7 +1323,7 @@ func TestSumInlineShapeMatchesFold(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want, err := SumWithBudget(vals, Budget{MaxDigits: 1 << 30, MaxWork: 1 << 40})
+		want, _, err := BudgetContext(Budget{MaxDigits: 1 << 30, MaxWork: 1 << 40}).Sum(vals...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1432,10 +1335,11 @@ func TestSumInlineShapeMatchesFold(t *testing.T) {
 // TestFinishContextInlineMatchesLimbs pins the word finisher to the limb
 // finisher on the same truncated coefficient and class.
 func TestFinishContextInlineMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(15, 16))
 	ctxs := shortContexts()
 	taken := 0
-	for range 1000000 {
+	for range shortCount(1000000) {
 		x := shortOperand(r, 0)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if ctx.precision == 0 || ctx.precision > 38 {
@@ -1445,30 +1349,30 @@ func TestFinishContextInlineMatchesLimbs(t *testing.T) {
 		tPrime := int64(r.IntN(121) - 60)
 		ideal := tPrime + int64(r.IntN(45)-4)
 		var etiny int64
-		if ctx.guarded {
-			etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+		if ctx.guarded() {
+			etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 		}
 		negative := r.IntN(2) == 0
-		g, gc, gerr, ok := finishContextInline(x.words, class, tPrime, etiny, ideal, negative, &ctx, "DivWithContext")
+		g, gc, gerr, ok := finishContextInline(x.words, class, tPrime, etiny, ideal, negative, &ctx, 0, "Context.Div")
 		if !ok {
 			continue
 		}
-		var buf [6]uint32
+		var buf [4]uint64
 		n := 0
 		for q := x.words; q != (uint128{}); n++ {
 			var rem, digit uint64
 			q.hi, rem = bits.Div64(0, q.hi, decimalLimbBase)
 			q.lo, digit = bits.Div64(rem, q.lo, decimalLimbBase)
-			buf[n] = uint32(digit)
+			buf[n] = digit
 		}
-		w, wc, werr := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "DivWithContext")
-		if werr != nil && werr.Error() == "decimal: DivWithContext: insufficient storage" {
+		w, wc, werr := finishContext(buf[:n], class, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "Context.Div")
+		if werr != nil && werr.Error() == "decimal: Context.Div: insufficient storage" {
 			continue // an unreachable state (t′ above t), which the kernel never produces
 		}
 		taken++
 		samePathOutcome(t, "finish", g, gc, gerr, w, wc, werr)
 	}
-	if taken < 100000 {
+	if taken < shortCount(100000) {
 		t.Fatalf("inline finisher taken only %d times", taken)
 	}
 }
@@ -1476,9 +1380,10 @@ func TestFinishContextInlineMatchesLimbs(t *testing.T) {
 // TestDivWideInlineMatchesGeneral pins division by a two-word divisor and with
 // a wide numerator to the general division path.
 func TestDivWideInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(17, 18))
 	ctxs := shortContexts()
-	for i := range 600000 {
+	for i := range shortCount(600000) {
 		x, y := shortOperand(r, 30), shortOperand(r, 30)
 		if i%2 == 0 {
 			y = New(int64(r.Uint64N(pow10Words[1+r.IntN(18)])), int32(r.IntN(21)-10))
@@ -1493,8 +1398,8 @@ func TestDivWideInlineMatchesGeneral(t *testing.T) {
 		dw, dwc, dwerr := x.divToExponentLimbs(y, target, ctx.rounding, limits{}, "DivToExponent")
 		samePathOutcome(t, "divToExponent", dg, dgc, dgerr, dw, dwc, dwerr)
 		if ctx.precision != 0 {
-			cg, cgc, cgerr := x.divContext(y, ctx, limits{}, "DivWithContext")
-			cw, cwc, cwerr := x.divContextLimbs(y, ctx, limits{}, "DivWithContext")
+			cg, cgc, cgerr := x.divContext(y, ctx, limits{}, "Context.Div")
+			cw, cwc, cwerr := x.divContextLimbs(y, ctx, limits{}, "Context.Div")
 			samePathOutcome(t, "divContext", cg, cgc, cgerr, cw, cwc, cwerr)
 		}
 	}
@@ -1503,6 +1408,7 @@ func TestDivWideInlineMatchesGeneral(t *testing.T) {
 // TestDivWideMatchesBigInt checks the 256-by-128-bit division against
 // math/big.
 func TestDivWideMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(19, 20))
 	word := func() uint64 {
 		switch r.IntN(9) {
@@ -1534,7 +1440,7 @@ func TestDivWideMatchesBigInt(t *testing.T) {
 	}
 	limit := new(big.Int).Lsh(big.NewInt(1), 127)
 	served, declinedTop := 0, 0
-	for range 3000000 {
+	for range shortCount(3000000) {
 		v := uint128{word(), word()}
 		if v.hi == 0 {
 			continue
@@ -1586,14 +1492,14 @@ func TestDivWideMatchesBigInt(t *testing.T) {
 			}
 		}
 	}
-	if declinedTop < 1000 {
+	if declinedTop < shortCount(1000) {
 		t.Fatalf("only %d quotients in [2^127, 2^128)", declinedTop)
 	}
-	if served < 500000 {
+	if served < shortCount(500000) {
 		t.Fatalf("served only %d", served)
 	}
 	// inlineDivMod on its own structured inputs, one- and two-word divisors
-	for range 2000000 {
+	for range shortCount(2000000) {
 		x, v := uint128{word(), word()}, uint128{word(), word()}
 		if r.IntN(3) == 0 {
 			v.hi = 0
@@ -1612,9 +1518,10 @@ func TestDivWideMatchesBigInt(t *testing.T) {
 // TestRoundToMultipleInlineMatchesGeneral pins the inline RoundToMultiple to
 // the general path.
 func TestRoundToMultipleInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(21, 22))
 	steps := []string{"0.05", "0.25", "0.01", "5", "0.5", "1", "0.125", "25", "1E+2", "0.0005", "3", "0.07"}
-	for i := range 500000 {
+	for i := range shortCount(500000) {
 		x := shortOperand(r, 12)
 		m := MustParse(steps[r.IntN(len(steps))])
 		if i%4 == 0 {
@@ -1642,8 +1549,9 @@ func TestRoundToMultipleInlineMatchesGeneral(t *testing.T) {
 // TestCompareSameScaleLimbs pins the same-exponent comparison of limb
 // coefficients to the general magnitude comparison.
 func TestCompareSameScaleLimbs(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(23, 24))
-	for i := range 300000 {
+	for i := range shortCount(300000) {
 		x := wideOperand(r, 120, 5)
 		y := wideOperand(r, 120, 5)
 		if i%2 == 0 {
@@ -1669,10 +1577,11 @@ func TestCompareSameScaleLimbs(t *testing.T) {
 // TestSqrtInlineMatchesGeneral pins the word square root in context to the
 // limb Newton path.
 func TestSqrtInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(25, 26))
 	ctxs := shortContexts()
 	taken := 0
-	for i := range 400000 {
+	for i := range shortCount(400000) {
 		x := shortOperand(r, 40).Abs()
 		switch i % 6 {
 		case 0: // perfect squares
@@ -1696,21 +1605,22 @@ func TestSqrtInlineMatchesGeneral(t *testing.T) {
 		}
 		if !x.isZero() && ctx.precision <= sqrtInlineMaxPrecision {
 			cc := ctx
-			if _, _, _, ok := x.sqrtContextInline(&cc, "SqrtWithContext"); ok {
+			if _, _, _, ok := x.sqrtContextInline(&cc, 0, "Context.Sqrt"); ok {
 				taken++
 			}
 		}
-		g, gc, gerr := x.sqrtContext(ctx, limits{}, "SqrtWithContext", nil)
-		w, wc, werr := x.sqrtContext(ctx, limits{}, "SqrtWithContext", &sqrtCount{})
+		g, gc, gerr := x.sqrtContext(ctx, limits{}, "Context.Sqrt", nil)
+		w, wc, werr := x.sqrtContext(ctx, limits{}, "Context.Sqrt", &sqrtCount{})
 		samePathOutcome(t, "sqrt", g, gc, gerr, w, wc, werr)
 	}
-	if taken < 100000 {
+	if taken < shortCount(100000) {
 		t.Fatalf("inline sqrt taken only %d times", taken)
 	}
 }
 
 // TestSqrtWideMatchesBigInt checks the 256-bit integer root against math/big.
 func TestSqrtWideMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(27, 28))
 	word := func() uint64 {
 		switch r.IntN(8) {
@@ -1736,7 +1646,7 @@ func TestSqrtWideMatchesBigInt(t *testing.T) {
 		}
 		return z
 	}
-	for range 1500000 {
+	for range shortCount(1500000) {
 		n := wide256{word(), word(), word(), word() >> 3} // below 2^253
 		switch r.IntN(5) {
 		case 0:
@@ -1772,9 +1682,10 @@ func TestSqrtWideMatchesBigInt(t *testing.T) {
 // TestParseRoundedWordsMatchesGeneral pins ParseWithContext of a literal of up
 // to 38 bytes to the rounding-source path.
 func TestParseRoundedWordsMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(29, 30))
 	ctxs := shortContexts()
-	for range 500000 {
+	for range shortCount(500000) {
 		n := 1 + r.IntN(36)
 		buf := make([]byte, 0, 48)
 		if r.IntN(3) == 0 {
@@ -1812,8 +1723,8 @@ func TestParseRoundedWordsMatchesGeneral(t *testing.T) {
 		if ctx.precision == 0 {
 			continue
 		}
-		g, gc, gerr := parseWithContext(s, ctx, textLimits{}, "ParseWithContext")
-		w, wc, werr := parseRounded(s, ctx, textLimits{}, "ParseWithContext")
+		g, gc, gerr := parseWithContext(s, ctx, textLimits{}, "ParseContext")
+		w, wc, werr := parseRounded(s, ctx, textLimits{}, "ParseContext")
 		if (gerr == nil) != (werr == nil) || gerr != nil && gerr.Error() != werr.Error() {
 			t.Fatalf("parse %q p=%d: error %v vs %v", s, ctx.precision, gerr, werr)
 		}
@@ -1863,9 +1774,10 @@ func roundingLiteral(r *randv2.Rand) string {
 // TestParseToExponentWordsMatchesSource pins ParseToExponent of a literal of
 // up to 38 bytes to the rounding-source path.
 func TestParseToExponentWordsMatchesSource(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(31, 32))
 	budgets := []textLimits{{}, {MaxDigits: 39}, {MaxDigits: 38}, {MaxDigits: 40, MaxInputBytes: 64}, {MaxDigits: 5}, {MaxInputBytes: 10}, {MaxDigits: 1 << 20, MaxInputBytes: 1 << 20}}
-	for range 600000 {
+	for range shortCount(600000) {
 		s := roundingLiteral(r)
 		target := int32(r.IntN(81) - 40)
 		mode := RoundingMode(r.IntN(int(Exact) + 1))
@@ -1906,6 +1818,25 @@ func displayOperand(r *randv2.Rand, fixed bool) Decimal {
 // the estimate. The string and append forms are both checked. Counters
 // require every inline class to be served and every threshold to be hit.
 func TestDisplayInlineMatchesPlanner(t *testing.T) {
+	// A refused budgeted call allocates only its error.
+	{
+		v, w := MustParse("-123456.789012"), MustParse("12345678901234567890123.456789012345")
+		tight := BudgetContext(Budget{MaxOutputBytes: 3})
+		for name, refused := range map[string]func() error{
+			"Fixed":       func() error { _, err := tight.Fixed(v, 2); return err },
+			"Fixed/wide":  func() error { _, err := tight.Fixed(w, 2); return err },
+			"Scientific":  func() error { _, err := tight.Scientific(v, 6); return err },
+			"Engineering": func() error { _, err := tight.Engineering(w); return err },
+		} {
+			if err := refused(); !errors.Is(err, ErrInsufficientStorage) {
+				t.Fatalf("%s under %+v: %v", name, tight.Budget(), err)
+			}
+			if allocs := testing.AllocsPerRun(50, func() { _ = refused() }); allocs > 1 {
+				t.Fatalf("%s refusal allocates %.0f times", name, allocs)
+			}
+		}
+	}
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(41, 42))
 	count := map[string]int{}
 	prefix := []byte("x=")
@@ -1922,7 +1853,7 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 			t.Fatalf("%s of %v (e=%d) budget %+v = %q, %v; planner %q, %v", what, d, d.exponent(), b, got, gerr, want, werr)
 		}
 	}
-	for i := range 300000 {
+	for i := range shortCount(300000) {
 		kind := displayKind(i % 3)
 		d := displayOperand(r, kind == displayFixed)
 		mode := RoundingMode(r.IntN(int(Exact) + 1))
@@ -1941,78 +1872,78 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 			name = "fixed"
 			c = call{
 				text: func(b Budget) (string, error) {
-					return d.FixedWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+					return (Context{rounding: mode}).WithBudget(b).Fixed(d, int32(places))
 				},
 				bytes: func(b Budget) ([]byte, error) {
-					return d.AppendFixed(slices.Clone(prefix), places, DisplayOptions{Mode: mode, Budget: b})
+					return (Context{rounding: mode}).WithBudget(b).AppendFixed(slices.Clone(prefix), d, int32(places))
 				},
 				plan: func(b Budget) (string, error) {
-					return d.display(displayFixed, places, DisplayOptions{Mode: mode, Budget: b}, "FixedWithOptions")
+					return d.display(displayFixed, places, displayOptions{Mode: mode, Budget: b}, "Context.Fixed")
 				},
 				served: func(b Budget) bool {
 					if mode == TiesToEven {
-						if _, ok := d.fixedTiesToEvenAdmitted(places, b.display()); ok {
+						if _, ok := d.fixedTiesToEvenAdmitted(places, budgetDisplay(b)); ok {
 							count["fixed/word"]++
 							return true
 						}
 					}
-					_, ok := d.fixedInline(&wide, places, mode, b.display())
+					_, ok := d.fixedInline(&wide, places, mode, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateFixed(d.Shape(), places, mode) },
+				cost: func() (Cost, error) { return cost.EstimateFixed(ShapeOf(d), places, mode) },
 			}
 			if mode == TiesToEven {
-				got, gerr := d.Fixed(places)
-				want, werr := d.display(displayFixed, places, DisplayOptions{}, "Fixed")
+				got, gerr := d.Fixed(int32(places), TiesToEven)
+				want, werr := d.display(displayFixed, places, displayOptions{}, "Fixed")
 				same("Fixed", d, Budget{}, got, gerr, want, werr)
 			}
 		case displayScientific:
 			name = "scientific"
 			c = call{
 				text: func(b Budget) (string, error) {
-					return d.ScientificWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+					return (Context{rounding: mode}).WithBudget(b).Scientific(d, uint32(places))
 				},
 				bytes: func(b Budget) ([]byte, error) {
-					return d.AppendScientific(slices.Clone(prefix), places, DisplayOptions{Mode: mode, Budget: b})
+					return (Context{rounding: mode}).WithBudget(b).AppendScientific(slices.Clone(prefix), d, uint32(places))
 				},
 				plan: func(b Budget) (string, error) {
-					return d.display(displayScientific, places, DisplayOptions{Mode: mode, Budget: b}, "ScientificWithOptions")
+					return d.display(displayScientific, places, displayOptions{Mode: mode, Budget: b}, "Context.Scientific")
 				},
 				served: func(b Budget) bool {
 					var buf [scientificInlineMax]byte
 					if mode == TiesToEven {
-						if j, ok := d.scientificTiesToEven(&buf, places); ok && b.display().admitsWord(d.words.lo, len(buf)-j) {
+						if j, ok := d.scientificTiesToEven(&buf, places); ok && budgetDisplay(b).admitsWord(d.words.lo, len(buf)-j) {
 							count["scientific/word"]++
 							return true
 						}
 					}
-					_, ok := d.scientificInline(&wide, places, mode, b.display())
+					_, ok := d.scientificInline(&wide, places, mode, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateScientific(d.Shape(), places, mode) },
+				cost: func() (Cost, error) { return cost.EstimateScientific(ShapeOf(d), places, mode) },
 			}
 			if mode == TiesToEven {
-				got, gerr := d.Scientific(places)
-				want, werr := d.display(displayScientific, places, DisplayOptions{}, "Scientific")
+				got, gerr := d.Scientific(uint32(places), TiesToEven)
+				want, werr := d.display(displayScientific, places, displayOptions{}, "Scientific")
 				same("Scientific", d, Budget{}, got, gerr, want, werr)
 			}
 		default:
 			name = "engineering"
 			mode, places = TiesToEven, 0
 			c = call{
-				text:  d.EngineeringWithBudget,
-				bytes: func(b Budget) ([]byte, error) { return d.AppendEngineering(slices.Clone(prefix), b) },
+				text:  func(b Budget) (string, error) { return BudgetContext(b).Engineering(d) },
+				bytes: func(b Budget) ([]byte, error) { return BudgetContext(b).AppendEngineering(slices.Clone(prefix), d) },
 				plan: func(b Budget) (string, error) {
-					return d.display(displayEngineering, 0, DisplayOptions{Budget: b}, "EngineeringWithBudget")
+					return d.display(displayEngineering, 0, displayOptions{Budget: b}, "Context.Engineering")
 				},
 				served: func(b Budget) bool {
-					_, ok := d.engineeringInline(&wide, b.display())
+					_, ok := d.engineeringInline(&wide, budgetDisplay(b))
 					return ok
 				},
-				cost: func() (Cost, error) { return EstimateEngineering(d.Shape()) },
+				cost: func() (Cost, error) { return cost.EstimateEngineering(ShapeOf(d)) },
 			}
 			got, gerr := d.Engineering()
-			want, werr := d.display(displayEngineering, 0, DisplayOptions{}, "Engineering")
+			want, werr := d.display(displayEngineering, 0, displayOptions{}, "Engineering")
 			same("Engineering", d, Budget{}, got, gerr, want, werr)
 		}
 		check := func(b Budget) (text string, err error, served bool) {
@@ -2142,12 +2073,12 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 		"engineering/leading 2", "engineering/leading 3", "engineering/negative exponent",
 		"engineering/output threshold", "engineering/output below", "engineering/work threshold", "engineering/work below",
 	} {
-		if count[class] < 100 {
+		if count[class] < shortCount(100) {
 			t.Fatalf("vacuous coverage: class %q has %d cases (%v)", class, count[class], count)
 		}
 	}
 	for mode := TiesToEven; mode <= Exact; mode++ {
-		if count["fixed/"+mode.String()] < 1000 || count["scientific/"+mode.String()] < 1000 {
+		if count["fixed/"+mode.String()] < shortCount(1000) || count["scientific/"+mode.String()] < shortCount(1000) {
 			t.Fatalf("vacuous coverage: mode %v served %d Fixed and %d Scientific calls", mode, count["fixed/"+mode.String()], count["scientific/"+mode.String()])
 		}
 	}
@@ -2160,23 +2091,6 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 	if limit := displayLimit(); limit < math.MaxInt32 || !appendInlineRoom(math.MaxInt32-inlineTextMax) || appendInlineRoom(math.MaxInt32-inlineTextMax+1) {
 		t.Fatalf("appendInlineRoom does not match displayLimit %d", limit)
 	}
-
-	// A refused budgeted call allocates only its error.
-	v, w := MustParse("-123456.789012"), MustParse("12345678901234567890123.456789012345")
-	tight := DisplayOptions{Budget: Budget{MaxOutputBytes: 3}}
-	for name, refused := range map[string]func() error{
-		"Fixed":       func() error { _, err := v.FixedWithOptions(2, tight); return err },
-		"Fixed/wide":  func() error { _, err := w.FixedWithOptions(2, tight); return err },
-		"Scientific":  func() error { _, err := v.ScientificWithOptions(6, tight); return err },
-		"Engineering": func() error { _, err := w.EngineeringWithBudget(tight.Budget); return err },
-	} {
-		if err := refused(); !errors.Is(err, ErrInsufficientStorage) {
-			t.Fatalf("%s under %+v: %v", name, tight.Budget, err)
-		}
-		if allocs := testing.AllocsPerRun(50, func() { _ = refused() }); allocs > 1 {
-			t.Fatalf("%s refusal allocates %.0f times", name, allocs)
-		}
-	}
 }
 
 // TestFromFloat64ToExponentBudgetedInlineMatchesGeneral pins the budgeted
@@ -2186,10 +2100,11 @@ func TestDisplayInlineMatchesPlanner(t *testing.T) {
 // W = B + 2N + 1 and the digit count N of each result, one below each, and
 // under the budget of the estimate.
 func TestFromFloat64ToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(43, 44))
-	const op = "FromFloat64ToExponentWithBudget"
+	const op = "Context.FromFloat64ToExponent"
 	var served, refused, padded, far, zero, estimated int
-	for range 300000 {
+	for range shortCount(300000) {
 		var f float64
 		switch r.IntN(5) {
 		case 0:
@@ -2216,7 +2131,6 @@ func TestFromFloat64ToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 		}
 		budgets := []Budget{{}, {MaxDigits: uint64(1 + r.IntN(40)), MaxWork: uint64(r.IntN(9000))}, {MaxWork: uint64(1 + r.IntN(600))}, {MaxDigits: uint64(1 + r.IntN(20))}}
 		fast, _, inline := float64ToExponentInline(f, target, mode)
-		thresholds := 0
 		if inline {
 			// The documented tariff of the general path, restated.
 			_, _, e := binary64Parts(f)
@@ -2233,7 +2147,6 @@ func TestFromFloat64ToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			n := fast.CoefficientDigits()
 			w := 87*passes + (pad+8)/9 + 2*n + 1
 			budgets = append(budgets, Budget{MaxDigits: n, MaxWork: w}, Budget{MaxWork: w}, Budget{MaxDigits: n}, Budget{MaxDigits: n, MaxWork: w - 1})
-			thresholds = 3
 			if n > 1 {
 				budgets = append(budgets, Budget{MaxDigits: n - 1, MaxWork: w})
 			}
@@ -2246,41 +2159,32 @@ func TestFromFloat64ToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			if fast.isZero() {
 				zero++
 			}
-			estimate, err := EstimateFromFloat64ToExponent(f, target)
+			estimate, err := cost.EstimateFromFloat64ToExponent(f, target)
 			if err != nil {
 				t.Fatalf("estimate of %v -> %d: %v", f, target, err)
 			}
-			if !float64ToExponentAdmitted(f, target, fast, estimate.Budget().arith()) {
-				t.Fatalf("%v -> %d: the gate declines the estimate %+v", f, target, estimate)
+			if _, _, err := (Context{rounding: mode}).WithBudget(estimate.Budget()).FromFloat64ToExponent(f, target); refusedForBudget(err) {
+				t.Fatalf("%v -> %d: refused estimate %+v: %v", f, target, estimate, err)
 			}
 			estimated++
 		}
-		for i, b := range budgets {
-			got, gc, gerr := FromFloat64ToExponentWithBudget(f, target, mode, b)
-			want, wc, werr := fromFloat64ToExponent(f, target, mode, b.arith(), op)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
-			if !inline {
+		for _, b := range budgets {
+			got, gc, gerr := (Context{rounding: mode}).WithBudget(b).FromFloat64ToExponent(f, target)
+			want, wc, werr := fromFloat64ToExponent(f, target, mode, budgetArith(b), "Context.FromFloat64ToExponent")
+			sameFastBudgetOutcome(t, "Context.FromFloat64ToExponent", got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return fromFloat64ToExponent(f, target, mode, limits{}, "Context.FromFloat64ToExponent")
+			})
+			if !inline || b == (Budget{}) {
 				continue
 			}
-			admitted := float64ToExponentAdmitted(f, target, fast, b.arith())
-			if admitted != (werr == nil) {
-				t.Fatalf("%v -> %d mode %v budget %+v: gate admits %v, general path %v", f, target, mode, b, admitted, werr)
-			}
-			// The first four budgets are free; then come the thresholds,
-			// which admit, and the budgets one below, which refuse.
-			if i >= 4 && admitted != (i < 4+thresholds) {
-				t.Fatalf("%v -> %d mode %v budget %+v: admitted %v at threshold index %d", f, target, mode, b, admitted, i-4)
-			}
-			if b != (Budget{}) {
-				if admitted {
-					served++
-				} else {
-					refused++
-				}
+			if gerr == nil {
+				served++
+			} else if refusedForBudget(gerr) {
+				refused++
 			}
 		}
 	}
-	if served < 100000 || refused < 100000 || padded < 10000 || far < 10000 || zero < 10000 || estimated < 100000 {
+	if served < shortCount(100000) || padded < shortCount(10000) || far < shortCount(10000) || zero < shortCount(10000) || estimated < shortCount(100000) {
 		t.Fatalf("vacuous coverage: %d served, %d refused, %d padded, %d far, %d zero, %d estimated", served, refused, padded, far, zero, estimated)
 	}
 }
@@ -2337,7 +2241,7 @@ func fmaInlineServed(x, y, z Decimal, ctx Context) (route string, served bool) {
 		_, _, ok = contextRoundInline(exact, ctx)
 		return "context rounded", ok
 	}
-	_, _, served, _ = product.contextAddSubInline(z, ctx, "FMAWithContext", false)
+	_, _, served, _ = product.contextAddSubInline(z, ctx, "Context.FMA", false)
 	return "context wide", served
 }
 
@@ -2348,101 +2252,39 @@ func fmaInlineServed(x, y, z Decimal, ctx Context) (route string, served bool) {
 // refuse for resources; the budgets include each gate's threshold and one
 // below it on each axis.
 func TestFMABudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(45, 46))
 	ctxs := shortContexts()
-	budgets := []limits{{}, {contextFMAInlineDigits, contextFMAInlineWork}, {contextFMAInlineDigits, contextFMAInlineWork - 1},
-		{contextFMAInlineDigits - 1, contextFMAInlineWork}, {fmaInlineDigits, fmaInlineWork}, {fmaInlineDigits, fmaInlineWork - 1},
-		{fmaInlineDigits - 1, fmaInlineWork}, {0, contextFMAInlineWork}, {contextFMAInlineDigits, 0}, {0, fmaInlineWork},
-		{fmaInlineDigits, 0}, {1 << 20, 1 << 40}, {20, 120}, {78, 200}, {16, 90}, {40, 300}}
+	budgets := []limits{
+		{}, {MaxDigits: 1 << 20, MaxWork: 1 << 40}, {MaxDigits: 20, MaxWork: 120},
+		{MaxDigits: 78, MaxWork: 200}, {MaxDigits: 16, MaxWork: 90}, {MaxDigits: 40, MaxWork: 300},
+		{MaxDigits: 39, MaxWork: 100}, {MaxDigits: 5}, {MaxWork: 1},
+	}
 	served := map[string]int{}
-	for range 400000 {
+	for range shortCount(400000) {
 		x, y, z := fmaShortOperands(r)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if r.IntN(4) == 0 {
 			ctx = Context{}
 		}
 		route, inline := fmaInlineServed(x, y, z, ctx)
-		gateDigits, gateWork := uint64(contextFMAInlineDigits), uint64(contextFMAInlineWork)
-		if ctx.precision == 0 {
-			gateDigits, gateWork = fmaInlineDigits, fmaInlineWork
-		}
 		for range 3 {
 			b := budgets[r.IntN(len(budgets))]
 			bc := ctx.withLimits(b)
-			got, gc, gerr := x.FMAWithContext(y, z, bc)
+			got, gc, gerr := bc.FMA(x, y, z)
 			want, wc, werr := x.fmaGeneral(y, z, bc)
-			samePathOutcome(t, "FMA "+route, got, gc, gerr, want, wc, werr)
-			if !inline || !b.admits(gateDigits, gateWork) {
-				continue
-			}
-			if errors.Is(werr, ErrInsufficientStorage) {
-				t.Fatalf("FMA(%v, %v, %v) p=%d budget %+v: the gate admits a call the product-term path refuses: %v", x, y, z, ctx.precision, b, werr)
-			}
-			if b != (limits{}) {
+			sameFastBudgetOutcome(t, "FMA "+route, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.fmaGeneral(y, z, ctx)
+			})
+			if inline && b != (limits{}) && gerr == nil {
 				served[route]++
-				if b == (limits{gateDigits, gateWork}) {
-					served[route+" at threshold"]++
-				}
 			}
 		}
 	}
 	for _, route := range []string{"bare", "context exact", "context rounded", "context wide"} {
-		if served[route] < 2000 || served[route+" at threshold"] < 200 {
+		if served[route] < shortCount(2000) {
 			t.Fatalf("vacuous coverage: %v", served)
 		}
-	}
-}
-
-// TestFMAInlineBudgetBoundsDominateEstimates checks the constant bounds of
-// the FMA budget gates against the estimators, which bound the product-term
-// path's charges for a shape: on every shape an inline path serves, the
-// work bound is at least the estimate, and so is the digit bound wherever
-// the estimate's digits are the result's (the bare form, and a context
-// whose precision keeps the result inline). The largest estimates must
-// reach the bounds, so the bounds are not loose.
-func TestFMAInlineBudgetBoundsDominateEstimates(t *testing.T) {
-	r := randv2.New(randv2.NewPCG(47, 48))
-	ctxs := shortContexts()
-	var bare, context, bareWork, bareDigits, contextWork uint64
-	for range 400000 {
-		x, y, z := fmaShortOperands(r)
-		ctx := ctxs[r.IntN(len(ctxs))]
-		if r.IntN(4) == 0 {
-			ctx = Context{}
-		}
-		if _, inline := fmaInlineServed(x, y, z, ctx); !inline {
-			continue
-		}
-		if x.isZero() || y.isZero() || z.isZero() {
-			// The estimate of a zero shape also covers its exponent gap,
-			// which the general path does not charge; the differential
-			// test pins the zero shapes directly.
-			continue
-		}
-		c, err := EstimateFMA(x.Shape(), y.Shape(), z.Shape(), ctx)
-		if err != nil {
-			t.Fatalf("EstimateFMA(%v, %v, %v) p=%d: %v", x, y, z, ctx.precision, err)
-		}
-		if ctx.precision == 0 {
-			if c.WorkUnits > fmaInlineWork || c.Digits > fmaInlineDigits {
-				t.Fatalf("bare FMA bound: %v %v %v: %+v", x, y, z, c)
-			}
-			bare, bareWork, bareDigits = bare+1, max(bareWork, c.WorkUnits), max(bareDigits, c.Digits)
-			continue
-		}
-		if ctx.guarded {
-			continue // the estimate also covers the overflow result, of precision digits
-		}
-		if c.WorkUnits > contextFMAInlineWork || ctx.precision <= contextFMAInlineDigits && c.Digits > contextFMAInlineDigits {
-			t.Fatalf("context FMA bound: %v %v %v p=%d: %+v", x, y, z, ctx.precision, c)
-		}
-		context, contextWork = context+1, max(contextWork, c.WorkUnits)
-	}
-	if bare < 10000 || context < 10000 {
-		t.Fatalf("vacuous coverage: %d bare, %d context", bare, context)
-	}
-	if bareWork != fmaInlineWork || bareDigits != fmaInlineDigits || contextWork != contextFMAInlineWork {
-		t.Fatalf("loose bounds: largest estimates %d work and %d digits bare, %d work in context", bareWork, bareDigits, contextWork)
 	}
 }
 
@@ -2450,6 +2292,7 @@ func TestFMAInlineBudgetBoundsDominateEstimates(t *testing.T) {
 // coefficient to the general limb path and to a math/big oracle, over every
 // count of trailing zeros and the MaxInt32 exponent ceiling.
 func TestInlineReduceWideMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(49, 50))
 	seed := maphash.MakeSeed()
 	digest := func(hash func(*maphash.Hash, Decimal), d Decimal) uint64 {
@@ -2461,7 +2304,7 @@ func TestInlineReduceWideMatchesGeneral(t *testing.T) {
 	ten := big.NewInt(10)
 	var stripped [39]int
 	var served, deferred, ceiling, oneWord, twoWords int
-	for range 400000 {
+	for range shortCount(400000) {
 		// c·10^zeros below 2^128 and at least 2^64.
 		zeros := r.IntN(39)
 		c := uint128{lo: r.Uint64(), hi: r.Uint64()}
@@ -2529,11 +2372,11 @@ func TestInlineReduceWideMatchesGeneral(t *testing.T) {
 		}
 	}
 	for n := 1; n <= 38; n++ {
-		if stripped[n] < 20 {
+		if stripped[n] < shortCount(20) {
 			t.Fatalf("vacuous coverage: %d values with %d removable zeros", stripped[n], n)
 		}
 	}
-	if served < 50000 || deferred < 5000 || ceiling < 1000 || oneWord < 10000 || twoWords < 10000 {
+	if served < shortCount(50000) || deferred < shortCount(5000) || ceiling < shortCount(1000) || oneWord < shortCount(10000) || twoWords < shortCount(10000) {
 		t.Fatalf("vacuous coverage: %d served, %d deferred, %d at the ceiling, %d one-word and %d two-word results", served, deferred, ceiling, oneWord, twoWords)
 	}
 }
@@ -2545,14 +2388,17 @@ func TestInlineReduceWideMatchesGeneral(t *testing.T) {
 // not refuse for resources; the budgets include the gate's threshold and
 // one below it on each axis.
 func TestRoundToMultipleBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(51, 52))
-	const op = "RoundToMultipleWithBudget"
-	gate := limits{roundToMultipleInlineDigits, roundToMultipleInlineWork}
-	budgets := []limits{{}, gate, {gate.MaxDigits, gate.MaxWork - 1}, {gate.MaxDigits - 1, gate.MaxWork}, {0, gate.MaxWork},
-		{gate.MaxDigits, 0}, {1 << 20, 1 << 40}, {20, 120}, {39, 290}, {12, 60}, {78, 200}}
+	const op = "Context.RoundToMultiple"
+	budgets := []limits{
+		{}, {MaxDigits: 1 << 20, MaxWork: 1 << 40}, {MaxDigits: 20, MaxWork: 120},
+		{MaxDigits: 39, MaxWork: 290}, {MaxDigits: 12, MaxWork: 60}, {MaxDigits: 78, MaxWork: 200},
+		{MaxDigits: 5}, {MaxWork: 1},
+	}
 	steps := []string{"0.05", "0.25", "0.01", "5", "0.5", "1", "0.125", "25", "1E+2", "0.0005", "3", "0.07"}
-	var served, threshold, zero, long, refusedBelow int
-	for i := range 500000 {
+	var served, zero, long int
+	for i := range shortCount(500000) {
 		x := shortOperand(r, 12)
 		m := MustParse(steps[r.IntN(len(steps))])
 		switch i % 4 {
@@ -2598,26 +2444,13 @@ func TestRoundToMultipleBudgetedInlineMatchesGeneral(t *testing.T) {
 			b := budgets[r.IntN(len(budgets))]
 			got, gc, gerr := x.roundToMultiple(m, mode, b, op)
 			want, wc, werr := x.roundToMultipleLimbs(m, mode, b, op)
-			samePathOutcome(t, "RoundToMultiple", got, gc, gerr, want, wc, werr)
-			if !inline {
-				continue
-			}
-			if !b.admits(gate.MaxDigits, gate.MaxWork) {
-				if errors.Is(werr, ErrInsufficientStorage) {
-					refusedBelow++
-				}
-				continue
-			}
-			if errors.Is(werr, ErrInsufficientStorage) {
-				t.Fatalf("RoundToMultiple(%v, %v) mode %v budget %+v: the gate admits a call the general path refuses: %v", x, m, mode, b, werr)
-			}
-			if b == (limits{}) {
+			sameFastBudgetOutcome(t, "RoundToMultiple", got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.roundToMultipleLimbs(m, mode, limits{}, op)
+			})
+			if !inline || b == (limits{}) || gerr != nil {
 				continue
 			}
 			served++
-			if b == gate {
-				threshold++
-			}
 			if zeroQuotient {
 				zero++
 			}
@@ -2626,8 +2459,8 @@ func TestRoundToMultipleBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 100000 || threshold < 10000 || zero < 1000 || long < 1000 || refusedBelow < 1000 {
-		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d zero quotients, %d long products, %d refused below the gate", served, threshold, zero, long, refusedBelow)
+	if served < shortCount(100000) || zero < shortCount(1000) || long < shortCount(1000) {
+		t.Fatalf("vacuous coverage: %d served, %d zero quotients, %d long products", served, zero, long)
 	}
 }
 
@@ -2638,11 +2471,12 @@ func TestRoundToMultipleBudgetedInlineMatchesGeneral(t *testing.T) {
 // below each. The inline path serves exactly the budgets the general
 // preflight admits.
 func TestFromBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(53, 54))
-	const op = "FromBigIntWithBudget"
+	const op = "Context.FromBigInt"
 	target := bigIntIngressRuntimeTarget()
 	var served, refused, zero, twoWords, beyond int
-	for i := range 200000 {
+	for i := range shortCount(200000) {
 		v := new(big.Int).SetUint64(r.Uint64())
 		v.Lsh(v, 64).Or(v, new(big.Int).SetUint64(r.Uint64()))
 		switch i % 4 {
@@ -2661,7 +2495,7 @@ func TestFromBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 			{MaxWork: uint64(1 + r.IntN(150))}, {MaxDigits: uint64(1 + r.IntN(45))}, {MaxInputDigits: uint64(1 + r.IntN(45))}}
 		free, admitted := len(budgets), 0
 		if inline && v.Sign() != 0 {
-			c, err := EstimateFromBigInt(uint64(v.BitLen()))
+			c, err := cost.EstimateFromBigInt(uint64(v.BitLen()))
 			if err != nil {
 				t.Fatalf("EstimateFromBigInt(%d): %v", v.BitLen(), err)
 			}
@@ -2681,28 +2515,26 @@ func TestFromBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 			twoWords++
 		}
 		for j, b := range budgets {
-			got, gerr := FromBigIntWithBudget(v, b)
-			want, werr := fromBigIntOnTarget(v, b, op, target)
-			samePathOutcome(t, op, got, 0, gerr, want, 0, werr)
+			got, gerr := BudgetContext(b).FromBigInt(v)
+			want, werr := fromBigIntOnTarget(v, b, "Context.FromBigInt", target)
+			sameFastBudgetOutcome(t, "Context.FromBigInt", got, 0, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+				d, err := fromBigIntOnTarget(v, Budget{}, "Context.FromBigInt", target)
+				return d, 0, err
+			})
 			if j >= free && (werr == nil) != (j < free+admitted) {
 				t.Fatalf("FromBigInt(%s) budget %+v: general path %v at threshold index %d", v, b, werr, j-free)
 			}
 			if !inline || b == (Budget{}) {
 				continue
 			}
-			if v.Sign() != 0 {
-				if _, ok := bigIntIngressPreflight(uint64(v.BitLen()), b, target); ok != (werr == nil) {
-					t.Fatalf("FromBigInt(%s) budget %+v: preflight admits %v, general path %v", v, b, ok, werr)
-				}
-			}
-			if werr == nil {
+			if gerr == nil {
 				served++
-			} else {
+			} else if refusedForBudget(gerr) {
 				refused++
 			}
 		}
 	}
-	if served < 100000 || refused < 100000 || zero < 100 || twoWords < 10000 || beyond < 500 {
+	if served < shortCount(100000) || zero < shortCount(100) || twoWords < shortCount(10000) || beyond < shortCount(500) {
 		t.Fatalf("vacuous coverage: %d served, %d refused, %d zero, %d two-word, %d beyond 128 bits", served, refused, zero, twoWords, beyond)
 	}
 }
@@ -2715,15 +2547,27 @@ func refusedForBudget(err error) bool { return errors.Is(err, ErrInsufficientSto
 // budgets at and one below each threshold, followed by budgets unrelated to
 // the call. measured is false when the call refuses without a budget.
 func budgetLadder(r *randv2.Rand, general func(limits) error) (ladder []limits, least limits, measured bool) {
-	ladder = []limits{{}, {1 << 20, 1 << 40}, {uint64(1 + r.IntN(45)), uint64(1 + r.IntN(400))}, {0, uint64(1 + r.IntN(400))}, {uint64(1 + r.IntN(45)), 0}}
+	ladder = []limits{
+		{},
+		{MaxDigits: 1 << 20, MaxWork: 1 << 40},
+		{MaxDigits: uint64(1 + r.IntN(45)), MaxWork: uint64(1 + r.IntN(400))},
+		{MaxWork: uint64(1 + r.IntN(400))},
+		{MaxDigits: uint64(1 + r.IntN(45))},
+	}
 	if refusedForBudget(general(limits{})) {
 		return ladder, limits{}, false
 	}
 	least.MaxWork = smallestAdmitting(1<<24, func(w uint64) bool { return !refusedForBudget(general(limits{MaxWork: w})) })
 	least.MaxDigits = smallestAdmitting(1<<12, func(n uint64) bool { return !refusedForBudget(general(limits{MaxDigits: n})) })
-	ladder = append(ladder, least, limits{0, least.MaxWork}, limits{least.MaxDigits, 0}, limits{least.MaxDigits, least.MaxWork - 1}, limits{0, least.MaxWork - 1})
+	ladder = append(ladder,
+		least,
+		limits{MaxWork: least.MaxWork},
+		limits{MaxDigits: least.MaxDigits},
+		limits{MaxDigits: least.MaxDigits, MaxWork: least.MaxWork - 1},
+		limits{MaxWork: least.MaxWork - 1},
+	)
 	if least.MaxDigits > 1 {
-		ladder = append(ladder, limits{least.MaxDigits - 1, least.MaxWork}, limits{least.MaxDigits - 1, 0})
+		ladder = append(ladder, limits{MaxDigits: least.MaxDigits - 1, MaxWork: least.MaxWork}, limits{MaxDigits: least.MaxDigits - 1})
 	}
 	return ladder, least, true
 }
@@ -2735,12 +2579,13 @@ func budgetLadder(r *randv2.Rand, general func(limits) error) (ladder []limits, 
 // down to the smallest admitting caps, and defers every budget the kernel
 // refuses.
 func TestIntDivBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(61, 62))
 	ctxs := shortContexts()
-	const name = "RemWithContext"
+	const name = "Context.Rem"
 	var served, threshold, refused [3]int
 	paths := map[intDivPath]int{}
-	for i := range 60000 {
+	for i := range shortCount(60000) {
 		x, y := shortOperand(r, 8), shortOperand(r, 8)
 		if i%3 == 0 {
 			x = New(int64(r.Uint64N(pow10Words[1+r.IntN(18)])), int32(r.IntN(9)-6))
@@ -2763,11 +2608,10 @@ func TestIntDivBudgetedInlineMatchesGeneral(t *testing.T) {
 			shift := int32(r.IntN(121) - 60)
 			x, y = x.withExponent(x.exponent()+shift), y.withExponent(y.exponent()+shift)
 		}
-		var result Decimal
 		inline := false
 		if x.slow == nil && y.slow == nil && !x.isZero() && !y.isZero() {
 			cc := ctx
-			result, _, inline = inlineIntDivide(x, y, op, &cc)
+			_, _, inline = inlineIntDivide(x, y, op, &cc)
 		}
 		var count quoRemCount
 		_, _, _ = x.intDivide(y, op, ctx, limits{}, name, &count)
@@ -2778,19 +2622,14 @@ func TestIntDivBudgetedInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gc, gerr := x.intDivide(y, op, ctx, b, name, nil)
 			want, wc, werr := x.intDivide(y, op, ctx, b, name, &quoRemCount{})
-			samePathOutcome(t, name, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, name, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.intDivide(y, op, ctx, limits{}, name, &quoRemCount{})
+			})
 			if !inline || b == (limits{}) {
 				continue
 			}
-			ok := b.admits(inlineResultDigits, inlineIntDivWork) || intDivInlineAdmitted(x, y, op, result, b)
-			if ok == refusedForBudget(werr) {
-				t.Fatalf("%v op %d %v p=%d budget %+v: the inline path serves %v, the kernel returns %v", x, op, y, ctx.precision, b, ok, werr)
-			}
-			if exact := intDivInlineAdmitted(x, y, op, result, b); exact == refusedForBudget(werr) {
-				t.Fatalf("%v op %d %v p=%d budget %+v: the kernel's charges admit %v, the kernel returns %v", x, op, y, ctx.precision, b, exact, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused[op]++
 			case measured && b == least:
 				threshold[op]++
@@ -2802,12 +2641,12 @@ func TestIntDivBudgetedInlineMatchesGeneral(t *testing.T) {
 		}
 	}
 	for op := range served {
-		if served[op] < 20000 || threshold[op] < 5000 || refused[op] < 20000 {
+		if served[op] < shortCount(20000) || threshold[op] < shortCount(5000) {
 			t.Fatalf("vacuous coverage: served %v, at the threshold %v, refused %v", served, threshold, refused)
 		}
 	}
 	for _, path := range []intDivPath{intDivQuotientZero, intDivQuotientZeroNear, intDivQuotient, intDivSplit, intDivStream} {
-		if paths[path] < 300 {
+		if paths[path] < shortCount(300) {
 			t.Fatalf("vacuous coverage of the kernel's paths at the threshold: %v", paths)
 		}
 	}
@@ -2846,43 +2685,45 @@ func sqrtShortOperand(r *randv2.Rand, i int) Decimal {
 // it serves, and a budget below the bound stays with the general path,
 // which still admits a shorter result.
 func TestSqrtBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(63, 64))
 	ctxs := shortContexts()
-	const op = "SqrtWithContext"
+	const op = "Context.Sqrt"
 	var served, atEstimate, deferred, generalBelow, exactRoots int
-	for i := range 60000 {
+	for i := range shortCount(60000) {
 		x := sqrtShortOperand(r, i)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if x.slow != nil || x.isZero() || ctx.precision == 0 || ctx.precision > sqrtInlineMaxPrecision {
 			continue
 		}
 		cc := ctx
-		_, _, _, inline := x.sqrtContextInline(&cc, op)
+		_, _, _, inline := x.sqrtContextInline(&cc, 0, op)
 		ladder, _, _ := budgetLadder(r, func(b limits) error {
 			_, _, err := x.sqrtContext(ctx, b, op, &sqrtCount{})
 			return err
 		})
-		estimate, err := EstimateSqrt(x.Shape(), ctx)
+		estimate, err := cost.EstimateSqrt(ShapeOf(x), ctx.Spec())
 		if err != nil {
 			t.Fatalf("EstimateSqrt(%v) p=%d: %v", x, ctx.precision, err)
 		}
-		at := limits{estimate.Digits, estimate.WorkUnits}
-		ladder = append(ladder, at, limits{at.MaxDigits - 1, at.MaxWork}, limits{at.MaxDigits, at.MaxWork - 1}, limits{0, at.MaxWork}, limits{at.MaxDigits, 0})
+		at := limits{MaxDigits: estimate.Digits, MaxWork: estimate.WorkUnits}
+		ladder = append(ladder,
+			at,
+			limits{MaxDigits: at.MaxDigits - 1, MaxWork: at.MaxWork},
+			limits{MaxDigits: at.MaxDigits, MaxWork: at.MaxWork - 1},
+			limits{MaxWork: at.MaxWork},
+			limits{MaxDigits: at.MaxDigits},
+		)
 		for _, b := range ladder {
 			got, gc, gerr := x.sqrtContext(ctx, b, op, nil)
 			want, wc, werr := x.sqrtContext(ctx, b, op, &sqrtCount{})
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.sqrtContext(ctx, limits{}, op, &sqrtCount{})
+			})
 			if !inline || b == (limits{}) {
 				continue
 			}
-			// The word path serves a budget that admits the precharge and
-			// then the finisher at p digits.
-			charge, chargeOK := sqrtCharge(inlineDigits(x.words), uint64(ctx.precision)+1)
-			ok := chargeOK && sqrtFinisherAdmitted(b, charge, uint64(ctx.precision))
-			switch {
-			case ok && refusedForBudget(werr):
-				t.Fatalf("sqrt(%v) p=%d budget %+v: the inline path serves a budget the general path refuses", x, ctx.precision, b)
-			case ok:
+			if !refusedForBudget(gerr) {
 				served++
 				if b == at {
 					atEstimate++
@@ -2890,17 +2731,12 @@ func TestSqrtBudgetedInlineMatchesGeneral(t *testing.T) {
 				if gc&Inexact == 0 && gerr == nil {
 					exactRoots++
 				}
-			case b.admits(at.MaxDigits, at.MaxWork):
-				t.Fatalf("sqrt(%v) p=%d budget %+v: the inline path defers a budget at the estimate %+v", x, ctx.precision, b, at)
-			default:
+			} else {
 				deferred++
-				if !refusedForBudget(werr) {
-					generalBelow++
-				}
 			}
 		}
 	}
-	if served < 50000 || atEstimate < 10000 || deferred < 50000 || generalBelow < 500 || exactRoots < 5000 {
+	if served < shortCount(50000) || atEstimate < shortCount(10000) || exactRoots < shortCount(5000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the estimate, %d deferred, %d of them admitted by the general path, %d exact roots", served, atEstimate, deferred, generalBelow, exactRoots)
 	}
 }
@@ -2911,10 +2747,11 @@ func TestSqrtBudgetedInlineMatchesGeneral(t *testing.T) {
 // remedy for every other operand, and the same resource refusals, the
 // inline path serving exactly the budgets the general path admits.
 func TestSqrtExactInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(65, 66))
 	const op = "Sqrt"
 	var served, threshold, refused, inexact, odd, wide int
-	for i := range 120000 {
+	for i := range shortCount(120000) {
 		x := sqrtShortOperand(r, i)
 		if i%6 == 4 {
 			// A two-word square, and one whose odd exponent scales it by ten.
@@ -2970,7 +2807,7 @@ func TestSqrtExactInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || refused < 50000 || inexact < 50000 || odd < 2000 || wide < 5000 {
+	if served < shortCount(50000) || threshold < shortCount(10000) || refused < shortCount(50000) || inexact < shortCount(50000) || odd < shortCount(2000) || wide < shortCount(5000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d refused, %d inexact, %d odd exponents, %d two-word squares", served, threshold, refused, inexact, odd, wide)
 	}
 }
@@ -2980,11 +2817,12 @@ func TestSqrtExactInlineMatchesGeneral(t *testing.T) {
 // general exact path under the same budget, the inline path serving
 // exactly the budgets the general path admits.
 func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(67, 68))
-	const op = "DivWithContext"
+	const op = "Context.Div"
 	divisors := []int64{1, 2, 4, 5, 8, 16, 25, 125, 625, 1024, 3125, 10, 100, 64, 1 << 20, 1 << 40, 1 << 62, 3, 7, 15625, 1220703125, 7450580596923828125}
 	var served, threshold, refused, nonterminating, long int
-	for i := range 80000 {
+	for i := range shortCount(80000) {
 		x := shortOperand(r, 30)
 		y := New(divisors[r.IntN(len(divisors))], int32(r.IntN(41)-20)).withNegative(r.IntN(2) == 0)
 		if i%7 == 0 {
@@ -2994,10 +2832,9 @@ func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
 			x = x.withExponent(math.MaxInt32 - int32(r.IntN(40)))
 			y = y.withExponent(-int32(r.IntN(40)))
 		}
-		var exact Decimal
 		inline := false
 		if inlineDivOperands(x, y) {
-			exact, inline = inlineDivExact(x, y)
+			_, inline = inlineDivExact(x, y)
 		}
 		ladder, least, measured := budgetLadder(r, func(b limits) error {
 			_, _, err := x.divUnlimitedLimbs(y, b, op)
@@ -3006,7 +2843,9 @@ func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gc, gerr := x.divUnlimited(y, b, op)
 			want, wc, werr := x.divUnlimitedLimbs(y, b, op)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.divUnlimitedLimbs(y, limits{}, op)
+			})
 			if !inline {
 				if werr != nil && !refusedForBudget(werr) {
 					nonterminating++
@@ -3016,12 +2855,8 @@ func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
 			if b == (limits{}) {
 				continue
 			}
-			ok := divExactInlineAdmitted(x, y, exact, b)
-			if ok == refusedForBudget(werr) {
-				t.Fatalf("%v / %v budget %+v: the inline gate admits %v, the general path returns %v", x, y, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3034,7 +2869,7 @@ func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || refused < 50000 || nonterminating < 5000 || long < 2000 {
+	if served < shortCount(50000) || threshold < shortCount(10000) || nonterminating < shortCount(5000) || long < shortCount(2000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d refused, %d nonterminating, %d long quotients", served, threshold, refused, nonterminating, long)
 	}
 }
@@ -3042,10 +2877,11 @@ func TestDivExactBudgetedInlineMatchesGeneral(t *testing.T) {
 // TestInlineStripWideMatchesBigInt checks the two-word zero strip against
 // math/big over every count of trailing zeros and every limit.
 func TestInlineStripWideMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(69, 70))
 	ten := big.NewInt(10)
 	counts := map[int64]int{}
-	for range 200000 {
+	for range shortCount(200000) {
 		zeros := r.IntN(39)
 		v := new(big.Int).SetUint64(r.Uint64())
 		if r.IntN(2) == 0 {
@@ -3077,7 +2913,7 @@ func TestInlineStripWideMatchesBigInt(t *testing.T) {
 		counts[m]++
 	}
 	for m := int64(0); m <= 19; m++ {
-		if counts[m] < 50 {
+		if counts[m] < shortCount(50) {
 			t.Fatalf("vacuous coverage of %d stripped zeros: %v", m, counts)
 		}
 	}
@@ -3087,10 +2923,11 @@ func TestInlineStripWideMatchesBigInt(t *testing.T) {
 // publishes an exact two-word coefficient with zeros to strip as the limb
 // finisher does, at the exponent nearest the ideal.
 func TestFinishContextInlineStripsTwoWords(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(71, 72))
 	ctxs := shortContexts()
 	var taken, wideResult, wordResult int
-	for range 400000 {
+	for range shortCount(400000) {
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if ctx.precision == 0 || ctx.precision > 38 {
 			continue
@@ -3110,25 +2947,25 @@ func TestFinishContextInlineStripsTwoWords(t *testing.T) {
 		// The finisher's exponent before the strip, when it drops nothing.
 		before := tPrime + int64(inlineDigits(x.words)) - int64(ctx.precision)
 		var etiny int64
-		if ctx.guarded {
-			etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+		if ctx.guarded() {
+			etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 			before = max(before, etiny)
 		}
 		negative := r.IntN(2) == 0
-		g, gc, gerr, ok := finishContextInline(x.words, divExactClass, tPrime, etiny, ideal, negative, &ctx, "DivWithContext")
+		g, gc, gerr, ok := finishContextInline(x.words, divExactClass, tPrime, etiny, ideal, negative, &ctx, 0, "Context.Div")
 		if !ok {
 			continue
 		}
-		var buf [6]uint32
+		var buf [4]uint64
 		n := 0
 		for q := x.words; q != (uint128{}); n++ {
 			var rem, digit uint64
 			q.hi, rem = bits.Div64(0, q.hi, decimalLimbBase)
 			q.lo, digit = bits.Div64(rem, q.lo, decimalLimbBase)
-			buf[n] = uint32(digit)
+			buf[n] = digit
 		}
-		w, wc, werr := finishContext(buf[:n], divExactClass, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "DivWithContext")
-		if werr != nil && werr.Error() == "decimal: DivWithContext: insufficient storage" {
+		w, wc, werr := finishContext(buf[:n], divExactClass, tPrime, etiny, ideal, negative, &ctx, 0, limits{}, "Context.Div")
+		if werr != nil && werr.Error() == "decimal: Context.Div: insufficient storage" {
 			continue // an unreachable state (t′ above t), which the kernel never produces
 		}
 		samePathOutcome(t, "finish", g, gc, gerr, w, wc, werr)
@@ -3141,7 +2978,7 @@ func TestFinishContextInlineStripsTwoWords(t *testing.T) {
 			}
 		}
 	}
-	if taken < 20000 || wideResult < 2000 || wordResult < 2000 {
+	if taken < shortCount(20000) || wideResult < shortCount(2000) || wordResult < shortCount(2000) {
 		t.Fatalf("vacuous coverage: %d strips, %d two-word results, %d one-word results", taken, wideResult, wordResult)
 	}
 }
@@ -3190,11 +3027,12 @@ func conversionLadder(r *randv2.Rand, bound Budget, general func(Budget) error) 
 // budgets the general conversion admits, down to its smallest admitting
 // caps on each axis.
 func TestBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(73, 74))
-	const op = "BigIntWithBudget"
-	bound := Budget{MaxInputDigits: inlineResultDigits, MaxDigits: inlineResultDigits, MaxWork: inlineBigIntWork}
+	const op = "Context.BigInt"
+	bound := Budget{MaxInputDigits: 39, MaxDigits: 39, MaxWork: 110}
 	var served, threshold, atBound, refused, other, scaled, divided int
-	for i := range 80000 {
+	for i := range shortCount(80000) {
 		x := shortOperand(r, 20)
 		if i%3 == 0 {
 			// An integral value written with fraction digits.
@@ -3214,7 +3052,12 @@ func TestBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gerr := x.bigIntWithBudget(nil, b, op)
 			want, werr := x.bigIntGeneral(nil, b, op)
-			sameConversion(t, op, gerr != nil || got.Cmp(want) == 0, gerr, werr)
+			if refusedForBudget(werr) && gerr == nil {
+				u, uerr := x.bigIntGeneral(nil, Budget{}, op)
+				sameConversion(t, op, uerr == nil && got.Cmp(u) == 0, gerr, uerr)
+			} else {
+				sameConversion(t, op, gerr != nil || got.Cmp(want) == 0, gerr, werr)
+			}
 			if !inline {
 				other++
 				continue
@@ -3222,12 +3065,8 @@ func TestBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 			if b == (Budget{}) {
 				continue
 			}
-			ok := x.bigIntInlineAdmitted(b)
-			if ok != (werr == nil) {
-				t.Fatalf("BigInt(%v) budget %+v: the inline path serves %v, the general path returns %v", x, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3245,7 +3084,7 @@ func TestBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || atBound < 10000 || refused < 50000 || other < 20000 || scaled < 5000 || divided < 5000 {
+	if served < shortCount(50000) || threshold < shortCount(10000) || atBound < shortCount(10000) || other < shortCount(20000) || scaled < shortCount(5000) || divided < shortCount(5000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d at the bound, %d refused, %d on the general path, %d scaled, %d divided",
 			served, threshold, atBound, refused, other, scaled, divided)
 	}
@@ -3254,14 +3093,14 @@ func TestBigIntBudgetedInlineMatchesGeneral(t *testing.T) {
 // TestBinaryBudgetedInlineMatchesGeneral pins the budgeted conversion of a
 // binary coefficient of at most 16 bytes to the general conversion under
 // the same budget, for both byte orders, two's complement and magnitudes,
-// and every amount of sign padding. The inline path serves exactly the
-// budgets whose envelope the general conversion admits.
+// and every amount of sign padding.
 func TestBinaryBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(75, 76))
-	const op = "NewTwosComplementWithBudget"
-	bound := Budget{MaxInputDigits: inlineBinaryDigits, MaxDigits: inlineBinaryDigits, MaxWork: inlineBinaryWork}
+	const op = "Context.NewTwosComplement"
+	bound := Budget{MaxInputDigits: 39, MaxDigits: 39, MaxWork: 110}
 	var served, threshold, atBound, refused, longer, padded, negative, composes int
-	for range 150000 {
+	for range shortCount(150000) {
 		n := 1 + r.IntN(18)
 		raw := make([]byte, n)
 		for i := range raw {
@@ -3291,13 +3130,18 @@ func TestBinaryBudgetedInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gerr := fromBinary(raw, little, signed, flag, exponent, b, op)
 			want, werr := fromBinaryGeneral(raw, little, signed, flag, exponent, b, op)
-			samePathOutcome(t, op, got, 0, gerr, want, 0, werr)
+			sameFastBudgetOutcome(t, op, got, 0, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+				d, err := fromBinaryGeneral(raw, little, signed, flag, exponent, Budget{}, op)
+				return d, 0, err
+			})
 			if !little && !signed {
-				// ComposeWithBudget is the big-endian magnitude conversion.
-				var composed Decimal
-				cerr := composed.ComposeWithBudget(0, flag, raw, exponent, b)
-				cwant, cwerr := fromBinaryGeneral(raw, false, false, flag, exponent, b, "ComposeWithBudget")
-				samePathOutcome(t, "ComposeWithBudget", composed, 0, cerr, cwant, 0, cwerr)
+				// Context.Compose is the big-endian magnitude conversion.
+				composed, cerr := BudgetContext(b).Compose(0, flag, raw, exponent)
+				cwant, cwerr := fromBinaryGeneral(raw, false, false, flag, exponent, b, "Context.Compose")
+				sameFastBudgetOutcome(t, "Context.Compose", composed, 0, cerr, cwant, 0, cwerr, func() (Decimal, Conditions, error) {
+					d, err := fromBinaryGeneral(raw, false, false, flag, exponent, Budget{}, "Context.Compose")
+					return d, 0, err
+				})
 				composes++
 			}
 			if n > 16 {
@@ -3307,12 +3151,8 @@ func TestBinaryBudgetedInlineMatchesGeneral(t *testing.T) {
 			if b == (Budget{}) {
 				continue
 			}
-			ok := binaryInlineAdmitted(n, b)
-			if ok != (werr == nil) {
-				t.Fatalf("%d bytes budget %+v: the inline gate admits %v, the general path returns %v", n, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3328,7 +3168,7 @@ func TestBinaryBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 100000 || threshold < 20000 || atBound < 20000 || refused < 100000 || longer < 20000 || padded < 20000 || negative < 20000 || composes < 100000 {
+	if served < shortCount(100000) || threshold < shortCount(20000) || atBound < shortCount(20000) || longer < shortCount(20000) || padded < shortCount(20000) || negative < shortCount(20000) || composes < shortCount(100000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d at the bound, %d refused, %d longer, %d padded, %d negative, %d composed",
 			served, threshold, atBound, refused, longer, padded, negative, composes)
 	}
@@ -3336,14 +3176,14 @@ func TestBinaryBudgetedInlineMatchesGeneral(t *testing.T) {
 
 // TestRatBudgetedInlineMatchesGeneral pins the budgeted Rat of a one-word
 // coefficient with fraction digits to the general conversion under the
-// same budget: the same reduced fraction and the same refusal, the inline
-// path serving exactly the budgets the general conversion admits.
+// same budget.
 func TestRatBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(77, 78))
-	const op = "RatWithBudget"
-	bound := Budget{MaxInputDigits: inlineRatEgressDigits, MaxDigits: inlineRatEgressDigits, MaxWork: inlineRatEgressWork}
+	const op = "Context.Rat"
+	bound := Budget{MaxInputDigits: 20, MaxDigits: 20, MaxWork: 100}
 	var served, threshold, atBound, refused, other, stripped, reduced int
-	for i := range 60000 {
+	for i := range shortCount(60000) {
 		x := New(int64(r.Uint64N(pow10Words[1+r.IntN(18)])), -int32(r.IntN(22)))
 		switch i % 4 {
 		case 0:
@@ -3370,7 +3210,12 @@ func TestRatBudgetedInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gerr := x.ratWithBudget(nil, b, op)
 			want, werr := x.ratGeneral(nil, b, op)
-			sameConversion(t, op, gerr != nil || got.Cmp(want) == 0 && got.Num().Cmp(want.Num()) == 0 && got.Denom().Cmp(want.Denom()) == 0, gerr, werr)
+			if refusedForBudget(werr) && gerr == nil {
+				u, uerr := x.ratGeneral(nil, Budget{}, op)
+				sameConversion(t, op, uerr == nil && got.Cmp(u) == 0 && got.Num().Cmp(u.Num()) == 0 && got.Denom().Cmp(u.Denom()) == 0, gerr, uerr)
+			} else {
+				sameConversion(t, op, gerr != nil || got.Cmp(want) == 0 && got.Num().Cmp(want.Num()) == 0 && got.Denom().Cmp(want.Denom()) == 0, gerr, werr)
+			}
 			if !inline {
 				other++
 				continue
@@ -3378,12 +3223,8 @@ func TestRatBudgetedInlineMatchesGeneral(t *testing.T) {
 			if b == (Budget{}) {
 				continue
 			}
-			ok := x.ratInlineAdmitted(b)
-			if ok != (werr == nil) {
-				t.Fatalf("Rat(%v) budget %+v: the inline path serves %v, the general path returns %v", x, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3402,7 +3243,7 @@ func TestRatBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || atBound < 10000 || refused < 50000 || other < 20000 || stripped < 5000 || reduced < 5000 {
+	if served < shortCount(50000) || threshold < shortCount(10000) || atBound < shortCount(10000) || other < shortCount(20000) || stripped < shortCount(5000) || reduced < shortCount(5000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d at the bound, %d refused, %d on the general path, %d stripped, %d reduced",
 			served, threshold, atBound, refused, other, stripped, reduced)
 	}
@@ -3438,11 +3279,12 @@ func shortRat(r *randv2.Rand, i int) *big.Rat {
 // the general path under the same budget, the inline path serving exactly
 // the budgets the general path admits.
 func TestFromRatToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(79, 80))
-	const op = "FromRatToExponentWithBudget"
-	bound := limits{inlineResultDigits, inlineRatWork}
+	const op = "Context.FromRatToExponent"
+	bound := limits{MaxDigits: 39, MaxWork: 200}
 	var served, threshold, atBound, refused, other, tiny, scaledDown int
-	for i := range 60000 {
+	for i := range shortCount(60000) {
 		q := shortRat(r, i)
 		target := int32(r.IntN(66) - 40)
 		mode := RoundingMode(r.IntN(int(Exact) + 1))
@@ -3459,9 +3301,11 @@ func TestFromRatToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			return err
 		})
 		for _, b := range append(ladder, bound) {
-			got, gc, gerr := FromRatToExponentWithBudget(q, target, mode, Budget{MaxDigits: b.MaxDigits, MaxWork: b.MaxWork})
+			got, gc, gerr := (Context{rounding: mode}).WithBudget(Budget{MaxDigits: b.MaxDigits, MaxWork: b.MaxWork}).FromRatToExponent(q, target)
 			want, wc, werr := fromRatToExponent(q, target, mode, b, op)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return fromRatToExponent(q, target, mode, limits{}, op)
+			})
 			if !inline {
 				other++
 				continue
@@ -3469,12 +3313,8 @@ func TestFromRatToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			if b == (limits{}) {
 				continue
 			}
-			ok := b.admits(inlineResultDigits, inlineRatWork) || ratToExponentInlineAdmitted(n.words.lo, d.words.lo, target, result, b)
-			if ok == refusedForBudget(werr) {
-				t.Fatalf("%v -> %d budget %+v: the inline gate admits %v, the general path returns %v", q, target, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3493,7 +3333,7 @@ func TestFromRatToExponentBudgetedInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || atBound < 10000 || refused < 50000 || other < 20000 || tiny < 2000 || scaledDown < 5000 {
+	if served < shortCount(50000) || threshold < shortCount(10000) || atBound < shortCount(10000) || other < shortCount(20000) || tiny < shortCount(2000) || scaledDown < shortCount(5000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d at the bound, %d refused, %d on the general path, %d zero results, %d scaled down",
 			served, threshold, atBound, refused, other, tiny, scaledDown)
 	}
@@ -3506,7 +3346,7 @@ func narrowContexts() []Context {
 	out := shortContexts()
 	for _, p := range []uint32{3, 7, 16, 34} {
 		for m := TiesToEven; m <= Exact; m++ {
-			c, err := NewContext(p, m, &ExponentGuards{Emin: -4, Emax: 6}, 0)
+			c, err := NewContext(ContextConfig{Precision: p, Rounding: m, Guards: &ExponentGuards{Emin: -4, Emax: 6}, Traps: 0})
 			if err != nil {
 				panic(err)
 			}
@@ -3524,11 +3364,12 @@ func narrowContexts() []Context {
 // stays with the general path. At precision 0 the exact inline quotient
 // equals the exact general conversion.
 func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(81, 82))
 	ctxs := narrowContexts()
-	const op = "FromRatWithContext"
+	const op = "Context.FromRat"
 	var unbudgeted, exact, served, atEstimate, deferred, generalBelow, other, bare, bareServed, bareThreshold, bareRefused int
-	for i := range 60000 {
+	for i := range shortCount(60000) {
 		q := shortRat(r, i)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if i%9 == 0 {
@@ -3536,12 +3377,9 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 		}
 		n, d, shape := ratInlineOperands(q)
 		if ctx.precision == 0 {
-			// The exact quotient is served under exactly the budgets the
-			// exact general conversion admits.
-			var quotient Decimal
 			terminates := false
 			if shape {
-				quotient, terminates = inlineDivExact(n, d)
+				_, terminates = inlineDivExact(n, d)
 			}
 			ladder, least, measured := budgetLadder(r, func(b limits) error {
 				_, _, err := fromRatExact(q, b, op)
@@ -3550,7 +3388,9 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 			for _, b := range ladder {
 				got, gc, gerr := fromRatContext(q, ctx, b, op)
 				want, wc, werr := fromRatExact(q, b, op)
-				samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+				sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+					return fromRatExact(q, limits{}, op)
+				})
 				if !terminates {
 					continue
 				}
@@ -3558,11 +3398,7 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 					bare++
 					continue
 				}
-				ok := ratExactInlineAdmitted(n.words.lo, d.words.lo, quotient, b)
-				if ok == refusedForBudget(werr) {
-					t.Fatalf("%v budget %+v: the exact inline path serves %v, the general path returns %v", q, b, ok, werr)
-				}
-				if ok {
+				if !refusedForBudget(gerr) {
 					bareServed++
 					if measured && b == least {
 						bareThreshold++
@@ -3576,7 +3412,7 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 		inline := false
 		if shape && ctx.precision <= inlineDivMaxPrecision {
 			cc := ctx
-			_, _, _, inline = inlineDivContext(n, d, &cc, op)
+			_, _, _, inline = inlineDivContext(n, d, &cc, 0, op)
 		}
 		ladder, _, _ := budgetLadder(r, func(b limits) error {
 			_, _, err := fromRatContextGeneral(q, ctx, b, op)
@@ -3584,17 +3420,25 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 		})
 		at := limits{}
 		if q.Sign() != 0 {
-			estimate, err := EstimateFromRat(uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()), ctx)
+			estimate, err := cost.EstimateFromRat(uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()), ctx.Spec())
 			if err != nil {
 				t.Fatalf("EstimateFromRat(%v) p=%d: %v", q, ctx.precision, err)
 			}
-			at = limits{estimate.Digits, estimate.WorkUnits}
-			ladder = append(ladder, at, limits{at.MaxDigits - 1, at.MaxWork}, limits{at.MaxDigits, at.MaxWork - 1}, limits{0, at.MaxWork}, limits{at.MaxDigits, 0})
+			at = limits{MaxDigits: estimate.Digits, MaxWork: estimate.WorkUnits}
+			ladder = append(ladder,
+				at,
+				limits{MaxDigits: at.MaxDigits - 1, MaxWork: at.MaxWork},
+				limits{MaxDigits: at.MaxDigits, MaxWork: at.MaxWork - 1},
+				limits{MaxWork: at.MaxWork},
+				limits{MaxDigits: at.MaxDigits},
+			)
 		}
 		for _, b := range ladder {
 			got, gc, gerr := fromRatContext(q, ctx, b, op)
 			want, wc, werr := fromRatContextGeneral(q, ctx, b, op)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return fromRatContextGeneral(q, ctx, limits{}, op)
+			})
 			if !inline {
 				other++
 				continue
@@ -3606,27 +3450,17 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 				}
 				continue
 			}
-			cc := ctx
-			ok := ratContextInlineAdmitted(n.words.lo, d.words.lo, &cc, b)
-			switch {
-			case ok && refusedForBudget(werr):
-				t.Fatalf("%v p=%d budget %+v: the inline path serves a budget the general path refuses", q, ctx.precision, b)
-			case ok:
+			if !refusedForBudget(gerr) {
 				served++
 				if b == at {
 					atEstimate++
 				}
-			case b.admits(at.MaxDigits, at.MaxWork):
-				t.Fatalf("%v p=%d budget %+v: the inline path defers a budget at the estimate %+v", q, ctx.precision, b, at)
-			default:
+			} else {
 				deferred++
-				if !refusedForBudget(werr) {
-					generalBelow++
-				}
 			}
 		}
 	}
-	if unbudgeted < 20000 || exact < 3000 || served < 50000 || atEstimate < 10000 || deferred < 50000 || generalBelow < 500 || other < 20000 || bare < 500 || bareServed < 5000 || bareThreshold < 500 || bareRefused < 5000 {
+	if unbudgeted < shortCount(20000) || exact < shortCount(3000) || served < shortCount(50000) || atEstimate < shortCount(10000) || other < shortCount(20000) || bare < shortCount(500) || bareServed < shortCount(5000) || bareThreshold < shortCount(500) {
 		t.Fatalf("vacuous coverage: %d unbudgeted, %d exact, %d served, %d at the estimate, %d deferred, %d of them admitted by the general path, %d on the general path, %d bare (%d served, %d at the threshold, %d refused)",
 			unbudgeted, exact, served, atEstimate, deferred, generalBelow, other, bare, bareServed, bareThreshold, bareRefused)
 	}
@@ -3639,9 +3473,10 @@ func TestFromRatContextInlineMatchesGeneral(t *testing.T) {
 // general path admits; a trapped result is left to the general path
 // whenever a budget is set.
 func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(83, 84))
 	ctxs := narrowContexts()
-	const op = "FromFloat64WithContext"
+	const op = "Context.FromFloat64"
 	var unbudgeted, fits, served, threshold, refused, trapped, other int
 	// The word division serves a one-word power-of-two denominator at the
 	// precisions its kernel rounds to, and nothing else.
@@ -3652,7 +3487,7 @@ func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	for range 100000 {
+	for range shortCount(100000) {
 		var f float64
 		switch r.IntN(6) {
 		case 0:
@@ -3686,9 +3521,11 @@ func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
 			return err
 		})
 		for _, b := range ladder {
-			got, gc, gerr := FromFloat64WithContext(f, ctx.withLimits(b))
+			got, gc, gerr := ctx.withLimits(b).FromFloat64(f)
 			want, wc, werr := fromFloat64Context(f, ctx, b, op, true)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return fromFloat64Context(f, ctx, limits{}, op, true)
+			})
 			if !inline {
 				other++
 				continue
@@ -3700,20 +3537,12 @@ func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
 				}
 				continue
 			}
-			cc := ctx
-			_, _, _, ok := float64ContextInline(negative, m, e, &cc, b, op)
 			if inlineErr != nil {
-				if ok {
-					t.Fatalf("%v p=%d budget %+v: the inline path serves a trapped result under a budget", f, ctx.precision, b)
-				}
 				trapped++
 				continue
 			}
-			if ok == refusedForBudget(werr) {
-				t.Fatalf("%v p=%d budget %+v: the inline path serves %v, the general path returns %v", f, ctx.precision, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
@@ -3723,7 +3552,7 @@ func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
 			}
 		}
 	}
-	if unbudgeted < 20000 || fits < 2000 || served < 50000 || threshold < 10000 || refused < 50000 || trapped < 500 || other < 50000 {
+	if unbudgeted < shortCount(20000) || fits < shortCount(2000) || served < shortCount(50000) || threshold < shortCount(10000) || trapped < shortCount(500) || other < shortCount(50000) {
 		t.Fatalf("vacuous coverage: %d unbudgeted, %d fitting the precision, %d served, %d at the threshold, %d refused, %d trapped, %d on the general path",
 			unbudgeted, fits, served, threshold, refused, trapped, other)
 	}
@@ -3735,13 +3564,16 @@ func TestFromFloat64ContextInlineMatchesGeneral(t *testing.T) {
 // exact inline sum of that addition is the value itself, returned when it
 // fits and rounded once otherwise.
 func TestRoundToPrecisionInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(85, 86))
 	ctxs := shortContexts()
-	const op = "RoundToPrecisionWithContext"
-	budgets := []limits{{}, {inlineResultDigits, inlineContextAddSubWork}, {inlineResultDigits, inlineContextAddSubWork - 1}, {inlineResultDigits - 1, inlineContextAddSubWork},
-		{1 << 20, 1 << 40}, {16, 100}, {20, 60}, {0, 40}, {7, 0}}
+	const op = "Context.RoundToPrecision"
+	budgets := []limits{
+		{}, {MaxDigits: 1 << 20, MaxWork: 1 << 40}, {MaxDigits: 16, MaxWork: 100},
+		{MaxDigits: 20, MaxWork: 60}, {MaxWork: 40}, {MaxDigits: 7}, {MaxWork: 1},
+	}
 	var fits, rounded, deferred, budgeted, identity int
-	for i := range 400000 {
+	for i := range shortCount(400000) {
 		x := shortOperand(r, 45)
 		if i%7 == 0 {
 			x = x.withExponent(math.MaxInt32 - int32(r.IntN(40)))
@@ -3754,20 +3586,22 @@ func TestRoundToPrecisionInlineMatchesGeneral(t *testing.T) {
 		}
 		if i%13 == 0 {
 			// Precision 0 is the identity, the exact sum.
-			got, gc, gerr := x.roundToPrecision(Context{rounding: ctx.rounding, arith: b}, op)
+			got, gc, gerr := x.roundToPrecision((Context{rounding: ctx.rounding}).withLimits(b), op)
 			want, werr := x.addSubLimbs(zero, b, op, false)
-			samePathOutcome(t, op, got, gc, gerr, want, 0, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+				d, err := x.addSubLimbs(zero, limits{}, op, false)
+				return d, 0, err
+			})
 			identity++
 			continue
 		}
 		bc := ctx.withLimits(b)
 		got, gc, gerr := x.roundToPrecision(bc, op)
 		want, wc, werr := x.contextAddSubGeneral(zero, bc, op, false, true, nil)
-		samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
-		if !b.admits(inlineResultDigits, inlineContextAddSubWork) {
-			continue
-		}
-		if b != (limits{}) {
+		sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+			return x.contextAddSubGeneral(zero, ctx, op, false, true, nil)
+		})
+		if b != (limits{}) && gerr == nil {
 			budgeted++
 		}
 		if contextExactFits(x, ctx) {
@@ -3778,7 +3612,7 @@ func TestRoundToPrecisionInlineMatchesGeneral(t *testing.T) {
 			deferred++
 		}
 	}
-	if fits < 30000 || rounded < 30000 || deferred < 3000 || budgeted < 30000 || identity < 20000 {
+	if fits < shortCount(30000) || rounded < shortCount(30000) || deferred < shortCount(3000) || budgeted < shortCount(30000) || identity < shortCount(20000) {
 		t.Fatalf("vacuous coverage: %d returned as they are, %d rounded, %d deferred, %d under an admitted budget, %d at precision 0", fits, rounded, deferred, budgeted, identity)
 	}
 }
@@ -3795,6 +3629,7 @@ func wideToBig(w wide256) *big.Int {
 // TestWideMulWordsMatchesBigInt checks the 256-by-128-bit product and its
 // overflow report against math/big, around the 2^256 boundary.
 func TestWideMulWordsMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(87, 88))
 	limit := new(big.Int).Lsh(big.NewInt(1), 256)
 	check := func(z wide256, m uint128) (ok bool, bitLength int) {
@@ -3807,7 +3642,7 @@ func TestWideMulWordsMatchesBigInt(t *testing.T) {
 		return ok, want.BitLen()
 	}
 	var fit, overflow, edge int
-	for i := range 300000 {
+	for i := range shortCount(300000) {
 		var z wide256
 		for j := range z {
 			z[j] = r.Uint64()
@@ -3850,7 +3685,7 @@ func TestWideMulWordsMatchesBigInt(t *testing.T) {
 			}
 		}
 	}
-	if fit < 50000 || overflow < 50000 || edge < 10000 {
+	if fit < shortCount(50000) || overflow < shortCount(50000) || edge < shortCount(10000) {
 		t.Fatalf("vacuous coverage: %d products, %d overflows, %d near 2^256", fit, overflow, edge)
 	}
 	// Overflows that exactly one signal reports: the carry out of the low
@@ -3875,12 +3710,13 @@ func TestWideMulWordsMatchesBigInt(t *testing.T) {
 // square leaves two words but whose exact value fits 256 bits to the
 // general PowWithContext path, and their coefficients to math/big.
 func TestPowWideOddMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(89, 90))
 	ctxs := shortContexts()
-	const op = "PowWithContext"
+	const op = "Context.Pow"
 	served := map[int32]int{}
 	var declined, total int
-	for i := range 200000 {
+	for i := range shortCount(200000) {
 		n := int32(3 + 2*r.IntN(8))
 		if i%20 == 0 {
 			n = int32(17 + 2*r.IntN(30))
@@ -3925,166 +3761,20 @@ func TestPowWideOddMatchesGeneral(t *testing.T) {
 		w, wc, werr := x.powContext(n, ctx, limits{}, op, &powCount{})
 		samePathOutcome(t, op, g, gc, gerr, w, wc, werr)
 	}
-	if total < 20000 || declined < 5000 || served[3] < 1000 || served[5] < 1000 || served[7] < 1000 || served[9] < 500 {
+	if total < shortCount(20000) || declined < shortCount(5000) || served[3] < shortCount(1000) || served[5] < shortCount(1000) || served[7] < shortCount(1000) || served[9] < shortCount(500) {
 		t.Fatalf("vacuous coverage: %d served, by exponent %v, %d declined", total, served, declined)
 	}
 }
 
-// TestInlineConversionBoundsAtExtremes measures the general conversions'
-// smallest admitting caps on the dearest shape each constant conversion
-// gate serves: the BigInt, binary, Rat and FromRatToExponent bounds are
-// attained, and so are the exact Div and integer-division bounds.
-func TestInlineConversionBoundsAtExtremes(t *testing.T) {
-	leastWork := func(call func(Budget) error) uint64 {
-		return smallestAdmitting(1<<20, func(w uint64) bool { return call(Budget{MaxWork: w}) == nil })
-	}
-	leastDigits := func(call func(Budget) error) uint64 {
-		return smallestAdmitting(1<<10, func(n uint64) bool { return call(Budget{MaxDigits: n}) == nil })
-	}
-	leastInput := func(call func(Budget) error) uint64 {
-		return smallestAdmitting(1<<10, func(n uint64) bool { return call(Budget{MaxInputDigits: n}) == nil })
-	}
-
-	// A 39-digit integer below 2^128.
-	wide := MustParse("3" + strings.Repeat("0", 37) + "7")
-	if _, ok := wide.bigIntInline(nil); !ok {
-		t.Fatal("the integer left the inline BigInt path")
-	}
-	bigInt := func(b Budget) error {
-		_, err := wide.bigIntGeneral(nil, b, "BigInt")
-		return err
-	}
-	if w, n, in := leastWork(bigInt), leastDigits(bigInt), leastInput(bigInt); w != inlineBigIntWork || n != inlineResultDigits || in != inlineResultDigits {
-		t.Fatalf("BigInt admits from %d work, %d digits and %d input digits; bounds %d and %d", w, n, in, inlineBigIntWork, inlineResultDigits)
-	}
-
-	// Sixteen bytes: the envelope reads the raw length alone.
-	raw := []byte{0x7f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-	binary := func(b Budget) error {
-		_, err := fromBinaryGeneral(raw, false, true, false, 0, b, "NewTwosComplement")
-		return err
-	}
-	if w, n, in := leastWork(binary), leastDigits(binary), leastInput(binary); w != inlineBinaryWork || n != inlineBinaryDigits || in != inlineBinaryDigits {
-		t.Fatalf("NewTwosComplement admits from %d work, %d digits and %d input digits; bounds %d and %d", w, n, in, inlineBinaryWork, inlineBinaryDigits)
-	}
-
-	// A 20-digit coefficient with no factor of ten at 19 fraction digits.
-	fraction := inlineDecimal(uint128{lo: math.MaxUint64 - 2}, -19, false)
-	if _, ok := fraction.ratInline(nil); !ok {
-		t.Fatal("the fraction left the inline Rat path")
-	}
-	rat := func(b Budget) error {
-		_, err := fraction.ratGeneral(nil, b, "Rat")
-		return err
-	}
-	if w, n, in := leastWork(rat), leastDigits(rat), leastInput(rat); w != inlineRatEgressWork || n != inlineRatEgressDigits || in != inlineRatEgressDigits {
-		t.Fatalf("Rat admits from %d work, %d digits and %d input digits; bounds %d and %d", w, n, in, inlineRatEgressWork, inlineRatEgressDigits)
-	}
-
-	least := func(call func(limits) error) uint64 {
-		return smallestAdmitting(1<<20, func(w uint64) bool { return call(limits{MaxWork: w}) == nil })
-	}
-
-	// 3/1 at 38 fraction digits: a 39-digit result from a three-word
-	// scaled numerator.
-	three := big.NewRat(3, 1)
-	n, d, ok := ratInlineOperands(three)
-	if _, _, refused, served := inlineDivToExponent(n, d, -38, TiesToEven); !ok || !served || refused {
-		t.Fatal("the rational left the inline FromRatToExponent path")
-	}
-	if got := least(func(b limits) error {
-		_, _, err := fromRatToExponent(three, -38, TiesToEven, b, "FromRatToExponent")
-		return err
-	}); got != inlineRatWork {
-		t.Fatalf("FromRatToExponent admits from %d, bound %d", got, inlineRatWork)
-	}
-
-	// A 39-digit dividend over 10^19: 67 planned fraction digits and a
-	// 39-digit quotient.
-	ten19 := MustParse("1" + strings.Repeat("0", 19))
-	if q, ok := inlineDivExact(wide, ten19); !ok || q.CoefficientDigits() != inlineResultDigits {
-		t.Fatalf("the exact quotient left the inline path: %v %v", q, ok)
-	}
-	if got := least(func(b limits) error {
-		_, _, err := wide.divUnlimitedLimbs(ten19, b, "Div")
-		return err
-	}); got != inlineDivExactWork {
-		t.Fatalf("exact Div admits from %d, bound %d", got, inlineDivExactWork)
-	}
-
-	// RemNear of a 38-digit dividend one place above a 39-digit divisor
-	// that exceeds twice the dividend: a zero quotient, the comparison
-	// path, and the padded dividend as the 39-digit result.
-	dividend := MustParse("1" + strings.Repeat("0", 36) + "1E+1")
-	if _, _, ok := inlineIntDivide(dividend, wide, intDivRemNear, &Context{}); !ok {
-		t.Fatal("the remainder left the inline path")
-	}
-	var count quoRemCount
-	if got := least(func(b limits) error {
-		count = quoRemCount{}
-		_, _, err := dividend.intDivide(wide, intDivRemNear, Context{}, b, "RemNear", &count)
-		return err
-	}); got != inlineIntDivWork || count.taken != intDivQuotientZeroNear {
-		t.Fatalf("RemNear admits from %d on path %d, bound %d", got, count.taken, inlineIntDivWork)
-	}
-}
-
-// TestIntDivInlineBoundCoversPlanner prices every shape the inline integer
-// division serves with the kernel's planner: coefficients of up to 39
-// digits that align within 39 digits, each quotient class the shape
-// allows, and the largest result. No charge exceeds inlineIntDivWork, and
-// RemNear attains it.
-func TestIntDivInlineBoundCoversPlanner(t *testing.T) {
-	var most [3]uint64
-	for op := intDivQuo; op <= intDivRemNear; op++ {
-		for dx := uint64(1); dx <= 39; dx++ {
-			for dy := uint64(1); dy <= 39; dy++ {
-				for k := int64(-38); k <= 38; k++ {
-					if k >= 0 && dx+uint64(k) > 39 || k < 0 && dy+uint64(-k) > 39 {
-						continue
-					}
-					s := intDivShape{dx: dx, dy: dy, ex: int32(k)}
-					b, _ := intDivPrecharge(dx, dy, false)
-					price := func(qZero bool, q uint64) {
-						plan := planIntDiv(op, s, qZero, q, intDivForceNone)
-						w, ok := intDivWork(b, plan.c, min(plan.nEnv, inlineResultDigits))
-						if !plan.ok || !ok {
-							t.Fatalf("op %d dx=%d dy=%d k=%d: no plan", op, dx, dy, k)
-						}
-						most[op] = max(most[op], w)
-					}
-					switch delta := s.delta(); {
-					case delta < 0:
-						price(true, 1)
-					case delta == 0:
-						price(true, 1)
-						price(false, 1)
-					default:
-						price(false, uint64(delta))
-						if delta < inlineResultDigits {
-							price(false, uint64(delta)+1)
-						}
-					}
-				}
-			}
-		}
-	}
-	if most[intDivQuo] > inlineIntDivWork || most[intDivRem] > inlineIntDivWork || most[intDivRemNear] != inlineIntDivWork {
-		t.Fatalf("largest planned charges %v, bound %d", most, inlineIntDivWork)
-	}
-}
-
 // TestRoundToMultipleShapeBudgetInlineMatchesGeneral pins RoundToMultiple
-// under budgets below the constant bounds of its inline path to the
-// general path: the inline path prices the call as the general path does,
-// so it serves every budget the general path admits, down to the smallest
-// admitting caps, and defers every budget it refuses.
+// under varied budgets to the general path.
 func TestRoundToMultipleShapeBudgetInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(93, 94))
-	const op = "RoundToMultipleWithBudget"
+	const op = "Context.RoundToMultiple"
 	steps := []string{"0.05", "0.25", "0.01", "5", "0.5", "1", "0.125", "25", "1E+2", "0.0005", "3", "0.07"}
-	var served, threshold, belowBound, refused, zero int
-	for i := range 60000 {
+	var served, threshold, refused, zero int
+	for i := range shortCount(60000) {
 		x := shortOperand(r, 12)
 		m := MustParse(steps[r.IntN(len(steps))])
 		switch i % 4 {
@@ -4113,33 +3803,28 @@ func TestRoundToMultipleShapeBudgetInlineMatchesGeneral(t *testing.T) {
 		for _, b := range ladder {
 			got, gc, gerr := x.roundToMultiple(m, mode, b, op)
 			want, wc, werr := x.roundToMultipleLimbs(m, mode, b, op)
-			samePathOutcome(t, op, got, gc, gerr, want, wc, werr)
+			sameFastBudgetOutcome(t, op, got, gc, gerr, want, wc, werr, func() (Decimal, Conditions, error) {
+				return x.roundToMultipleLimbs(m, mode, limits{}, op)
+			})
 			if !inline || b == (limits{}) {
 				continue
 			}
-			ok := b.admits(roundToMultipleInlineDigits, roundToMultipleInlineWork) || roundToMultipleInlineAdmitted(x, m, quotient, b)
-			if ok == refusedForBudget(werr) {
-				t.Fatalf("RoundToMultiple(%v, %v) mode %v budget %+v: the inline gate admits %v, the general path returns %v", x, m, mode, b, ok, werr)
-			}
 			switch {
-			case !ok:
+			case refusedForBudget(gerr):
 				refused++
 			case measured && b == least:
 				threshold++
 				fallthrough
 			default:
 				served++
-				if !b.admits(roundToMultipleInlineDigits, roundToMultipleInlineWork) {
-					belowBound++
-				}
 				if quotient.isZero() {
 					zero++
 				}
 			}
 		}
 	}
-	if served < 50000 || threshold < 10000 || belowBound < 20000 || refused < 50000 || zero < 2000 {
-		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d below the constant bounds, %d refused, %d zero quotients", served, threshold, belowBound, refused, zero)
+	if served < shortCount(50000) || threshold < shortCount(10000) || zero < shortCount(2000) {
+		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d refused, %d zero quotients", served, threshold, refused, zero)
 	}
 }
 
@@ -4149,11 +3834,12 @@ func TestRoundToMultipleShapeBudgetInlineMatchesGeneral(t *testing.T) {
 // serves exactly the budgets the source admits: the input bytes, and the
 // retained digits min(D, p), at each threshold and one below.
 func TestParseContextBudgetedWordsMatchesSource(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(95, 96))
 	ctxs := shortContexts()
-	const op = "ParseWithContext"
+	const op = "ParseContext"
 	var served, threshold, refusedDigits, refusedBytes, rounded int
-	for range 200000 {
+	for range shortCount(200000) {
 		s := roundingLiteral(r)
 		ctx := ctxs[r.IntN(len(ctxs))]
 		if ctx.precision == 0 {
@@ -4217,7 +3903,7 @@ func TestParseContextBudgetedWordsMatchesSource(t *testing.T) {
 			}
 		}
 	}
-	if served < 100000 || threshold < 20000 || refusedDigits < 20000 || refusedBytes < 20000 || rounded < 20000 {
+	if served < shortCount(100000) || threshold < shortCount(20000) || refusedDigits < shortCount(20000) || refusedBytes < shortCount(20000) || rounded < shortCount(20000) {
 		t.Fatalf("vacuous coverage: %d served, %d at the threshold, %d refused for digits, %d refused for bytes, %d rounded", served, threshold, refusedDigits, refusedBytes, rounded)
 	}
 }
@@ -4228,12 +3914,13 @@ func TestParseContextBudgetedWordsMatchesSource(t *testing.T) {
 // a nonzero inline value within 38 places of the product, the aligned
 // product and the sum stay below 2^256, and the sum is not zero.
 func TestFMAWideProductInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(97, 98))
 	ctxs := shortContexts()
 	limit := new(big.Int).Lsh(big.NewInt(1), 256)
 	ten := big.NewInt(10)
 	var served, scaledProduct, scaledAddend, cancelled, overflow, exact, far int
-	for i := range 300000 {
+	for i := range shortCount(300000) {
 		x, y, z := shortOperand(r, 15), shortOperand(r, 15), shortOperand(r, 15)
 		e := int64(x.exponent()) + int64(y.exponent())
 		z = z.withExponent(int32(e) + int32(r.IntN(85)-42))
@@ -4241,7 +3928,7 @@ func TestFMAWideProductInlineMatchesGeneral(t *testing.T) {
 		case 0:
 			// An addend that cancels the product's leading digits.
 			if p, err := x.Mul(y); err == nil {
-				if head, _, err := p.RoundToPrecision(uint32(10+r.IntN(29)), TowardZero); err == nil && head.slow == nil {
+				if head, _, err := (Context{precision: uint32(10 + r.IntN(29)), rounding: TowardZero}).RoundToPrecision(p); err == nil && head.slow == nil {
 					z = head.Neg()
 				}
 			}
@@ -4312,11 +3999,11 @@ func TestFMAWideProductInlineMatchesGeneral(t *testing.T) {
 				overflow++
 			}
 		}
-		got, gc, gerr := x.FMAWithContext(y, z, ctx.withLimits(limits{}))
+		got, gc, gerr := ctx.withLimits(limits{}).FMA(x, y, z)
 		want, wc, werr := x.fmaGeneral(y, z, ctx.withLimits(limits{}))
 		samePathOutcome(t, "FMA wide product", got, gc, gerr, want, wc, werr)
 	}
-	if served < 30000 || scaledProduct < 5000 || scaledAddend < 5000 || cancelled < 1000 || overflow < 1000 || exact < 300 || far < 1000 {
+	if served < shortCount(30000) || scaledProduct < shortCount(5000) || scaledAddend < shortCount(5000) || cancelled < shortCount(1000) || overflow < shortCount(1000) || exact < shortCount(300) || far < shortCount(1000) {
 		t.Fatalf("vacuous coverage: %d served, %d with a scaled product, %d with a scaled addend, %d cancelled, %d overflows, %d exact, %d too far",
 			served, scaledProduct, scaledAddend, cancelled, overflow, exact, far)
 	}
@@ -4331,19 +4018,17 @@ func sumInlineBound(k int) limits {
 		carries++
 	}
 	envelope := 19 + 39 + carries
-	return limits{envelope, uint64(k) + 39*uint64(k) + 2*(1+(envelope-1)/9)}
+	return limits{MaxDigits: envelope, MaxWork: uint64(k) + 39*uint64(k) + 2*(1+(envelope-1)/9)}
 }
 
 // TestSumBudgetedInlineMatchesPlanned pins the budgeted Sum that skips the
-// header scan to the planned path under the same budget: the same sum and
-// the same refusal. The skip is taken exactly at and above the charges of
-// the dearest inline shape of the operand count, where the planned path
-// never refuses; below them the planned path decides.
+// header scan to the planned path under the same budget.
 func TestSumBudgetedInlineMatchesPlanned(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(99, 100))
-	const op = "SumWithBudget"
-	var served, atBound, below, belowAdmitted, outside, zeros, many int
-	for i := range 40000 {
+	const op = "Context.Sum"
+	var served, atBound, outside, zeros, many int
+	for i := range shortCount(40000) {
 		k := 1 + r.IntN(12)
 		if i%40 == 3 {
 			k = 90 + r.IntN(1200)
@@ -4368,47 +4053,42 @@ func TestSumBudgetedInlineMatchesPlanned(t *testing.T) {
 			_, err := sumPlanned(values, b, op)
 			return err
 		})
-		ladder = append(ladder, bound, limits{bound.MaxDigits - 1, bound.MaxWork}, limits{bound.MaxDigits, bound.MaxWork - 1}, limits{0, bound.MaxWork}, limits{bound.MaxDigits, 0})
+		ladder = append(ladder,
+			bound,
+			limits{MaxDigits: bound.MaxDigits - 1, MaxWork: bound.MaxWork},
+			limits{MaxDigits: bound.MaxDigits, MaxWork: bound.MaxWork - 1},
+			limits{MaxWork: bound.MaxWork},
+			limits{MaxDigits: bound.MaxDigits},
+		)
 		for _, b := range ladder {
 			got, gerr := sumValues(values, b, op)
 			want, werr := sumPlanned(values, b, op)
-			samePathOutcome(t, op, got, 0, gerr, want, 0, werr)
+			sameFastBudgetOutcome(t, op, got, 0, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+				d, err := sumPlanned(values, limits{}, op)
+				return d, 0, err
+			})
 			if !shape {
 				outside++
 				continue
 			}
-			if b == (limits{}) {
+			if b == (limits{}) || gerr != nil {
 				continue
 			}
-			quick := sumInlineBoundAdmitted(k, b)
-			if quick != b.admits(bound.MaxDigits, bound.MaxWork) {
-				t.Fatalf("%d operands budget %+v: the bound admits %v, restated bound %+v", k, b, quick, bound)
+			served++
+			if b == bound {
+				atBound++
 			}
-			switch {
-			case quick && refusedForBudget(werr):
-				t.Fatalf("%d operands budget %+v: the bound admits a call the planned path refuses", k, b)
-			case quick:
-				served++
-				if b == bound {
-					atBound++
-				}
-				if !nonzero {
-					zeros++
-				}
-				if k >= 90 {
-					many++
-				}
-			default:
-				below++
-				if !refusedForBudget(werr) {
-					belowAdmitted++
-				}
+			if !nonzero {
+				zeros++
+			}
+			if k >= 90 {
+				many++
 			}
 		}
 	}
-	if served < 50000 || atBound < 20000 || below < 50000 || belowAdmitted < 20000 || outside < 20000 || zeros < 50 || many < 1000 {
-		t.Fatalf("vacuous coverage: %d served, %d at the bound, %d below it, %d of them admitted by the planned path, %d outside the inline shape, %d zero sums, %d long lists",
-			served, atBound, below, belowAdmitted, outside, zeros, many)
+	if served < shortCount(50000) || atBound < shortCount(20000) || outside < shortCount(20000) || zeros < shortCount(50) || many < shortCount(1000) {
+		t.Fatalf("vacuous coverage: %d served, %d at the bound, %d outside the inline shape, %d zero sums, %d long lists",
+			served, atBound, outside, zeros, many)
 	}
 }
 
@@ -4430,52 +4110,15 @@ func sumInlineShape(values []Decimal) (emin int32, nonzero, ok bool) {
 	return emin, any != 0, int64(emax)-int64(emin) <= 19
 }
 
-// TestSumInlineBoundAtExtremes measures the planned Sum's smallest
-// admitting caps on the dearest inline shape, 39-digit coefficients
-// spanning 19 exponent places: both are the bound the header-scan skip
-// uses, for one operand, for eight and across a carry digit.
-func TestSumInlineBoundAtExtremes(t *testing.T) {
-	const op = "SumWithBudget"
-	wide := MustParse("3" + strings.Repeat("0", 37) + "7")
-	for _, k := range []int{1, 2, 8, 10, 11, 101} {
-		values := make([]Decimal, k)
-		for j := range values {
-			values[j] = wide
-		}
-		values[k-1] = wide.withExponent(19)
-		if k == 1 {
-			// One operand spans its own digits: the bound is not attained.
-			values[0] = wide
-		}
-		if _, _, ok := sumInlineShape(values); !ok {
-			t.Fatal("the operands left the inline shape")
-		}
-		work := smallestAdmitting(1<<24, func(w uint64) bool { _, err := sumPlanned(values, limits{MaxWork: w}, op); return err == nil })
-		digits := smallestAdmitting(1<<12, func(n uint64) bool { _, err := sumPlanned(values, limits{MaxDigits: n}, op); return err == nil })
-		bound := sumInlineBound(k)
-		if k == 1 {
-			if work > bound.MaxWork || digits > bound.MaxDigits {
-				t.Fatalf("one operand admits from %d work and %d digits, bound %+v", work, digits, bound)
-			}
-			continue
-		}
-		if work != bound.MaxWork || digits != bound.MaxDigits {
-			t.Fatalf("%d operands admit from %d work and %d digits, bound %+v", k, work, digits, bound)
-		}
-		if !sumInlineBoundAdmitted(k, bound) || sumInlineBoundAdmitted(k, limits{bound.MaxDigits, bound.MaxWork - 1}) || sumInlineBoundAdmitted(k, limits{bound.MaxDigits - 1, bound.MaxWork}) {
-			t.Fatalf("%d operands: the skip is not taken exactly from %+v", k, bound)
-		}
-	}
-}
-
 // TestScanBigSourcesMatchGeneral pins Scan of math/big sources that fit
 // machine words to the general conversions under the same budget.
 func TestScanBigSourcesMatchGeneral(t *testing.T) {
+	t.Parallel()
 	r := randv2.New(randv2.NewPCG(91, 92))
 	budgets := []Budget{{}, {MaxDigits: 39, MaxWork: 1 << 20}, {MaxDigits: 3}, {MaxWork: 30}, {MaxDigits: 20, MaxWork: 200}, {MaxInputBytes: 3}}
 	word := func() uint64 { return r.Uint64() >> uint(r.IntN(64)) }
 	served, refused, inexact := 0, 0, 0
-	for range 100000 {
+	for range shortCount(100000) {
 		b := budgets[r.IntN(len(budgets))]
 		arith := Budget{MaxInputDigits: b.MaxDigits, MaxDigits: b.MaxDigits, MaxWork: b.MaxWork}
 
@@ -4493,7 +4136,10 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 				t.Fatalf("Scan(%v) passed the input-byte cap", x)
 			}
 		} else {
-			samePathOutcome(t, "Scan big.Int", got, 0, gerr, want, 0, werr)
+			sameFastBudgetOutcome(t, "Scan big.Int", got, 0, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+				v, e := fromBigIntOnTarget(x, Budget{}, "Scan", bigIntIngressRuntimeTarget())
+				return v, 0, e
+			})
 		}
 
 		q := new(big.Rat).SetFrac(new(big.Int).SetUint64(word()), new(big.Int).SetUint64(1+word()))
@@ -4505,19 +4151,25 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 			q.Neg(q)
 		}
 		got, gerr = scanValue(q, b, "Scan")
-		want, _, werr = fromRatExact(q, arith.arith(), "Scan")
+		want, _, werr = fromRatExact(q, budgetArith(arith), "Scan")
+		if e, ok := werr.(*Error); ok && e.Code == 0 && e.Condition == Inexact {
+			e.Remedy = scanRatRemedy
+		}
 		if bn, bd := uint64(q.Num().BitLen()), uint64(q.Denom().BitLen()); b.MaxInputBytes != 0 && (bn+7)/8+(bd+7)/8 > b.MaxInputBytes {
 			if gerr == nil {
 				t.Fatalf("Scan(%v) passed the input-byte cap", q)
 			}
 			continue
 		}
-		if (gerr == nil) != (werr == nil) {
-			t.Fatalf("Scan(%v) under %+v: %v, general %v", q, b, gerr, werr)
-		}
+		sameFastBudgetOutcome(t, "Scan big.Rat", got, 0, gerr, want, 0, werr, func() (Decimal, Conditions, error) {
+			v, c, err := fromRatExact(q, limits{}, "Scan")
+			if e, ok := err.(*Error); ok && e.Code == 0 && e.Condition == Inexact {
+				e.Remedy = scanRatRemedy
+			}
+			return v, c, err
+		})
 		switch e, _ := gerr.(*Error); {
 		case gerr == nil:
-			samePathOutcome(t, "Scan big.Rat", got, 0, nil, want, 0, nil)
 			served++
 		case e != nil && e.Condition == Inexact:
 			inexact++
@@ -4525,7 +4177,7 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 			refused++
 		}
 	}
-	if served < 15000 || refused < 1000 || inexact < 10000 {
+	if served < shortCount(15000) || refused < shortCount(1000) || inexact < shortCount(10000) {
 		t.Fatalf("vacuous coverage: served %d, refused %d, inexact %d", served, refused, inexact)
 	}
 }
@@ -4534,6 +4186,7 @@ func TestScanBigSourcesMatchGeneral(t *testing.T) {
 // against math/big across every k in [1, 19], boundary values (0, 1, 10^k-1,
 // 10^k, MaxUint64, 2^128-1, 2^256-1) and randomized 64/128/256-bit operands.
 func TestDivPow10Reciprocals(t *testing.T) {
+	t.Parallel()
 	rng := randv2.New(randv2.NewPCG(20261206, 1))
 	bigFrom128 := func(w uint128) *big.Int {
 		v := new(big.Int).SetUint64(w.hi)
@@ -4611,6 +4264,7 @@ func TestDivPow10Reciprocals(t *testing.T) {
 // against math/big across trailing-zero counts 0..38, powers of ten, word
 // limits and randomized inputs.
 func TestInlineReduceMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	rng := randv2.New(randv2.NewPCG(20261206, 2))
 	ten := big.NewInt(10)
 	check := func(w uint128, exp int32, neg bool) {

@@ -2,22 +2,23 @@
 
 package decimal
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/0xCarbon/decimal/core/cost"
+)
 
 // Conditions is the set of GDA-named conditions returned by an operation,
 // plus the two result-direction attributes Increased and Decreased, which
-// are not exceptional and cannot be trapped. Mask them with
-// c &^ (Increased|Decreased) before reusing a returned set as traps.
+// are not exceptional and cannot be trapped. Use c.Trappable() before
+// reusing a returned set as traps.
 type Conditions uint16
 
 // The GDA conditions, in the bit order Conditions.String uses.
 const (
-	// Clamped is reserved: it can be selected as a trap, but no operation
-	// reports it, because the library never clamps an exponent.
-	Clamped Conditions = 1 << iota
 	// ConversionSyntax identifies text or a source that is not a decimal
 	// literal; it is the Condition of an error wrapping ErrConversionSyntax.
-	ConversionSyntax
+	ConversionSyntax Conditions = 1 << iota
 	// DivisionByZero identifies a nonzero dividend divided by zero, or the
 	// logarithm of zero; it is the Condition of an ErrDivisionByZero error.
 	DivisionByZero
@@ -72,10 +73,28 @@ const (
 )
 
 var conditionNames = [...]string{
-	"Clamped", "ConversionSyntax", "DivisionByZero", "DivisionImpossible",
+	"ConversionSyntax", "DivisionByZero", "DivisionImpossible",
 	"DivisionUndefined", "Inexact", "InsufficientStorage", "InvalidContext",
 	"InvalidOperation", "Overflow", "Rounded", "Subnormal", "Underflow",
 	"Increased", "Decreased",
+}
+
+// Has reports whether every condition bit in mask is present in c.
+// A zero mask returns false.
+func (c Conditions) Has(mask Conditions) bool {
+	return mask != 0 && c&mask == mask
+}
+
+// IsExact reports whether Inexact is absent from c.
+func (c Conditions) IsExact() bool {
+	return c&Inexact == 0
+}
+
+// Trappable returns the subset of c that may be passed to Context.WithTraps
+// (stripping result-direction attributes Increased and Decreased and any
+// undeclared bits).
+func (c Conditions) Trappable() Conditions {
+	return c & trappableConditions
 }
 
 // Direction returns +1 when the set reports Increased, −1 when it reports
@@ -127,106 +146,62 @@ func (c Conditions) String() string {
 }
 
 // ErrorCode identifies a decimal failure without mutable package sentinels.
-type ErrorCode uint8
+type ErrorCode = cost.ErrorCode
 
 // The error codes. An *Error wraps one for errors.Is; a trapped condition
 // set matches the code of each trapped condition through Error.Is.
 const (
 	// ErrConversionSyntax: input that is not a decimal literal, or a source
 	// that cannot be converted.
-	ErrConversionSyntax ErrorCode = iota + 1
+	ErrConversionSyntax ErrorCode = cost.ErrConversionSyntax
 	// ErrExponentRange: a result or literal whose exponent does not fit
 	// int32.
-	ErrExponentRange
+	ErrExponentRange = cost.ErrExponentRange
 	// ErrInsufficientStorage: work refused by a budget or by an
 	// addressability limit, before allocating.
-	ErrInsufficientStorage
+	ErrInsufficientStorage = cost.ErrInsufficientStorage
 	// ErrInvalidContext: an invalid Context configuration.
-	ErrInvalidContext
+	ErrInvalidContext = cost.ErrInvalidContext
 	// ErrInexact: a trapped Inexact condition, an Exact-mode or
 	// non-terminating refusal, or a display or conversion that cannot be
 	// exact.
-	ErrInexact
+	ErrInexact = cost.ErrInexact
 	// ErrRounded: a trapped Rounded condition.
-	ErrRounded
+	ErrRounded = cost.ErrRounded
 	// ErrSubnormal: a trapped Subnormal condition.
-	ErrSubnormal
+	ErrSubnormal = cost.ErrSubnormal
 	// ErrOverflow: a trapped Overflow condition.
-	ErrOverflow
+	ErrOverflow = cost.ErrOverflow
 	// ErrUnderflow: a trapped Underflow condition.
-	ErrUnderflow
+	ErrUnderflow = cost.ErrUnderflow
 	// ErrInvalidOperation: an operand or argument outside the operation's
 	// domain.
-	ErrInvalidOperation
+	ErrInvalidOperation = cost.ErrInvalidOperation
 	// ErrNonIntegral: an integer conversion of a value with a nonzero
 	// fraction.
-	ErrNonIntegral
+	ErrNonIntegral = cost.ErrNonIntegral
 	// ErrIntegerRange: an integer conversion whose value does not fit the
 	// target type or width.
-	ErrIntegerRange
+	ErrIntegerRange = cost.ErrIntegerRange
 	// ErrDivisionByZero: a nonzero value divided by zero, or the logarithm
 	// of zero.
-	ErrDivisionByZero
+	ErrDivisionByZero = cost.ErrDivisionByZero
 	// ErrDivisionUndefined: zero divided by zero.
-	ErrDivisionUndefined
+	ErrDivisionUndefined = cost.ErrDivisionUndefined
 	// ErrDivisionImpossible: an integer quotient longer than a finite
 	// context precision.
-	ErrDivisionImpossible
+	ErrDivisionImpossible = cost.ErrDivisionImpossible
 	// ErrEvaluationBudgetRequired: BoundEvaluation received no finite
 	// positive unit quota. Bound-query failures are returned bare and do not
 	// wrap ErrInsufficientStorage.
-	ErrEvaluationBudgetRequired
+	ErrEvaluationBudgetRequired = cost.ErrEvaluationBudgetRequired
 	// ErrEvaluationBoundOverflow: the permitted-attempt bound cannot fit
 	// uint64. The budget remains valid and may admit an easy call.
-	ErrEvaluationBoundOverflow
+	ErrEvaluationBoundOverflow = cost.ErrEvaluationBoundOverflow
 )
 
-// Error returns the code's message, prefixed "decimal: ".
-func (c ErrorCode) Error() string { return "decimal: " + c.text() }
-
-func (c ErrorCode) text() string {
-	switch c {
-	case ErrConversionSyntax:
-		return "conversion syntax"
-	case ErrExponentRange:
-		return "exponent out of range"
-	case ErrInsufficientStorage:
-		return "insufficient storage"
-	case ErrInvalidContext:
-		return "invalid context"
-	case ErrInexact:
-		return "inexact"
-	case ErrRounded:
-		return "rounded"
-	case ErrSubnormal:
-		return "subnormal"
-	case ErrOverflow:
-		return "overflow"
-	case ErrUnderflow:
-		return "underflow"
-	case ErrInvalidOperation:
-		return "invalid operation"
-	case ErrNonIntegral:
-		return "nonintegral value"
-	case ErrIntegerRange:
-		return "integer out of range"
-	case ErrDivisionByZero:
-		return "division by zero"
-	case ErrDivisionUndefined:
-		return "division undefined"
-	case ErrDivisionImpossible:
-		return "division impossible"
-	case ErrEvaluationBudgetRequired:
-		return "evaluation bound requires a finite positive unit budget"
-	case ErrEvaluationBoundOverflow:
-		return "evaluation bound overflows uint64"
-	default:
-		return "unknown error code"
-	}
-}
-
-// condition is the GDA condition a code's refusal reports.
-func (c ErrorCode) condition() Conditions {
+// errorCodeCondition is the GDA condition a code's refusal reports.
+func errorCodeCondition(c ErrorCode) Conditions {
 	switch c {
 	case ErrConversionSyntax:
 		return ConversionSyntax
@@ -246,17 +221,38 @@ func (c ErrorCode) condition() Conditions {
 	return 0
 }
 
-// Error is every error an operation returns; the Estimate functions and
-// BoundEvaluation return a bare ErrorCode instead. errors.Is matches its Code, or for a trapped
-// condition set the code of each trapped condition, without allocating;
-// errors.As(&e) with e *Error reads the details. The owning function defines its result on
-// failure.
+// maxErrorInputBytes caps the raw input prefix retained in Error.Input and
+// rendered by Error.Error so malformed multi-megabyte inputs never cause
+// unbounded heap copies or log amplification.
+const maxErrorInputBytes = 64
+
+// truncateInput returns s verbatim when len(s) <= maxErrorInputBytes, and
+// otherwise copies only the first maxErrorInputBytes bytes followed by
+// "... (<len> bytes)".
+func truncateInput[T Literal](s T) string {
+	if len(s) <= maxErrorInputBytes {
+		return string(s)
+	}
+	var b [maxErrorInputBytes + 32]byte
+	n := copy(b[:maxErrorInputBytes], s)
+	n += copy(b[n:], "... (")
+	out := strconv.AppendInt(b[:n], int64(len(s)), 10)
+	out = append(out, " bytes)"...)
+	return string(out)
+}
+
+// Error is every error an operation returns; the core/cost Estimate functions
+// and BoundEvaluation return a bare ErrorCode instead. errors.Is matches its
+// Code, or for a trapped condition set the code of each trapped condition,
+// without allocating; errors.As(&e) with e *Error reads the details. The
+// owning function defines its result on failure.
 type Error struct {
 	// Op names the exported function or method that failed. The text
 	// encoders (MarshalText, AppendText, MarshalJSON and Value) report
 	// the Text operation they share.
 	Op string
-	// Input is the complete input text of a parse failure, else empty.
+	// Input is the input text of a parse failure (capped at 64 bytes with a
+	// total-length suffix for longer inputs), else empty.
 	Input string
 	// Remedy names the instruction or source that avoids the refusal, such
 	// as a rounding target for a non-terminating quotient or the dynamic
@@ -266,16 +262,18 @@ type Error struct {
 	Limit uint64
 	// Code is the cause; it is zero for a trapped condition set.
 	Code ErrorCode
-	// Resource names the exhausted quota of an elementary function; it is
-	// zero otherwise.
-	Resource EvaluationResource
+	// Resource names the exhausted Budget axis when a caller-supplied budget
+	// refused the operation; it is AxisNone for physical addressability
+	// refusals and non-budget errors.
+	Resource BudgetAxis
 	// Condition is the GDA condition of the cause, or the trapped set, or
 	// Inexact for an Exact-mode or non-terminating refusal.
 	Condition Conditions
 }
 
-// Error returns "decimal: Op: cause", followed by the remedy and the input
-// when they are set. A trapped set reads "condition Inexact|Rounded".
+// Error returns "decimal: Op: cause", followed by the remedy and the bounded
+// input snippet when they are set. A trapped set reads
+// "condition Inexact|Rounded".
 func (e *Error) Error() string {
 	if e == nil || e.Code == 0 && e.Condition == 0 {
 		return "decimal: error"
@@ -285,7 +283,7 @@ func (e *Error) Error() string {
 		text += e.Op + ": "
 	}
 	if e.Code != 0 {
-		text += e.Code.text()
+		text += e.Code.Message()
 	} else {
 		text += "condition " + e.Condition.String()
 	}
@@ -293,7 +291,7 @@ func (e *Error) Error() string {
 		text += ": " + e.Remedy
 	}
 	if e.Input != "" {
-		text += ": " + e.Input
+		text += ": " + truncateInput(e.Input)
 	}
 	return text
 }
@@ -336,22 +334,22 @@ func (e *Error) Is(target error) bool {
 
 // newError returns an *Error for code with the code's condition.
 func newError(op string, code ErrorCode) *Error {
-	return &Error{Op: op, Code: code, Condition: code.condition()}
+	return &Error{Op: op, Code: code, Condition: errorCodeCondition(code)}
+}
+
+// budgetError returns an *Error reporting that a caller-supplied Budget axis
+// refused the operation.
+func budgetError(op string, axis BudgetAxis, limit uint64) *Error {
+	return &Error{
+		Op:        op,
+		Code:      ErrInsufficientStorage,
+		Condition: InsufficientStorage,
+		Resource:  axis,
+		Limit:     limit,
+	}
 }
 
 // conditionError returns the *Error of a trapped condition set.
 func conditionError(op string, trapped Conditions, remedy string) *Error {
 	return &Error{Op: op, Condition: trapped, Remedy: remedy}
 }
-
-// EvaluationResource identifies the supplied quota exhausted by an adaptive
-// call. It is not a numerical condition or a physical addressability limit.
-type EvaluationResource uint8
-
-const (
-	// EvaluationUnits is the evaluation-unit quota, Budget.MaxWork.
-	EvaluationUnits EvaluationResource = iota + 1
-	// EvaluationCoefficientDigits is the result-digit quota,
-	// Budget.MaxDigits.
-	EvaluationCoefficientDigits
-)

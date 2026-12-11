@@ -2,22 +2,26 @@
 
 package decimal
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/0xCarbon/decimal/internal/simd"
+)
 
 // Literal is the text type Parse and its forms accept: any string or byte
 // slice type. Both carriers share one implementation, and byte input is
 // never copied on success. Generic wrappers can name it to forward either.
 type Literal interface{ ~string | ~[]byte }
 
-// digitSpan returns the length of the leading run of ASCII digits in s.
-// Byte input can be loaded into vectors without a copy, so it may take the
-// portable SIMD kernel (goexperiment.simd builds); strings, whose vector load
-// would first copy, always use the SWAR kernel.
+// digitSpan returns the length of the leading run of ASCII digits in s,
+// delegating to internal/simd for []byte and string (AVX-512/AVX2/AVX-128/NEON
+// under GOEXPERIMENT=simd, SWAR otherwise) and using SWAR for named types.
 func digitSpan[T Literal](s T) int {
-	if len(s) >= vectorSpanMin {
-		if b, ok := any(s).([]byte); ok {
-			return vectorDigitSpanBytes(b)
-		}
+	switch v := any(s).(type) {
+	case []byte:
+		return simd.DigitSpan(v)
+	case string:
+		return simd.DigitSpanString(v)
 	}
 	return swarDigitSpan(s)
 }
@@ -51,9 +55,19 @@ func swarDigitSpan[T Literal](s T) int {
 // least one coefficient digit and digits after an exponent marker/sign.
 func validDigits[T Literal](s T) bool { return digitSpan(s) == len(s) }
 
-// zeroSpan returns the length of the leading run of '0' bytes in s, eight
-// bytes per step.
+// zeroSpan returns the length of the leading run of '0' bytes in s,
+// delegating to internal/simd for []byte and string and SWAR for named types.
 func zeroSpan[T Literal](s T) int {
+	switch v := any(s).(type) {
+	case []byte:
+		return simd.ZeroSpan(v)
+	case string:
+		return simd.ZeroSpanString(v)
+	}
+	return swarZeroSpan(s)
+}
+
+func swarZeroSpan[T Literal](s T) int {
 	const zeros = 0x3030303030303030
 	i := 0
 	for ; len(s)-i >= 8; i += 8 {

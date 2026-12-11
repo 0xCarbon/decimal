@@ -39,67 +39,79 @@ Multiplication is exact, so the tax keeps all six decimals until
 
 ## Naming
 
-A rounding operation appears in two forms. The suffix says what the form
-adds:
+Everyday exact operations live on `Decimal`, and rounding, precision,
+exponent guards, traps, transcendental functions and resource budgets live
+on `Context`:
+
+| Form | Signature shape | Meaning |
+| --- | --- | --- |
+| `x.Add(y)` | `(Decimal, error)` | exact result or refusal on `Decimal`, no quota |
+| `ctx.Add(x, y)` | `(Decimal, Conditions, error)` | rounding under `ctx`, with conditions and `ctx`'s `Budget` |
+
+`ExactContext()` (the zero `Context{}`) is exact, and `BudgetContext(b)`
+attaches a `Budget` to it: `BudgetContext(b).Add(x, y)`,
+`BudgetContext(b).Sum(xs...)`, `BudgetContext(b).ParseJSON(raw)` and
+`BudgetContext(b).Scan(src)` are the budgeted exact forms. Fixed-target
+rounding operations also live on `Context` (and `ParseToExponent` takes a
+`Context`), using the context's rounding mode, traps and budget:
 
 | Form | Signature shape | Adds |
 | --- | --- | --- |
-| `Add` | `(Decimal, error)` | exact result or refusal, no quota |
-| `AddWithContext` | `(…, ctx Context) (Decimal, Conditions, error)` | rounding under a context, with conditions and the context's `Budget` |
-
-`Context{}` is exact, so `AddWithContext(y, Context{}.WithBudget(b))` is the
-budgeted exact sum. Operations that round to a fixed target or never round
-take the `Budget` as a parameter in one `…WithBudget` form instead:
-
-| Form | Signature shape | Adds |
-| --- | --- | --- |
-| `DivToExponent` | `(…, target int32, mode RoundingMode) (Decimal, Conditions, error)` | one rounding to a stored exponent |
-| `DivToExponentWithBudget` | `(…, target int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error)` | a caller limit on digits and work |
-| `SumWithBudget` | `(values []Decimal, budget Budget) (Decimal, error)` | a caller limit on a non-rounding operation |
+| `ctx.DivToExponent(x, y, target)` | `(Decimal, Conditions, error)` | one rounding to a stored exponent under `ctx`'s mode and budget |
+| `ctx.RoundToMultiple(x, step)` | `(Decimal, Conditions, error)` | one rounding to a multiple under `ctx`'s mode and budget |
+| `ctx.Sum(values...)` | `(Decimal, Conditions, error)` | exact accumulation rounded at most once under `ctx` |
 
 Other suffixes follow the same pattern: `ToExponent` rounds once to a
-stored exponent (`DivToExponent`, `ParseToExponent`,
-`FromFloat64ToExponent`, `FromRatToExponent`), `WithOptions` takes display
-options (`FixedWithOptions`, `ScientificWithOptions`), `Append` writes into
-a caller buffer (`AppendText`, `AppendFixed`, `AppendScientific`,
-`AppendEngineering`, `AppendTwosComplement`),
-and each budgeted operation has one `Estimate` function, named after it,
-that returns its `Cost` before the call (`EstimateAdd(x, y, ctx)`,
-`EstimateParse`, `EstimateFixed`). The adaptive functions (`Exp` …
-`Atanh`) have no estimate; `BoundEvaluation` turns their context's
-`Budget` into a heap bound. `MustParse` is the only function that panics;
-it is meant for literals.
+stored exponent (`Context.DivToExponent`, `ParseToExponent`,
+`Context.FromFloat64ToExponent`, `Context.FromRatToExponent`), `Append`
+writes into a caller buffer (`Decimal.AppendText`, `Decimal.AppendBinary`,
+`Decimal.AppendJSON`, `Decimal.AppendJSONString`, `NullDecimal.AppendText`,
+`NullDecimal.AppendBinary`, `Context.AppendText`, `Context.AppendFixed`,
+`Context.AppendScientific`, `Context.AppendEngineering`,
+`AppendTwosComplement`), and package `core/cost` provides an `Estimate`
+function per operation that returns its `Cost` from operand `Shape`s
+(`ShapeOf(d)`, `ShapeOfSum(...)`) and `ctx.Spec()` before the call
+(`EstimateAdd`, `EstimateParse`, `EstimateFixed`). The adaptive functions
+(`Context.Exp` … `Context.Atanh`) have no completion estimate;
+`core/cost.BoundEvaluation` turns their context's `Budget` into a heap
+bound. Only `Must*` constructors (`MustParse`, `MustNewContext`) panic.
 
-Values are passed and returned by value. Methods have value receivers,
-except the decoders (`Scan`, `Compose`, `UnmarshalText`, `UnmarshalJSON`
-and their budgeted forms), which set their pointer receiver only on
-success.
+`Decimal` and `Context` are passed and returned by value. Methods on
+`Decimal` have value receivers, except the decoders (`Scan`, `Compose`,
+`UnmarshalText`, `UnmarshalJSON`, `UnmarshalJSONFrom`, `UnmarshalBinary`),
+which set their pointer receiver only on success. Stateful helpers `Session`
+(`ctx.NewSession()`) and `Accumulator` (`NewAccumulator()` /
+`ctx.NewAccumulator()`) are goroutine-local pointer types.
 
 ## Choosing a call
 
 | Task | Call |
 | --- | --- |
-| read a literal or user text | `Parse` (or `ParseWithContext(s, Context{}.WithBudget(b))` for untrusted input) |
-| read text straight into a scale, SQL `CAST(text AS DECIMAL(p,s))` | `ParseToExponent` |
-| exact sum, difference, product | `Add`, `Sub`, `Mul`, `Sum` |
-| quotient that may not terminate | `DivWithContext` (to p digits) or `DivToExponent` (to a scale) |
-| integer quotient and remainder | `Quo`, `Rem`, `RemNear` |
-| x·y + z with one rounding | `FMAWithContext` |
-| square root, integer power | `Sqrt`, `Pow` (exact or refused), `SqrtWithContext`, `PowWithContext` |
-| round to cents or another scale | `Quantize` with an explicit mode |
-| round to significant digits | `RoundToPrecision` |
-| round to a cash increment such as 0.05 | `RoundToMultiple` |
-| arithmetic at IEEE decimal64 precision | the `WithContext` forms with `Decimal64Context()` |
-| exp, ln, log10, powers, trigonometry and hyperbolic functions | `ExpWithContext`, `LnWithContext`, `PowDecimalWithContext`, `SinWithContext`, `SinhWithContext` … |
-| compare, sort, test equality | `Compare` (with `slices.SortFunc`), `Equal` |
-| map keys | `Reduce().Text(0)` or `Hasher`; see the [cookbook](cookbook.md#keys-for-maps) |
-| show a number to a person | `Fixed`, `Scientific`, `Engineering`, `fmt` verbs |
-| store or send a number | `Text`, `MarshalText`, `MarshalJSON`, `Value` |
-| read a database column | `Scan` (or `NullDecimal` for a nullable column); see the [interop guide](interop.md) |
-| exchange an unscaled coefficient | `NewInt128`, `CoefficientInt128`, `NewTwosComplement`, `AppendTwosComplement` |
-| convert a float64 | `FromFloat64` (shortest digits) or `FromFloat64Exact` (exact binary value) |
-| convert integers and math/big values | `FromInt64`, `Int64`, `FromBigInt`, `BigInt`, `FromRat` (exact or refused), `FromRatToExponent`, `Rat` |
-| bound work before calling | the `Estimate…` function, then `Cost.Budget()` through `Context.WithBudget` or a `…WithBudget` form (`BoundEvaluation` for the adaptive functions) |
+| read a literal or user text | `Parse` (or `ParseContext(BudgetContext(b), s)` for untrusted input) |
+| read text straight into a scale, SQL `CAST(text AS DECIMAL(p,s))` | `ParseToExponent(ctx, s, exp)` |
+| exact sum, difference, product | `Add`, `Sub`, `Mul`, `Sum`, `NewAccumulator` |
+| quotient that may not terminate | `ctx.Div(x, y)` (to p digits) or `ctx.DivToExponent(x, y, exp)` (to a scale) |
+| integer quotient and remainder | `Quo`, `Rem`, `RemNear` (or `ctx.Quo`, `ctx.Rem`, `ctx.RemNear` with precision check) |
+| x·y + z with one rounding | `ctx.FMA(x, y, z)` |
+| dot product or streaming sum with one rounding | `ctx.Dot(xs, ys)`, `ctx.NewAccumulator()` (`Add`, `AddMul`, `AddSeq`) |
+| multi-step formula with sticky conditions and one error check | `ctx.NewSession()` |
+| square root, integer power | `d.Sqrt()`, `d.Pow(n)` (exact or refused), `ctx.Sqrt(d)`, `ctx.Pow(d, n)` |
+| round to cents or another scale | `d.Quantize(exp, mode)` / `d.Round(places, mode)`, or `ctx.Quantize(d, exp)` / `ctx.Round(d, places)` |
+| round to significant digits | `ctx.RoundToPrecision(d)` |
+| round to a cash increment such as 0.05 | `ctx.RoundToMultiple(d, step)` |
+| arithmetic at IEEE decimal64 precision | `Decimal64()` methods (`ctx.Add`, `ctx.Mul`, `ctx.Div`, …) |
+| exp, ln, log10, powers, trigonometry and hyperbolic functions | `ctx.Exp`, `ctx.Ln`, `ctx.Log10`, `ctx.PowDecimal`, `ctx.Sin`, `ctx.Sinh`, … |
+| compare, sort, test equality, clamp | `Compare` (with `slices.SortFunc`), `Equal`, `Clamp`, `IsPositive`, `IsNegative`, `IsInteger` |
+| map keys | `Decimal.Key()` (`map[decimal.Key]V`), `Reduce().Text()` or `Hasher`; see the [cookbook](cookbook.md#keys-for-maps) |
+| show a number to a person | `Fixed`, `Scientific`, `Engineering`, `fmt` verbs (or `ctx.Fixed`, `ctx.Scientific`, `ctx.Engineering`, `ctx.Append…` with a budget) |
+| store or send text / JSON / compact binary | `Text`, `MarshalText`, `MarshalJSON`, `QuotedDecimal` / `encoding/json/v2` `json:",string"`, `AppendBinary` / `MarshalBinary` / `ctx.UnmarshalBinary`, `Value` |
+| read a database column | `Scan` (or `ctx.Scan` / `ctx.ScanNull` with a budget; `NullDecimal` / `NullOf` for a nullable column); see the [interop guide](interop.md) |
+| exchange an unscaled coefficient | `NewInt128`, `CoefficientInt128`, `NewTwosComplement`, `ctx.NewTwosComplement`, `AppendTwosComplement` |
+| GC-free columnar storage & batch SIMD | `core/fixed.Dec64`, `core/fixed.Dec128`, `ToFixed64`, `FromFixed64`, `ToFixed128`, `FromFixed128`; see the [core guide](core-guide.md) |
+| streaming prefix scanning (CSV/FIX/logs) | `core/text.ParsePrefix`, `core/text.ScanDecimal` |
+| convert a float64 | `FromFloat64` (Dragonbox shortest digits), `FromFloat64Exact` (exact binary value), `ctx.FromFloat64`, `ctx.FromFloat64ToExponent`, `d.Float64`, `ctx.Float64`, `d.Float64Approx`, `CompareFloat64` |
+| convert integers and math/big values | `FromInt`, `FromUint`, `FromInt64`, `FromUint64`, `Int64`, `Uint64`, `FromBigInt`, `BigInt`, `FromRat` (exact or refused), `ctx.FromRat`, `ctx.FromRatToExponent`, `Rat` |
+| bound work before calling | `core/cost.Estimate…` with `ShapeOf(d)` and `ctx.Spec()`, then `Cost.Budget()` via `Context.WithBudget` or `BudgetContext` (`core/cost.BoundEvaluation` for the adaptive functions) |
 
 ## Handling results
 
@@ -108,8 +120,8 @@ success.
 - `(Decimal, Conditions, error)`: `Conditions` tells you what the
   rounding did (`Inexact`, `Rounded`, `Increased`, `Decreased`, guard
   events). A nil error with `Inexact` is a successful rounding. A trapped
-  condition becomes an `*Error`; the `WithContext` operations still return
-  their finite result beside it, while an `Exact` refusal returns none.
+  condition becomes an `*Error`; `Context` operations still return their
+  finite result beside it, while an `Exact` refusal returns none.
 - Match errors with `errors.Is(err, decimal.ErrInexact)` and friends, and
   inspect them with `errors.As` into `*decimal.Error`, whose fields are
   listed in the [semantics reference](reference/semantics.md#errors).
@@ -134,7 +146,7 @@ if err != nil {
 n, err := cents.Int64()
 fmt.Println(price, total, n, err)
 
-third, _, _ := total.DivToExponent(decimal.FromInt64(7), -4, decimal.TiesToEven) // 8.5671
+third, _, _ := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesToEven}).DivToExponent(total, decimal.FromInt64(7), -4) // 8.5671
 scaled, _ := third.Mul(decimal.FromInt64(100))
 _, err = scaled.Int64() // 856.7100 is not integral
 fmt.Println(third, errors.Is(err, decimal.ErrNonIntegral))
@@ -149,6 +161,9 @@ may carry more decimals.
 ## More examples
 
 [example_test.go](../example_test.go) holds every runnable example; `go doc`
-shows each beside its function. The [cookbook](cookbook.md) collects
-task recipes and the [interop guide](interop.md) covers databases, JSON
-and binary lanes.
+shows each beside its function. The [cookbook](cookbook.md) collects task
+recipes, the [interop guide](interop.md) covers databases, JSON v1/v2,
+compact binary wire format and binary lanes, the
+[power-user `core/` guide](core-guide.md) covers the six lower-level
+packages, and the [migration guide](migration.md) provides recipes from
+other Go decimal libraries.

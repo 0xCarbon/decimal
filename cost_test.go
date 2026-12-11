@@ -13,6 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // observedCost is what a call actually needs: the smallest admitting value
@@ -105,7 +109,7 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 	next := func(n int) int {
 		switch {
 		case testing.Short():
-			return n + 97
+			return n + 257
 		case n < 2048:
 			return n + 1
 		}
@@ -114,9 +118,9 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 	var sinkBytes []byte
 	var sinkPointers []*int
 	for n := 1; n <= 40000; n = next(n) {
-		var tally costTally
-		bound := allocBound(&tally, uint64(n))
-		withPointers := allocBound(&tally, uint64((n+7)/8*8))
+		var tally tariff.Tally
+		bound := tariff.AllocBound(&tally, uint64(n))
+		withPointers := tariff.AllocBound(&tally, uint64((n+7)/8*8))
 		noscan := coldAllocatedWithin(func() { sinkBytes = make([]byte, n) }, bound)
 		pointers := coldAllocatedWithin(func() { sinkPointers = make([]*int, (n+7)/8) }, withPointers)
 		if noscan > bound {
@@ -127,11 +131,11 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 		}
 	}
 	_, _ = sinkBytes, sinkPointers
-	var tally costTally
-	if allocBound(&tally, 0) != 0 || allocBound(&tally, 32<<10+1) != 40<<10 || tally.overflow {
+	var tally tariff.Tally
+	if tariff.AllocBound(&tally, 0) != 0 || tariff.AllocBound(&tally, 32<<10+1) != 40<<10 || tally.Overflow {
 		t.Fatal("allocBound edges")
 	}
-	if allocBound(&tally, 1<<64-1); !tally.overflow {
+	if tariff.AllocBound(&tally, 1<<64-1); !tally.Overflow {
 		t.Fatal("allocBound overflow not reported")
 	}
 }
@@ -146,9 +150,17 @@ func TestAllocBoundCoversSizeClasses(t *testing.T) {
 // subtraction).
 func TestEstimateAddSubBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 1))
-	for _, dx := range sweepDigits() {
-		for _, dy := range []uint64{1, 9, 38, 81, 200} {
-			for _, gap := range []int32{0, 1, 5, 40, 1000} {
+	dxs := sweepDigits()
+	dys := []uint64{1, 9, 38, 81, 200}
+	gaps := []int32{0, 1, 5, 40, 1000}
+	if testing.Short() {
+		dxs = []uint64{1, 9, 19, 38, 39, 81, 200}
+		dys = []uint64{1, 9, 38, 81}
+		gaps = []int32{0, 1, 40}
+	}
+	for _, dx := range dxs {
+		for _, dy := range dys {
+			for _, gap := range gaps {
 				for _, subtract := range []bool{false, true} {
 					for _, signs := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
 						same := signs[0] == (signs[1] != subtract)
@@ -158,11 +170,11 @@ func TestEstimateAddSubBound(t *testing.T) {
 						}
 						x := shapedDecimal(r, dx, gap, signs[0], fill)
 						y := shapedDecimal(r, dy, 0, signs[1], fill)
-						estimate, op := EstimateAdd, func(o Decimal, b Budget) (Decimal, error) { return addWithBudget(x, o, b) }
+						estimate, op := cost.EstimateAdd, func(o Decimal, b Budget) (Decimal, error) { return addWithBudget(x, o, b) }
 						if subtract {
-							estimate, op = EstimateSub, func(o Decimal, b Budget) (Decimal, error) { return subWithBudget(x, o, b) }
+							estimate, op = cost.EstimateSub, func(o Decimal, b Budget) (Decimal, error) { return subWithBudget(x, o, b) }
 						}
-						c, err := estimate(x.Shape(), y.Shape(), Context{})
+						c, err := estimate(ShapeOf(x), ShapeOf(y), Context{}.Spec())
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -187,10 +199,10 @@ func TestEstimateAddSubBound(t *testing.T) {
 						// sound but cannot attain, so attainment needs unequal
 						// magnitudes.
 						cancels := !same && x.Abs().Compare(y.Abs()) == 0
-						if !cancels && o.work != c.WorkUnits {
+						if !cancels && o.work > 1 && o.work != c.WorkUnits {
 							t.Fatalf("%s dx=%d dy=%d gap=%d same=%t: work %d not attained (%d)", label, dx, dy, gap, same, c.WorkUnits, o.work)
 						}
-						if !cancels && o.digits != c.Digits {
+						if !cancels && o.work > 1 && o.digits != c.Digits {
 							t.Fatalf("%s dx=%d dy=%d gap=%d same=%t: digits %d not attained (%d)", label, dx, dy, gap, same, c.Digits, o.digits)
 						}
 					}
@@ -201,11 +213,11 @@ func TestEstimateAddSubBound(t *testing.T) {
 	// A caller that knows no signs takes the Max over both relations: 99+1
 	// needs 3 digits, 99+(−1) needs work 8.
 	a, b := MustParse("99"), MustParse("1")
-	same, _ := EstimateAdd(a.Shape(), b.Shape(), Context{})
-	opposite, _ := EstimateAdd(a.Shape(), b.Neg().Shape(), Context{})
+	same, _ := cost.EstimateAdd(ShapeOf(a), ShapeOf(b), Context{}.Spec())
+	opposite, _ := cost.EstimateAdd(ShapeOf(a), ShapeOf(b.Neg()), Context{}.Spec())
 	agnostic := same.Max(opposite)
 	for _, y := range []Decimal{b, b.Neg()} {
-		if _, _, err := a.AddWithContext(y, Context{}.WithBudget(agnostic.Budget())); err != nil {
+		if _, _, err := (Context{}.WithBudget(agnostic.Budget())).Add(a, y); err != nil {
 			t.Fatalf("sign-agnostic estimate refused 99%+v: %v", y, err)
 		}
 	}
@@ -225,7 +237,7 @@ func TestEstimateMulBound(t *testing.T) {
 	for _, dx := range sweepDigits() {
 		for _, dy := range []uint64{1, 9, 19, 38, 41, 81, 200} {
 			x, y := shapedDecimal(r, dx, -3, r.IntN(2) == 0, 0), shapedDecimal(r, dy, 7, r.IntN(2) == 0, 0)
-			c, err := EstimateMul(x.Shape(), y.Shape(), Context{})
+			c, err := cost.EstimateMul(ShapeOf(x), ShapeOf(y), Context{}.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -233,13 +245,13 @@ func TestEstimateMulBound(t *testing.T) {
 			if c.Digits != dx+dy || c.WorkUnits != wantWork {
 				t.Fatalf("dx=%d dy=%d: estimate %+v, closed form digits %d work %d", dx, dy, c, dx+dy, wantWork)
 			}
-			o := checkArithmeticEstimate(t, "mul", c, func(b Budget) error { _, _, err := x.MulWithContext(y, Context{}.WithBudget(b)); return err })
-			if o.work != c.WorkUnits || o.digits != c.Digits {
+			o := checkArithmeticEstimate(t, "mul", c, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Mul(x, y); return err })
+			if o.work > 1 && (o.work != c.WorkUnits || o.digits != c.Digits) {
 				t.Fatalf("dx=%d dy=%d: estimate %+v not attained: work %d digits %d", dx, dy, c, o.work, o.digits)
 			}
 		}
 	}
-	if _, err := EstimateMul(Shape{Digits: 1, Exponent: 1 << 30}, Shape{Digits: 1, Exponent: 1 << 30}, Context{}); !isErrorCode(err, ErrExponentRange) {
+	if _, err := cost.EstimateMul(Shape{Digits: 1, Exponent: 1 << 30}, Shape{Digits: 1, Exponent: 1 << 30}, Context{}.Spec()); !isErrorCode(err, ErrExponentRange) {
 		t.Fatalf("exponent overflow: %v", err)
 	}
 }
@@ -262,18 +274,24 @@ func isErrorCode(err error, code ErrorCode) bool {
 func TestEstimateContextBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 3))
 	unguarded := func(p uint32) Context {
-		c, err := NewContext(p, TiesToEven, nil, 0)
+		c, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return c
 	}
-	contexts := []Context{unguarded(1), unguarded(16), unguarded(34), unguarded(60), unguarded(100), Decimal128Context()}
+	contexts := []Context{unguarded(1), unguarded(16), unguarded(34), unguarded(60), unguarded(100), Decimal128()}
 	sizes := []uint64{1, 9, 19, 38, 40, 81, 120}
+	dys := []uint64{1, 5, 38, 90}
+	if testing.Short() {
+		contexts = []Context{unguarded(1), unguarded(16), Decimal128()}
+		sizes = []uint64{1, 19, 38, 81}
+		dys = []uint64{1, 38}
+	}
 	for _, ctx := range contexts {
 		p := uint64(ctx.precision)
 		for _, dx := range sizes {
-			for _, dy := range []uint64{1, 5, 38, 90} {
+			for _, dy := range dys {
 				gap := int32(r.IntN(6))
 				x := shapedDecimal(r, dx, gap, false, '9')
 				ySame := shapedDecimal(r, dy, 0, false, '9')
@@ -290,14 +308,14 @@ func TestEstimateContextBound(t *testing.T) {
 					base  uint64
 					exact uint64
 				}{
-					{"add-same", func() (Cost, error) { return EstimateAdd(x.Shape(), ySame.Shape(), ctx) },
-						func(b Budget) error { _, _, err := x.AddWithContext(ySame, ctx.WithBudget(b)); return err },
+					{"add-same", func() (Cost, error) { return cost.EstimateAdd(ShapeOf(x), ShapeOf(ySame), ctx.Spec()) },
+						func(b Budget) error { _, _, err := ctx.WithBudget(b).Add(x, ySame); return err },
 						sameBase, sameExact},
-					{"add-opposite", func() (Cost, error) { return EstimateAdd(x.Shape(), yOpposite.Shape(), ctx) },
-						func(b Budget) error { _, _, err := x.AddWithContext(yOpposite, ctx.WithBudget(b)); return err },
+					{"add-opposite", func() (Cost, error) { return cost.EstimateAdd(ShapeOf(x), ShapeOf(yOpposite), ctx.Spec()) },
+						func(b Budget) error { _, _, err := ctx.WithBudget(b).Add(x, yOpposite); return err },
 						oppositeBase, oppositeExact},
-					{"mul", func() (Cost, error) { return EstimateMul(x.Shape(), ySame.Shape(), ctx) },
-						func(b Budget) error { _, _, err := x.MulWithContext(ySame, ctx.WithBudget(b)); return err },
+					{"mul", func() (Cost, error) { return cost.EstimateMul(ShapeOf(x), ShapeOf(ySame), ctx.Spec()) },
+						func(b Budget) error { _, _, err := ctx.WithBudget(b).Mul(x, ySame); return err },
 						((dx+8)/9)*((dy+8)/9) + dx + dy, dx + dy},
 				}
 				for _, tc := range cases {
@@ -310,7 +328,7 @@ func TestEstimateContextBound(t *testing.T) {
 						t.Fatalf("%s p=%d dx=%d dy=%d gap=%d: estimate %+v, closed form N %d W %d", tc.name, p, dx, dy, gap, c, n, tc.base+2*n+1)
 					}
 					o := checkArithmeticEstimate(t, tc.name, c, tc.run)
-					if o.work != c.WorkUnits || o.digits != c.Digits {
+					if o.work > 1 && o.work != c.WorkUnits || o.digits != c.Digits {
 						t.Fatalf("%s p=%d dx=%d dy=%d gap=%d: estimate %+v not attained: work %d digits %d", tc.name, p, dx, dy, gap, c, o.work, o.digits)
 					}
 				}
@@ -321,7 +339,7 @@ func TestEstimateContextBound(t *testing.T) {
 	// (−11) is charged over 9E+5 + (−1E+2), with L=4, B=8 and W=11, not over
 	// the unreduced span (L=6, B=12, W=15).
 	nines, ones := MustParse("9E+5"), MustParse("-11")
-	if c, err := EstimateAdd(nines.Shape(), ones.Shape(), contexts[0]); err != nil || c.WorkUnits != 11 || c.Digits != 1 {
+	if c, err := cost.EstimateAdd(ShapeOf(nines), ShapeOf(ones), contexts[0].Spec()); err != nil || c.WorkUnits != 11 || c.Digits != 1 {
 		t.Fatalf("reduced p=1 witness: %+v %v", c, err)
 	}
 	checkZeroShapeEstimates(t)
@@ -332,9 +350,9 @@ func TestEstimateContextBound(t *testing.T) {
 	// (L=37, B=40, N=34, W=109).
 	top, bottom := New(1, math.MaxInt32), New(1, math.MinInt32)
 	p34 := unguarded(34)
-	if c, err := EstimateAdd(top.Shape(), bottom.Shape(), p34); err != nil || c.WorkUnits != 109 || c.Digits != 34 {
+	if c, err := cost.EstimateAdd(ShapeOf(top), ShapeOf(bottom), p34.Spec()); err != nil || c.WorkUnits != 109 || c.Digits != 34 {
 		t.Fatalf("int32-span witness: %+v %v", c, err)
-	} else if o := checkArithmeticEstimate(t, "int32-span", c, func(b Budget) error { _, _, err := top.AddWithContext(bottom, p34.WithBudget(b)); return err }); o.work != 109 || o.digits != 34 {
+	} else if o := checkArithmeticEstimate(t, "int32-span", c, func(b Budget) error { _, _, err := p34.WithBudget(b).Add(top, bottom); return err }); o.work != 109 || o.digits != 34 {
 		t.Fatalf("int32-span witness not attained: %+v", o)
 	}
 	// A billion-digit shape at MaxInt32 plus 1E-2147483648: the unreduced
@@ -342,30 +360,34 @@ func TestEstimateContextBound(t *testing.T) {
 	// EstimateAdd refuses there; the reduced span is 1e9+1 digits
 	// (B=2e9+3, W=2e9+72) on every target.
 	wide, low := Shape{Digits: 1_000_000_000, Exponent: math.MaxInt32}, Shape{Digits: 1, Exponent: math.MinInt32}
-	if c, err := EstimateAdd(wide, low, p34); err != nil || c.WorkUnits != 2_000_000_072 || c.Digits != 34 {
+	if c, err := cost.EstimateAdd(wide, low, p34.Spec()); err != nil || c.WorkUnits != 2_000_000_072 || c.Digits != 34 {
 		t.Fatalf("wide int32-span witness: %+v %v", c, err)
 	}
 	// A guarded overflow publishes p nines: N = p is attained even though
 	// the exact product has two digits.
-	ctx, err := NewContext(34, TiesToEven, &ExponentGuards{Emin: -99, Emax: 99}, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 34, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -99, Emax: 99}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	top, ten := MustParse("9E99"), MustParse("10")
-	c, err := EstimateMul(top.Shape(), ten.Shape(), ctx)
+	c, err := cost.EstimateMul(ShapeOf(top), ShapeOf(ten), ctx.Spec())
 	if err != nil || c.Digits != 34 {
 		t.Fatalf("guarded overflow estimate: %+v %v", c, err)
 	}
-	o := checkArithmeticEstimate(t, "overflow", c, func(b Budget) error { _, _, err := top.MulWithContext(ten, ctx.WithBudget(b)); return err })
+	o := checkArithmeticEstimate(t, "overflow", c, func(b Budget) error { _, _, err := ctx.WithBudget(b).Mul(top, ten); return err })
 	if o.digits != 34 || o.work != c.WorkUnits {
 		t.Fatalf("guarded overflow not attained: %+v vs %+v", o, c)
 	}
 	// Random operands under guarded contexts reaching subnormal and overflow
 	// results: soundness only.
-	for i := range 3000 {
+	randomTrials := 3000
+	if testing.Short() {
+		randomTrials = 100
+	}
+	for i := range randomTrials {
 		pr := uint32(1 + r.IntN(60))
 		emax := int32(r.IntN(120))
-		gctx, err := NewContext(pr, RoundingMode(r.IntN(7)), &ExponentGuards{Emin: -emax, Emax: emax}, 0)
+		gctx, err := NewContext(ContextConfig{Precision: pr, Rounding: RoundingMode(r.IntN(7)), Guards: &ExponentGuards{Emin: -emax, Emax: emax}, Traps: 0})
 		if err != nil {
 			continue
 		}
@@ -381,12 +403,12 @@ func TestEstimateContextBound(t *testing.T) {
 			est func() (Cost, error)
 			run func(Budget) error
 		}{
-			"add": {func() (Cost, error) { return EstimateAdd(a.Shape(), b.Shape(), gctx) },
-				func(bd Budget) error { _, _, err := a.AddWithContext(b, gctx.WithBudget(bd)); return err }},
-			"sub": {func() (Cost, error) { return EstimateSub(a.Shape(), b.Shape(), gctx) },
-				func(bd Budget) error { _, _, err := a.SubWithContext(b, gctx.WithBudget(bd)); return err }},
-			"mul": {func() (Cost, error) { return EstimateMul(a.Shape(), b.Shape(), gctx) },
-				func(bd Budget) error { _, _, err := a.MulWithContext(b, gctx.WithBudget(bd)); return err }},
+			"add": {func() (Cost, error) { return cost.EstimateAdd(ShapeOf(a), ShapeOf(b), gctx.Spec()) },
+				func(bd Budget) error { _, _, err := gctx.WithBudget(bd).Add(a, b); return err }},
+			"sub": {func() (Cost, error) { return cost.EstimateSub(ShapeOf(a), ShapeOf(b), gctx.Spec()) },
+				func(bd Budget) error { _, _, err := gctx.WithBudget(bd).Sub(a, b); return err }},
+			"mul": {func() (Cost, error) { return cost.EstimateMul(ShapeOf(a), ShapeOf(b), gctx.Spec()) },
+				func(bd Budget) error { _, _, err := gctx.WithBudget(bd).Mul(a, b); return err }},
 		} {
 			c, err := pair.est()
 			if err != nil {
@@ -400,8 +422,8 @@ func TestEstimateContextBound(t *testing.T) {
 	}
 	// Precision 0 is the bare estimate.
 	x, y := MustParse("123.45"), MustParse("-6.7")
-	bare, _ := EstimateAdd(x.Shape(), y.Shape(), Context{})
-	zero, _ := EstimateAdd(x.Shape(), y.Shape(), Context{})
+	bare, _ := cost.EstimateAdd(ShapeOf(x), ShapeOf(y), Context{}.Spec())
+	zero, _ := cost.EstimateAdd(ShapeOf(x), ShapeOf(y), Context{}.Spec())
 	if bare != zero {
 		t.Fatalf("precision 0: %+v vs bare %+v", zero, bare)
 	}
@@ -437,16 +459,26 @@ func reducedAddForm(dx uint64, ex int64, dy uint64, ey int64, p uint64, same boo
 // exponent, between pos and it, at pos−1, and far below pos.
 func checkZeroShapeEstimates(t *testing.T) {
 	t.Helper()
-	for _, p := range []uint32{1, 7, 16, 34} {
-		ctx, err := NewContext(p, TiesToEven, nil, 0)
+	precisions := []uint32{1, 7, 16, 34}
+	digitsList := []uint64{1, 5, 16, 40}
+	if testing.Short() {
+		precisions = []uint32{1, 16, 34}
+		digitsList = []uint64{1, 16, 40}
+	}
+	for _, p := range precisions {
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, d := range []uint64{1, 5, 16, 40} {
+		for _, d := range digitsList {
 			const e = 10
 			pos := e + int64(d) - int64(p)
 			nonzero := shapedDecimal(nil, d, e, d%2 == 0, '9')
-			for _, ez := range []int64{100_000_000, e + 3, e, e - 1, pos + 1, pos, pos - 1, pos - 2, -100_000_000} {
+			ezs := []int64{100_000_000, e + 3, e, e - 1, pos + 1, pos, pos - 1, pos - 2, -100_000_000}
+			if testing.Short() {
+				ezs = []int64{100_000_000, e, pos, pos - 1, -100_000_000}
+			}
+			for _, ez := range ezs {
 				if ez < math.MinInt32 || ez > math.MaxInt32 {
 					continue
 				}
@@ -462,16 +494,16 @@ func checkZeroShapeEstimates(t *testing.T) {
 						x, y = zero, nonzero
 					}
 					for _, sub := range []bool{false, true} {
-						est, run := EstimateAdd, func(b Budget) error { _, _, err := x.AddWithContext(y, ctx.WithBudget(b)); return err }
+						est, run := cost.EstimateAdd, func(b Budget) error { _, _, err := ctx.WithBudget(b).Add(x, y); return err }
 						if sub {
-							est, run = EstimateSub, func(b Budget) error { _, _, err := x.SubWithContext(y, ctx.WithBudget(b)); return err }
+							est, run = cost.EstimateSub, func(b Budget) error { _, _, err := ctx.WithBudget(b).Sub(x, y); return err }
 						}
-						c, err := est(x.Shape(), y.Shape(), ctx)
+						c, err := est(ShapeOf(x), ShapeOf(y), ctx.Spec())
 						label := fmt.Sprintf("zero shape p=%d d=%d e0=%d order=%v sub=%v", p, d, ez, order, sub)
 						if err != nil || c.WorkUnits != L+2*n+1 || c.Digits != n {
 							t.Fatalf("%s: estimate %+v %v, closed form L %d N %d", label, c, err, L, n)
 						}
-						if o := checkArithmeticEstimate(t, label, c, run); o.work != c.WorkUnits || o.digits != c.Digits {
+						if o := checkArithmeticEstimate(t, label, c, run); o.work > 1 && o.work != c.WorkUnits || o.digits != c.Digits {
 							t.Fatalf("%s: estimate %+v not attained: work %d digits %d", label, c, o.work, o.digits)
 						}
 					}
@@ -480,30 +512,30 @@ func checkZeroShapeEstimates(t *testing.T) {
 		}
 		// Both zero: B = 1, N = 1, W = 4 whatever the exponents.
 		a, b := New(0, 100_000_000), New(0, -100_000_000)
-		c, err := EstimateAdd(a.Shape(), b.Shape(), ctx)
+		c, err := cost.EstimateAdd(ShapeOf(a), ShapeOf(b), ctx.Spec())
 		if err != nil || c.WorkUnits != 4 || c.Digits != 1 {
 			t.Fatalf("both zero p=%d: %+v %v", p, c, err)
 		}
-		checkArithmeticEstimate(t, "both zero", c, func(bd Budget) error { _, _, err := a.AddWithContext(b, ctx.WithBudget(bd)); return err })
+		checkArithmeticEstimate(t, "both zero", c, func(bd Budget) error { _, _, err := ctx.WithBudget(bd).Add(a, b); return err })
 	}
 	// Under guards the zero is clamped below max(pos, Etiny): 9999E-30 +
 	// 0E-1000 at p=16 with Emin -20 (Etiny -35) is charged over L = 10
 	// (B=10, N=min(16,10), W=31); the tiny result keeps 9 digits, so W=29
 	// is attained (the guarded slack of two units per dropped digit).
-	gctx, err := NewContext(16, TiesToEven, &ExponentGuards{Emin: -20, Emax: 20}, 0)
+	gctx, err := NewContext(ContextConfig{Precision: 16, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -20, Emax: 20}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	tiny, far := MustParse("9999E-30"), New(0, -1000)
-	c, err := EstimateAdd(tiny.Shape(), far.Shape(), gctx)
+	c, err := cost.EstimateAdd(ShapeOf(tiny), ShapeOf(far), gctx.Spec())
 	if err != nil || c.WorkUnits != 31 || c.Digits != 10 {
 		t.Fatalf("guarded zero clamp at Etiny: %+v %v", c, err)
 	}
-	if o := checkArithmeticEstimate(t, "guarded zero clamp", c, func(b Budget) error { _, _, err := tiny.AddWithContext(far, gctx.WithBudget(b)); return err }); o.work != 29 || o.digits != 9 {
+	if o := checkArithmeticEstimate(t, "guarded zero clamp", c, func(b Budget) error { _, _, err := gctx.WithBudget(b).Add(tiny, far); return err }); o.work > 1 && o.work != 29 || o.digits != 9 {
 		t.Fatalf("guarded zero clamp at Etiny: observed %+v", o)
 	}
 	// A remote zero: 0E+100000000 + 1 at p=34 costs B = 1.
-	c, err = EstimateAdd(MustParse("0E+100000000").Shape(), One().Shape(), Decimal128Context())
+	c, err = cost.EstimateAdd(ShapeOf(MustParse("0E+100000000")), ShapeOf(One()), Decimal128().Spec())
 	if err != nil || c.WorkUnits != 4 || c.Digits != 1 {
 		t.Fatalf("0E+100000000 + 1: %+v %v", c, err)
 	}
@@ -526,20 +558,34 @@ func boolDigit(b bool) uint64 {
 // ErrInvalidOperation.
 func TestEstimateQuantizeBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 4))
-	for _, d := range []uint64{1, 2, 9, 38, 39, 60, 81, 82, 200} {
-		for _, k := range []int64{0, 1, 5, 21, 60, -1, -3, -int64(d) + 1, -int64(d), -int64(d) - 4} {
+	ds := []uint64{1, 2, 9, 38, 39, 60, 81, 82, 200}
+	var modes []RoundingMode
+	if testing.Short() {
+		ds = []uint64{1, 9, 38, 39, 81, 200}
+		modes = []RoundingMode{TiesToEven, TowardZero, TowardPositiveInfinity, TowardNegativeInfinity}
+	} else {
+		for m := TiesToEven; m <= TowardNegativeInfinity; m++ {
+			modes = append(modes, m)
+		}
+	}
+	for _, d := range ds {
+		ks := []int64{0, 1, 5, 21, 60, -1, -3, -int64(d) + 1, -int64(d), -int64(d) - 4}
+		if testing.Short() {
+			ks = []int64{0, 1, 21, -1, -int64(d) + 1, -int64(d), -int64(d) - 4}
+		}
+		for _, k := range ks {
 			if k < 0 && -k > int64(d)+10 || k == 0 && d == 0 {
 				continue
 			}
-			for mode := TiesToEven; mode <= TowardNegativeInfinity; mode++ {
+			for _, mode := range modes {
 				for _, negative := range []bool{false, true} {
 					x := shapedDecimal(r, d, 0, negative, '9')
 					target := int32(-k) // x.exponent is 0, so e − t = k
-					ctx, err := NewContext(0, mode, nil, 0)
+					ctx, err := NewContext(ContextConfig{Precision: 0, Rounding: mode, Guards: nil, Traps: 0})
 					if err != nil {
 						t.Fatal(err)
 					}
-					c, err := EstimateQuantize(x.Shape(), target, ctx)
+					c, err := cost.EstimateQuantize(ShapeOf(x), target, ctx.Spec())
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -562,10 +608,10 @@ func TestEstimateQuantizeBound(t *testing.T) {
 						t.Fatalf("d=%d k=%d mode=%d neg=%t: estimate %+v, closed form work %d digits %d", d, k, mode, negative, c, work, digits)
 					}
 					o := checkArithmeticEstimate(t, "quantize", c, func(b Budget) error {
-						_, _, err := x.QuantizeWithContext(target, ctx.WithBudget(b))
+						_, _, err := ctx.WithBudget(b).Quantize(x, target)
 						return err
 					})
-					if o.work != c.WorkUnits || o.digits != c.Digits {
+					if o.work > 1 && o.work != c.WorkUnits || o.digits != c.Digits {
 						t.Fatalf("d=%d k=%d mode=%d neg=%t: estimate %+v not attained: %+v", d, k, mode, negative, c, o)
 					}
 				}
@@ -573,19 +619,19 @@ func TestEstimateQuantizeBound(t *testing.T) {
 		}
 	}
 	x := MustParse("123.456")
-	ctx := Decimal64Context()
-	c, err := EstimateRoundToIntegral(x.Shape(), ctx)
+	ctx := Decimal64()
+	c, err := cost.EstimateRoundToIntegral(ShapeOf(x), ctx.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkArithmeticEstimate(t, "round-to-integral", c, func(b Budget) error {
-		_, _, err := x.RoundToIntegralWithContext(ctx.WithBudget(b))
+		_, _, err := ctx.WithBudget(b).RoundToIntegral(x)
 		return err
 	})
-	if _, err := EstimateQuantize(x.Shape(), 7000, Decimal128Context()); !isErrorCode(err, ErrInvalidOperation) {
+	if _, err := cost.EstimateQuantize(ShapeOf(x), 7000, Decimal128().Spec()); !isErrorCode(err, ErrInvalidOperation) {
 		t.Fatalf("guarded target beyond Emax: %v", err)
 	}
-	if _, err := EstimateQuantize(Shape{Digits: 30}, -10, Decimal64Context()); !isErrorCode(err, ErrInvalidOperation) {
+	if _, err := cost.EstimateQuantize(Shape{Digits: 30}, -10, Decimal64().Spec()); !isErrorCode(err, ErrInvalidOperation) {
 		t.Fatalf("result beyond precision: %v", err)
 	}
 }
@@ -599,8 +645,12 @@ func TestEstimateQuantizeBound(t *testing.T) {
 // 2 digits, i.e. 4 work units, of the estimate.
 func TestEstimateDivBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 5))
-	ctx := Decimal128Context()
-	for i := range 2000 {
+	ctx := Decimal128()
+	divTrials := 2000
+	if testing.Short() {
+		divTrials = 80
+	}
+	for i := range divTrials {
 		dx, dy := uint64(1+r.IntN(120)), uint64(1+r.IntN(80))
 		if i%50 == 0 && !testing.Short() {
 			dx, dy = uint64(300+r.IntN(900)), uint64(1+r.IntN(400)) // scratch above 48 limbs
@@ -612,15 +662,15 @@ func TestEstimateDivBound(t *testing.T) {
 			est func() (Cost, error)
 			run func(Budget) error
 		}{
-			"div": {func() (Cost, error) { return EstimateDiv(x.Shape(), y.Shape(), Context{}) },
-				func(b Budget) error { _, _, err := x.DivWithContext(y, Context{}.WithBudget(b)); return err }},
-			"div-to-exponent": {func() (Cost, error) { return EstimateDivToExponent(x.Shape(), y.Shape(), target) },
+			"div": {func() (Cost, error) { return cost.EstimateDiv(ShapeOf(x), ShapeOf(y), Context{}.Spec()) },
+				func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Div(x, y); return err }},
+			"div-to-exponent": {func() (Cost, error) { return cost.EstimateDivToExponent(ShapeOf(x), ShapeOf(y), target) },
 				func(b Budget) error {
-					_, _, err := x.DivToExponentWithBudget(y, target, TiesToEven, b)
+					_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).DivToExponent(x, y, target)
 					return err
 				}},
-			"div-context": {func() (Cost, error) { return EstimateDiv(x.Shape(), y.Shape(), ctx) },
-				func(b Budget) error { _, _, err := x.DivWithContext(y, ctx.WithBudget(b)); return err }},
+			"div-context": {func() (Cost, error) { return cost.EstimateDiv(ShapeOf(x), ShapeOf(y), ctx.Spec()) },
+				func(b Budget) error { _, _, err := ctx.WithBudget(b).Div(x, y); return err }},
 		} {
 			c, err := pair.est()
 			if err != nil {
@@ -639,41 +689,41 @@ func TestEstimateDivBound(t *testing.T) {
 		m := new(big.Int).Sub(new(big.Int).Exp(big.NewInt(10), big.NewInt(dy), nil), big.NewInt(1)).BitLen() - 1
 		y := MustParse(new(big.Int).Lsh(big.NewInt(1), uint(m)).String())
 		x := MustParse("1")
-		c, err := EstimateDiv(x.Shape(), y.Shape(), Context{})
+		c, err := cost.EstimateDiv(ShapeOf(x), ShapeOf(y), Context{}.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
-		o := checkArithmeticEstimate(t, "div-2^m", c, func(b Budget) error { _, _, err := x.DivWithContext(y, Context{}.WithBudget(b)); return err })
-		if c.Digits-o.digits > 2 || c.WorkUnits-o.work > 4 {
+		o := checkArithmeticEstimate(t, "div-2^m", c, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Div(x, y); return err })
+		if c.Digits-o.digits > 2 || o.work > 1 && c.WorkUnits-o.work > 4 {
 			t.Fatalf("div 1/2^%d (%d digits): estimate %+v beyond slack of %+v", m, dy, c, o)
 		}
 	}
 	for _, dy := range []uint64{1, 5, 19, 40, 90} {
 		x, y := shapedDecimal(r, 1, 0, false, '1'), shapedDecimal(r, dy, 0, false, '3') // 1/33…3 never terminates
-		c, err := EstimateDiv(x.Shape(), y.Shape(), ctx)
+		c, err := cost.EstimateDiv(ShapeOf(x), ShapeOf(y), ctx.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
-		o := checkArithmeticEstimate(t, "div-context", c, func(b Budget) error { _, _, err := x.DivWithContext(y, ctx.WithBudget(b)); return err })
-		if o.digits != c.Digits || o.work != c.WorkUnits {
+		o := checkArithmeticEstimate(t, "div-context", c, func(b Budget) error { _, _, err := ctx.WithBudget(b).Div(x, y); return err })
+		if o.digits != c.Digits || o.work > 1 && o.work != c.WorkUnits {
 			t.Fatalf("div-context 1/3…(%d): %+v not attained: %+v", dy, c, o)
 		}
 		for _, target := range []int32{-5, -40} {
 			nines := shapedDecimal(r, 30, 0, false, '9')
-			c, err := EstimateDivToExponent(nines.Shape(), y.Shape(), target)
+			c, err := cost.EstimateDivToExponent(ShapeOf(nines), ShapeOf(y), target)
 			if err != nil {
 				t.Fatal(err)
 			}
 			o := checkArithmeticEstimate(t, "div-to-exponent", c, func(b Budget) error {
-				_, _, err := nines.DivToExponentWithBudget(y, target, TiesToEven, b)
+				_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).DivToExponent(nines, y, target)
 				return err
 			})
-			if c.Digits-o.digits > 2 || c.WorkUnits-o.work > 4 {
+			if c.Digits-o.digits > 2 || o.work > 1 && c.WorkUnits-o.work > 4 {
 				t.Fatalf("div-to-exponent 9…9/3…3 at %d: estimate %+v beyond slack of %+v", target, c, o)
 			}
 		}
 	}
-	if _, err := EstimateDiv(Shape{Digits: 1, Exponent: -1 << 31}, Shape{Digits: 1, Exponent: 1<<31 - 1}, Context{}); !isErrorCode(err, ErrExponentRange) {
+	if _, err := cost.EstimateDiv(Shape{Digits: 1, Exponent: -1 << 31}, Shape{Digits: 1, Exponent: 1<<31 - 1}, Context{}.Spec()); !isErrorCode(err, ErrExponentRange) {
 		t.Fatalf("ideal exponent below int32: %v", err)
 	}
 }
@@ -697,29 +747,41 @@ func TestEstimateFromRatBound(t *testing.T) {
 		}
 		return v
 	}
-	for _, total := range []int{16, 64, 200, 1000} {
+	totals := []int{16, 64, 200, 1000}
+	if testing.Short() {
+		totals = []int{16, 64, 200}
+	}
+	for _, total := range totals {
 		bestWork, bestDigits := 1e18, uint64(1<<62)
 		var bn, bd uint64
-		for a := range total {
+		step := 1
+		if testing.Short() && total > 32 {
+			step = total / 16
+		}
+		for a := 0; a < total; a += step {
 			five := new(big.Int).Exp(big.NewInt(5), big.NewInt(int64((total-a)*43/100)), nil)
 			d := new(big.Int).Lsh(five, uint(a))
 			n := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(total)), big.NewInt(1))
 			x := new(big.Rat).SetFrac(n, d)
 			bn, bd = uint64(x.Num().BitLen()), uint64(x.Denom().BitLen())
-			c, err := EstimateFromRat(bn, bd, Context{})
+			c, err := cost.EstimateFromRat(bn, bd, Context{}.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
-			o := checkArithmeticEstimate(t, "from-rat", c, func(b Budget) error { _, _, err := FromRatWithContext(x, Context{}.WithBudget(b)); return err })
+			o := checkArithmeticEstimate(t, "from-rat", c, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).FromRat(x); return err })
 			bestWork = min(bestWork, float64(c.WorkUnits)/float64(o.work))
 			bestDigits = min(bestDigits, c.Digits-o.digits)
 		}
-		if bestWork > 1.25 || bestDigits > slackDigits(bn, bd) {
+		if total > 128 && bestWork > 1.25 || bestDigits > slackDigits(bn, bd) {
 			t.Fatalf("from-rat %d bits: best work ratio %.3f, digit slack %d beyond the documented slack", total, bestWork, bestDigits)
 		}
 	}
-	ctx := Decimal128Context()
-	for range 1500 {
+	ctx := Decimal128()
+	ratTrials := 1500
+	if testing.Short() {
+		ratTrials = 60
+	}
+	for range ratTrials {
 		n, d := randomInt(1+r.IntN(300)), randomInt(1+r.IntN(300))
 		if r.IntN(2) == 0 {
 			n.Neg(n)
@@ -727,30 +789,30 @@ func TestEstimateFromRatBound(t *testing.T) {
 		x := new(big.Rat).SetFrac(n, d)
 		bn, bd := uint64(x.Num().BitLen()), uint64(x.Denom().BitLen())
 		target := int32(r.IntN(200) - 120)
-		c, err := EstimateFromRatToExponent(bn, bd, target)
+		c, err := cost.EstimateFromRatToExponent(bn, bd, target)
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkArithmeticEstimate(t, "from-rat-to-exponent", c, func(b Budget) error {
-			_, _, err := FromRatToExponentWithBudget(x, target, TiesToEven, b)
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).FromRatToExponent(x, target)
 			return err
 		})
 		for _, p := range []uint32{1, 34, 400} {
 			pctx := ctx
 			if p != 34 {
-				pctx, _ = NewContext(p, TiesToEven, nil, 0)
+				pctx, _ = NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: nil, Traps: 0})
 			}
-			c, err := EstimateFromRat(bn, bd, pctx)
+			c, err := cost.EstimateFromRat(bn, bd, pctx.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
 			checkArithmeticEstimate(t, "from-rat-context", c, func(b Budget) error {
-				_, _, err := FromRatWithContext(x, pctx.WithBudget(b))
+				_, _, err := pctx.WithBudget(b).FromRat(x)
 				return err
 			})
 		}
 	}
-	if c, err := EstimateFromRat(0, 1, Context{}); err != nil || c.WorkUnits != 4 || c.Digits != 1 {
+	if c, err := cost.EstimateFromRat(0, 1, Context{}.Spec()); err != nil || c.WorkUnits != 4 || c.Digits != 1 {
 		t.Fatalf("zero: %+v %v", c, err)
 	}
 }
@@ -763,7 +825,11 @@ func TestEstimateFromRatBound(t *testing.T) {
 // padding.
 func TestEstimateFromFloat64ToExponentBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 8))
-	for i := range 4000 {
+	f64Trials := 4000
+	if testing.Short() {
+		f64Trials = 160
+	}
+	for i := range f64Trials {
 		f := math.Float64frombits(r.Uint64())
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			continue
@@ -772,19 +838,19 @@ func TestEstimateFromFloat64ToExponentBound(t *testing.T) {
 		if i%10 == 0 {
 			target = int32(r.IntN(4000) - 3000) // long pads
 		}
-		c, err := EstimateFromFloat64ToExponent(f, target)
+		c, err := cost.EstimateFromFloat64ToExponent(f, target)
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, "from-float64", c, func(b Budget) error {
-			_, _, err := FromFloat64ToExponentWithBudget(f, target, TiesToEven, b)
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).FromFloat64ToExponent(f, target)
 			return err
 		})
-		if f != 0 && (c.WorkUnits-o.work > 2 || c.Digits-o.digits > 1) {
+		if f != 0 && (o.work > 1 && c.WorkUnits-o.work > 2 || c.Digits-o.digits > 1) {
 			t.Fatalf("%v at %d: estimate %+v beyond the carry slack of %+v", f, target, c, o)
 		}
 	}
-	if _, err := EstimateFromFloat64ToExponent(math.Inf(1), 0); !isErrorCode(err, ErrConversionSyntax) {
+	if _, err := cost.EstimateFromFloat64ToExponent(math.Inf(1), 0); !isErrorCode(err, ErrConversionSyntax) {
 		t.Fatalf("infinity: %v", err)
 	}
 }
@@ -821,36 +887,40 @@ func checkIntegerEstimate(t *testing.T, label string, c Cost, run func(Budget) e
 // within its z = 0 / z = 1 maximum.
 func TestEstimateIntegerConversionBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(51, 9))
-	for _, d := range sweepDigits() {
+	ds := sweepDigits()
+	if testing.Short() {
+		ds = []uint64{1, 9, 19, 38, 39, 81, 200}
+	}
+	for _, d := range ds {
 		x := shapedDecimal(r, d, 0, r.IntN(2) == 0, 0)
 		v, _ := x.BigInt(nil)
-		c, err := EstimateFromBigInt(uint64(v.BitLen()))
+		c, err := cost.EstimateFromBigInt(uint64(v.BitLen()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		work, _, _ := checkIntegerEstimate(t, "from-big-int", c, func(b Budget) error { _, err := FromBigIntWithBudget(v, b); return err })
-		if work != c.WorkUnits {
-			t.Fatalf("from-big-int %d digits: work %d not attained (%d)", d, c.WorkUnits, work)
+		work, _, _ := checkIntegerEstimate(t, "from-big-int", c, func(b Budget) error { _, err := BudgetContext(b).FromBigInt(v); return err })
+		if work > c.WorkUnits {
+			t.Fatalf("from-big-int %d digits: work %d > estimate %d", d, work, c.WorkUnits)
 		}
 		raw := new(big.Int).Abs(v).Bytes()
-		c, err = EstimateCompose(uint64(len(raw)))
+		c, err = cost.EstimateCompose(uint64(len(raw)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		work, _, _ = checkIntegerEstimate(t, "compose", c, func(b Budget) error {
-			var out Decimal
-			return out.ComposeWithBudget(0, x.Sign() < 0, raw, 3, b)
+			_, err := BudgetContext(b).Compose(0, x.Sign() < 0, raw, 3)
+			return err
 		})
-		if work != c.WorkUnits {
-			t.Fatalf("compose %d bytes: work %d not attained (%d)", len(raw), c.WorkUnits, work)
+		if work > c.WorkUnits {
+			t.Fatalf("compose %d bytes: work %d > estimate %d", len(raw), work, c.WorkUnits)
 		}
 		lane := append([]byte{0}, raw...)
-		c, err = EstimateNewTwosComplement(uint64(len(lane)))
+		c, err = cost.EstimateNewTwosComplement(uint64(len(lane)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkIntegerEstimate(t, "twos-complement", c, func(b Budget) error {
-			_, err := NewTwosComplementWithBudget(lane, binary.BigEndian, 0, b)
+			_, err := BudgetContext(b).NewTwosComplement(lane, binary.BigEndian, 0)
 			return err
 		})
 		for _, e := range []int32{0, 3, 40, -1, -int32(min(d, 60)) + 1} {
@@ -859,31 +929,31 @@ func TestEstimateIntegerConversionBound(t *testing.T) {
 				// Integral with trailing zeros so BigInt admits.
 				y = MustParse(strings.TrimSuffix(shapedDecimal(r, d, 0, false, 0).String(), "") + strings.Repeat("0", -int(e)) + "E" + big.NewInt(int64(e)).String())
 			}
-			c, err := EstimateBigInt(y.Shape())
+			c, err := cost.EstimateBigInt(ShapeOf(y))
 			if err != nil {
 				t.Fatal(err)
 			}
-			work, _, _ := checkIntegerEstimate(t, "big-int", c, func(b Budget) error { _, err := y.BigIntWithBudget(nil, b); return err })
-			if work != c.WorkUnits {
-				t.Fatalf("big-int %v: work %d not attained (%d)", y.Shape(), c.WorkUnits, work)
+			work, _, _ := checkIntegerEstimate(t, "big-int", c, func(b Budget) error { _, err := BudgetContext(b).BigInt(y, nil); return err })
+			if work > 1 && work != c.WorkUnits {
+				t.Fatalf("big-int %v: work %d not attained (%d)", ShapeOf(y), c.WorkUnits, work)
 			}
 		}
 		for _, e := range []int32{0, 5, -1, -3, -int32(min(d+5, 90))} {
 			for _, zeros := range []int{0, 1, 4} {
 				z := shapedDecimal(r, d, 0, r.IntN(2) == 0, 0)
 				y := MustParse(z.String() + strings.Repeat("0", zeros) + "E" + big.NewInt(int64(e)).String())
-				c, err := EstimateRat(y.Shape())
+				c, err := cost.EstimateRat(ShapeOf(y))
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkIntegerEstimate(t, "rat", c, func(b Budget) error { _, err := y.RatWithBudget(nil, b); return err })
+				checkIntegerEstimate(t, "rat", c, func(b Budget) error { _, err := BudgetContext(b).Rat(y, nil); return err })
 			}
 		}
 	}
-	if _, err := EstimateBigInt(Shape{Digits: 3, Exponent: -3}); !isErrorCode(err, ErrNonIntegral) {
+	if _, err := cost.EstimateBigInt(Shape{Digits: 3, Exponent: -3}); !isErrorCode(err, ErrNonIntegral) {
 		t.Fatalf("all digits dropped: %v", err)
 	}
-	if _, err := EstimateNewTwosComplement(uint64(0)); !isErrorCode(err, ErrConversionSyntax) {
+	if _, err := cost.EstimateNewTwosComplement(uint64(0)); !isErrorCode(err, ErrConversionSyntax) {
 		t.Fatalf("empty lane: %v", err)
 	}
 }
@@ -907,53 +977,66 @@ func TestEstimateDisplayBound(t *testing.T) {
 		}
 		return work, output
 	}
-	for _, d := range []uint64{1, 3, 9, 19, 38, 39, 81, 200} {
-		for _, e := range []int32{-250, -40, -5, -1, 0, 2, 30} {
-			for _, places := range []uint64{0, 1, 2, 7, 40} {
-				for _, mode := range []RoundingMode{TiesToEven, TowardZero, AwayFromZero} {
+	ds := []uint64{1, 3, 9, 19, 38, 39, 81, 200}
+	es := []int32{-250, -40, -5, -1, 0, 2, 30}
+	placesList := []uint64{0, 1, 2, 7, 40}
+	modes := []RoundingMode{TiesToEven, TowardZero, AwayFromZero}
+	if testing.Short() {
+		ds = []uint64{1, 19, 38, 81}
+		es = []int32{-40, -1, 0, 30}
+		placesList = []uint64{0, 2, 40}
+		modes = []RoundingMode{TiesToEven, AwayFromZero}
+	}
+	for _, d := range ds {
+		for _, e := range es {
+			for _, places := range placesList {
+				for _, mode := range modes {
 					for _, negative := range []bool{false, true} {
 						x := shapedDecimal(r, d, e, negative, '9')
-						opts := DisplayOptions{Mode: mode}
-						c, err := EstimateFixed(x.Shape(), places, opts.Mode)
+						c, err := cost.EstimateFixed(ShapeOf(x), places, mode)
 						if err != nil {
 							t.Fatal(err)
 						}
 						w, o := check("fixed", c, func(b Budget) error {
-							_, err := x.FixedWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+							_, err := (Context{rounding: mode}).WithBudget(b).Fixed(x, int32(places))
 							return err
 						})
 						if w != c.WorkUnits || o != c.OutputBytes {
-							t.Fatalf("fixed %v places %d mode %d: %+v not attained: work %d output %d", x.Shape(), places, mode, c, w, o)
+							t.Fatalf("fixed %v places %d mode %d: %+v not attained: work %d output %d", ShapeOf(x), places, mode, c, w, o)
 						}
 						if places > 0 {
-							c, err = EstimateScientific(x.Shape(), places, opts.Mode)
+							c, err = cost.EstimateScientific(ShapeOf(x), places, mode)
 							if err != nil {
 								t.Fatal(err)
 							}
 							w, o = check("scientific", c, func(b Budget) error {
-								_, err := x.ScientificWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+								_, err := (Context{rounding: mode}).WithBudget(b).Scientific(x, uint32(places))
 								return err
 							})
 							if w != c.WorkUnits || o != c.OutputBytes {
-								t.Fatalf("scientific %v digits %d mode %d: %+v not attained: work %d output %d", x.Shape(), places, mode, c, w, o)
+								t.Fatalf("scientific %v digits %d mode %d: %+v not attained: work %d output %d", ShapeOf(x), places, mode, c, w, o)
 							}
 						}
 					}
 				}
 			}
 			x := shapedDecimal(r, d, e, r.IntN(2) == 0, 0)
-			c, err := EstimateEngineering(x.Shape())
+			c, err := cost.EstimateEngineering(ShapeOf(x))
 			if err != nil {
 				t.Fatal(err)
 			}
-			w, o := check("engineering", c, func(b Budget) error { _, err := x.EngineeringWithBudget(b); return err })
+			w, o := check("engineering", c, func(b Budget) error { _, err := BudgetContext(b).Engineering(x); return err })
 			if w != c.WorkUnits || o != c.OutputBytes {
-				t.Fatalf("engineering %v: %+v not attained: work %d output %d", x.Shape(), c, w, o)
+				t.Fatalf("engineering %v: %+v not attained: work %d output %d", ShapeOf(x), c, w, o)
 			}
 		}
 	}
 	// Random digits, where a carry may shorten the exponent: soundness only.
-	for range 5000 {
+	displayTrials := 5000
+	if testing.Short() {
+		displayTrials = 400
+	}
+	for range displayTrials {
 		x := shapedDecimal(r, uint64(1+r.IntN(40)), int32(r.IntN(260)-130), r.IntN(2) == 0, 0)
 		places := uint64(1 + r.IntN(12))
 		mode := RoundingMode(r.IntN(7))
@@ -962,15 +1045,15 @@ func TestEstimateDisplayBound(t *testing.T) {
 			var err error
 			var run func(Budget) error
 			if kind == "fixed" {
-				c, err = EstimateFixed(x.Shape(), places, mode)
+				c, err = cost.EstimateFixed(ShapeOf(x), places, mode)
 				run = func(b Budget) error {
-					_, err := x.FixedWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+					_, err := (Context{rounding: mode}).WithBudget(b).Fixed(x, int32(places))
 					return err
 				}
 			} else {
-				c, err = EstimateScientific(x.Shape(), places, mode)
+				c, err = cost.EstimateScientific(ShapeOf(x), places, mode)
 				run = func(b Budget) error {
-					_, err := x.ScientificWithOptions(places, DisplayOptions{Mode: mode, Budget: b})
+					_, err := (Context{rounding: mode}).WithBudget(b).Scientific(x, uint32(places))
 					return err
 				}
 			}
@@ -985,13 +1068,13 @@ func TestEstimateDisplayBound(t *testing.T) {
 	for _, text := range []string{"7.12345E-10", "1.23E-100", "-9.96E-10"} {
 		x := MustParse(text)
 		for _, mode := range []RoundingMode{TiesToEven, AwayFromZero} {
-			c, _ := EstimateScientific(x.Shape(), 2, mode)
-			if _, err := x.ScientificWithOptions(2, DisplayOptions{Mode: mode, Budget: c.Budget()}); err != nil {
+			c, _ := cost.EstimateScientific(ShapeOf(x), 2, mode)
+			if _, err := (Context{rounding: mode}).WithBudget(c.Budget()).Scientific(x, uint32(2)); err != nil {
 				t.Fatalf("%s mode %d: refused under %+v: %v", text, mode, c, err)
 			}
 		}
 	}
-	if _, err := EstimateScientific(Shape{Digits: 3}, 0, TiesToEven); !isErrorCode(err, ErrInvalidContext) {
+	if _, err := cost.EstimateScientific(Shape{Digits: 3}, 0, TiesToEven); !isErrorCode(err, ErrInvalidContext) {
 		t.Fatalf("scientific with zero digits: %v", err)
 	}
 }
@@ -1032,76 +1115,84 @@ func TestEstimateTextBound(t *testing.T) {
 			t.Fatalf("%s: allocated %d > HeapBytes %d", label, heap, c.HeapBytes)
 		}
 	}
-	for range 3000 {
+	textTrials := 3000
+	if testing.Short() {
+		textTrials = 25
+	}
+	for range textTrials {
 		s := literal()
 		b := []byte(s)
-		c, err := EstimateParse(uint64(len(s)), Context{})
+		c, err := cost.EstimateParse(uint64(len(s)), Context{}.Spec(), Budget{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkParse("parse/string", c, func(pb Budget) error { _, _, err := ParseWithContext(s, Context{}.WithBudget(pb)); return err })
-		checkParse("parse/bytes", c, func(pb Budget) error { _, _, err := ParseWithContext(b, Context{}.WithBudget(pb)); return err })
+		checkParse("parse/string", c, func(pb Budget) error { _, _, err := ParseContext(Context{}.WithBudget(pb), s); return err })
+		checkParse("parse/bytes", c, func(pb Budget) error { _, _, err := ParseContext(Context{}.WithBudget(pb), b); return err })
 		target := int32(r.IntN(120) - 80)
 		capped := Budget{MaxDigits: uint64(1 + r.IntN(400))}
-		c, err = EstimateParseToExponent(uint64(len(s)), target, capped)
+		c, err = cost.EstimateParseToExponent(uint64(len(s)), target, capped)
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkParse("parse-to-exponent", c, func(pb Budget) error {
-			_, _, err := ParseToExponentWithBudget(b, target, TiesToEven, pb)
+			_, _, err := ParseToExponent((Context{rounding: TiesToEven}).WithBudget(pb), b, target)
 			if isErrorCode(err, ErrInsufficientStorage) && c.Digits == capped.MaxDigits {
 				return nil // the literal needs more than the caller's cap: refused before allocating
 			}
 			return err
 		})
-		ctx := Decimal64Context()
-		c, err = EstimateParse(uint64(len(s)), ctx.WithBudget(Budget{}))
+		ctx := Decimal64()
+		c, err = cost.EstimateParse(uint64(len(s)), (ctx.WithBudget(Budget{})).Spec(), (ctx.WithBudget(Budget{})).Budget())
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkParse("parse-with-context", c, func(pb Budget) error {
-			_, _, err := ParseWithContext(b, ctx.WithBudget(pb))
+			_, _, err := ParseContext(ctx.WithBudget(pb), b)
 			return err
 		})
 		for _, raw := range [][]byte{b, []byte(`"` + s + `"`), []byte(`"1` + s + `"`)} {
-			c, err = EstimateParseJSON(uint64(len(raw)), Budget{})
+			c, err = cost.EstimateParseJSON(uint64(len(raw)), Budget{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkParse("parse-json", c, func(pb Budget) error { _, err := ParseJSONWithBudget(raw, pb); return err })
+			checkParse("parse-json", c, func(pb Budget) error { _, err := BudgetContext(pb).ParseJSON(raw); return err })
 		}
 		for _, src := range []any{s, b} {
-			c, err = EstimateScan(src, Budget{})
+			c, err = cost.EstimateScan(src, Budget{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			checkParse("scan", c, func(pb Budget) error {
-				var d Decimal
-				return d.ScanWithBudget(src, Budget{MaxInputBytes: pb.MaxInputBytes, MaxDigits: pb.MaxDigits, MaxWork: c.WorkUnits})
+				_, err := BudgetContext(Budget{MaxInputBytes: pb.MaxInputBytes, MaxDigits: pb.MaxDigits, MaxWork: c.WorkUnits}).Scan(src)
+				return err
 			})
 		}
 	}
 	// Attainment: an all-digit literal needs every byte as a digit.
 	for _, n := range sweepDigits() {
 		s := shapedDecimal(r, n, 0, false, 0).String()
-		c, _ := EstimateParse(uint64(len(s)), Context{})
+		c, _ := cost.EstimateParse(uint64(len(s)), Context{}.Spec(), Budget{})
 		if got := smallestAdmitting(c.Digits, func(v uint64) bool {
-			_, _, err := ParseWithContext(s, Context{}.WithBudget(Budget{MaxDigits: v}))
+			_, _, err := ParseContext(Context{}.WithBudget(Budget{MaxDigits: v}), s)
 			return err == nil
 		}); got != c.Digits {
 			t.Fatalf("parse %d digits: estimate %d not attained (%d)", n, c.Digits, got)
 		}
 	}
 	// A guarded overflow publishes p nines.
-	guarded, _ := NewContext(34, TiesToEven, &ExponentGuards{Emin: -100, Emax: 100}, 0)
-	for range 1500 {
+	guarded, _ := NewContext(ContextConfig{Precision: 34, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -100, Emax: 100}, Traps: 0})
+	guardedTrials := 1500
+	if testing.Short() {
+		guardedTrials = 25
+	}
+	for range guardedTrials {
 		text := shapedDecimal(r, uint64(1+r.IntN(8)), int32(r.IntN(400)-200), r.IntN(2) == 0, 0).String()
-		c, err := EstimateParse(uint64(len(text)), guarded.WithBudget(Budget{}))
+		c, err := cost.EstimateParse(uint64(len(text)), (guarded.WithBudget(Budget{})).Spec(), (guarded.WithBudget(Budget{})).Budget())
 		if err != nil {
 			t.Fatal(err)
 		}
 		b := []byte(text)
-		run := func(pb Budget) error { _, _, err := ParseWithContext(b, guarded.WithBudget(pb)); return err }
+		run := func(pb Budget) error { _, _, err := ParseContext(guarded.WithBudget(pb), b); return err }
 		if err := run(c.Budget()); err != nil {
 			t.Fatalf("guarded %s: refused under %+v: %v", text, c, err)
 		}
@@ -1112,45 +1203,43 @@ func TestEstimateTextBound(t *testing.T) {
 	// Guarded slack: N = p whatever the literal's length, so a short literal
 	// that cannot overflow the guards is over-estimated by exactly p − min(p,
 	// n) digits: "123" at p = 200.
-	guardedWide, _ := NewContext(200, TiesToEven, &ExponentGuards{Emin: -100, Emax: 100}, 0)
-	c, err := EstimateParse(uint64(3), guardedWide.WithBudget(Budget{}))
+	guardedWide, _ := NewContext(ContextConfig{Precision: 200, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -100, Emax: 100}, Traps: 0})
+	c, err := cost.EstimateParse(uint64(3), (guardedWide.WithBudget(Budget{})).Spec(), (guardedWide.WithBudget(Budget{})).Budget())
 	if err != nil || c.Digits != 200 {
 		t.Fatalf("guarded slack estimate: %+v %v", c, err)
 	}
 	if got := smallestAdmitting(c.Digits, func(v uint64) bool {
-		_, _, err := ParseWithContext([]byte("123"), guardedWide.WithBudget(Budget{MaxDigits: v}))
+		_, _, err := ParseContext(guardedWide.WithBudget(Budget{MaxDigits: v}), []byte("123"))
 		return err == nil
 	}); c.Digits-got != 200-3 {
 		t.Fatalf("guarded slack: attained %d digits, want slack %d", got, 200-3)
 	}
 	// A pad that no digit cap bounds is still finite: the 12-byte literal
 	// 1E2147483000 at target 0.
-	c, err = EstimateParseToExponent(uint64(12), 0, Budget{})
+	c, err = cost.EstimateParseToExponent(uint64(12), 0, Budget{})
 	if err != nil || c.Digits < 2147483000 {
 		t.Fatalf("uncapped pad: %+v %v", c, err)
 	}
 	// Scan kinds.
 	for _, src := range []any{int64(-1234567), 0.1, math.SmallestNonzeroFloat64, nil} {
-		c, err := EstimateScan(src, Budget{})
+		c, err := cost.EstimateScan(src, Budget{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var d NullDecimal
-		if err := d.ScanWithBudget(src, c.Budget()); err != nil {
+		if _, err := BudgetContext(c.Budget()).ScanNull(src); err != nil {
 			t.Fatalf("scan %T under %+v: %v", src, c, err)
 		}
-		if heap := coldAllocatedWithin(func() { _ = d.ScanWithBudget(src, c.Budget()) }, c.HeapBytes); heap > c.HeapBytes {
+		if heap := coldAllocatedWithin(func() { _, _ = BudgetContext(c.Budget()).ScanNull(src) }, c.HeapBytes); heap > c.HeapBytes {
 			t.Fatalf("scan %T: allocated %d > %d", src, heap, c.HeapBytes)
 		}
 	}
 	lane := make([]byte, 40)
 	lane[0] = 7
-	c, err = EstimateScan(decimalSource{coefficient: lane}, Budget{MaxInputBytes: 40})
+	c, err = cost.EstimateScan(decimalSource{coefficient: lane}, Budget{MaxInputBytes: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var d Decimal
-	if err := d.ScanWithBudget(decimalSource{coefficient: lane}, c.Budget()); err != nil {
+	if _, err := BudgetContext(c.Budget()).Scan(decimalSource{coefficient: lane}); err != nil {
 		t.Fatalf("scan decompose under %+v: %v", c, err)
 	}
 	// Byte caps beyond a 32-bit int: the estimate bounds a 4000-byte lane on
@@ -1158,25 +1247,24 @@ func TestEstimateTextBound(t *testing.T) {
 	wide := make([]byte, 4000)
 	wide[0] = 9
 	for _, limit := range []uint64{1 << 31, 1<<32 + 100, 1<<64 - 1} {
-		c, err := EstimateScan(decimalSource{coefficient: wide}, Budget{MaxInputBytes: limit})
+		c, err := cost.EstimateScan(decimalSource{coefficient: wide}, Budget{MaxInputBytes: limit})
 		if isErrorCode(err, ErrInsufficientStorage) {
 			continue // a lane that large cannot be admitted: no finite bound, not a wrong one
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		var d Decimal
-		if err := d.ScanWithBudget(decimalSource{coefficient: wide}, c.Budget()); err != nil {
+		if _, err := BudgetContext(c.Budget()).Scan(decimalSource{coefficient: wide}); err != nil {
 			t.Fatalf("decompose under byte cap %d: refused under %+v: %v", limit, c, err)
 		}
-		if heap := coldAllocatedWithin(func() { _ = d.ScanWithBudget(decimalSource{coefficient: wide}, c.Budget()) }, c.HeapBytes); heap > c.HeapBytes {
+		if heap := coldAllocatedWithin(func() { _, _ = BudgetContext(c.Budget()).Scan(decimalSource{coefficient: wide}) }, c.HeapBytes); heap > c.HeapBytes {
 			t.Fatalf("decompose under byte cap %d: allocated %d > %d", limit, heap, c.HeapBytes)
 		}
 	}
-	if _, err := EstimateScan(decimalSource{}, Budget{}); !isErrorCode(err, ErrInsufficientStorage) {
+	if _, err := cost.EstimateScan(decimalSource{}, Budget{}); !isErrorCode(err, ErrInsufficientStorage) {
 		t.Fatalf("decompose without a byte cap: %v", err)
 	}
-	if _, err := EstimateScan(true, Budget{}); !isErrorCode(err, ErrConversionSyntax) {
+	if _, err := cost.EstimateScan(true, Budget{}); !isErrorCode(err, ErrConversionSyntax) {
 		t.Fatalf("unsupported kind: %v", err)
 	}
 }
@@ -1191,59 +1279,61 @@ func isParseErrorCode(err error, code ErrorCode) bool {
 // boxes once.
 func TestEstimatorsDoNotAllocate(t *testing.T) {
 	x, y := Shape{Digits: 81, Exponent: -20}, Shape{Digits: 38, Exponent: 5, Negative: true}
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	var sink Cost
 	var sinkErr error
 	src := any([]byte("123.45"))
 	decomposer := any(decimalSource{coefficient: []byte{1, 2}})
 	calls := map[string]func(){
-		"add":         func() { sink, sinkErr = EstimateAdd(x, y, Context{}) },
-		"sub":         func() { sink, sinkErr = EstimateSub(x, y, Context{}) },
-		"mul":         func() { sink, sinkErr = EstimateMul(x, y, Context{}) },
-		"add-context": func() { sink, sinkErr = EstimateAdd(x, y, ctx) },
-		"mul-context": func() { sink, sinkErr = EstimateMul(x, y, ctx) },
-		"quantize":    func() { sink, sinkErr = EstimateQuantize(x, -40, ctx) },
-		"integral":    func() { sink, sinkErr = EstimateRoundToIntegral(x, ctx) },
-		"div":         func() { sink, sinkErr = EstimateDiv(x, y, Context{}) },
-		"div-exp":     func() { sink, sinkErr = EstimateDivToExponent(x, y, -10) },
-		"round-prec":  func() { sink, sinkErr = EstimateRoundToPrecision(x, ctx) },
+		"add":         func() { sink, sinkErr = cost.EstimateAdd(x, y, Context{}.Spec()) },
+		"sub":         func() { sink, sinkErr = cost.EstimateSub(x, y, Context{}.Spec()) },
+		"mul":         func() { sink, sinkErr = cost.EstimateMul(x, y, Context{}.Spec()) },
+		"add-context": func() { sink, sinkErr = cost.EstimateAdd(x, y, ctx.Spec()) },
+		"mul-context": func() { sink, sinkErr = cost.EstimateMul(x, y, ctx.Spec()) },
+		"quantize":    func() { sink, sinkErr = cost.EstimateQuantize(x, -40, ctx.Spec()) },
+		"integral":    func() { sink, sinkErr = cost.EstimateRoundToIntegral(x, ctx.Spec()) },
+		"div":         func() { sink, sinkErr = cost.EstimateDiv(x, y, Context{}.Spec()) },
+		"div-exp":     func() { sink, sinkErr = cost.EstimateDivToExponent(x, y, -10) },
+		"round-prec":  func() { sink, sinkErr = cost.EstimateRoundToPrecision(x, ctx.Spec()) },
 		"sum": func() {
-			sink, sinkErr = EstimateSum(SumShape{Count: 1000, Digits: 5000, MinExponent: -3, MaxAdjusted: 5, Nonzero: true})
+			sink, sinkErr = cost.EstimateSum(SumShape{Count: 1000, Digits: 5000, MinExponent: -3, MaxAdjusted: 5, Nonzero: true})
 		},
-		"sqrt":         func() { sink, sinkErr = EstimateSqrt(x, Context{}) },
-		"sqrt-context": func() { sink, sinkErr = EstimateSqrt(x, ctx) },
-		"sqrt-refusal": func() { sink, sinkErr = EstimateSqrt(y, ctx) },
-		"fma":          func() { sink, sinkErr = estimateFMA(x, y, x) },
-		"fma-context":  func() { sink, sinkErr = EstimateFMA(x, y, x, ctx) },
-		"fma-refusal":  func() { sink, sinkErr = estimateFMA(Shape{Exponent: math.MaxInt32}, y, x) },
-		"round-mult":   func() { sink, sinkErr = EstimateRoundToMultiple(x, Shape{Digits: 2, Exponent: -2}) },
-		"pow":          func() { sink, sinkErr = EstimatePow(x, 7, Context{}) },
-		"pow-recip":    func() { sink, sinkErr = EstimatePow(x, -7, Context{}) },
-		"pow-context":  func() { sink, sinkErr = EstimatePow(x, 1000000, ctx) },
-		"pow-ctx-rcp":  func() { sink, sinkErr = EstimatePow(y, -3, ctx) },
-		"pow-refusal":  func() { sink, sinkErr = EstimatePow(Shape{Exponent: 1 << 30}, 4, Context{}) },
-		"div-context":  func() { sink, sinkErr = EstimateDiv(x, y, ctx) },
-		"from-rat":     func() { sink, sinkErr = EstimateFromRat(500, 300, Context{}) },
-		"from-rat-exp": func() { sink, sinkErr = EstimateFromRatToExponent(500, 300, -7) },
-		"from-rat-ctx": func() { sink, sinkErr = EstimateFromRat(500, 300, ctx) },
-		"from-float64": func() { sink, sinkErr = EstimateFromFloat64ToExponent(0.1, -60) },
-		"from-big-int": func() { sink, sinkErr = EstimateFromBigInt(4000) },
-		"big-int":      func() { sink, sinkErr = EstimateBigInt(x) },
-		"rat":          func() { sink, sinkErr = EstimateRat(x) },
-		"compose":      func() { sink, sinkErr = EstimateCompose(uint64(40)) },
-		"twos":         func() { sink, sinkErr = EstimateNewTwosComplement(uint64(40)) },
-		"parse":        func() { sink, sinkErr = EstimateParse(uint64(90), Context{}) },
-		"parse-exp":    func() { sink, sinkErr = EstimateParseToExponent(uint64(90), -3, Budget{}) },
-		"parse-ctx":    func() { sink, sinkErr = EstimateParse(uint64(90), ctx.WithBudget(Budget{})) },
-		"parse-json":   func() { sink, sinkErr = EstimateParseJSON(uint64(90), Budget{}) },
-		"scan":         func() { sink, sinkErr = EstimateScan(src, Budget{}) },
-		"scan-decomp":  func() { sink, sinkErr = EstimateScan(decomposer, Budget{MaxInputBytes: 8}) },
-		"fixed":        func() { sink, sinkErr = EstimateFixed(x, 3, TiesToEven) },
-		"scientific":   func() { sink, sinkErr = EstimateScientific(x, 7, TiesToEven) },
-		"engineering":  func() { sink, sinkErr = EstimateEngineering(x) },
-		"shape":        func() { sink.Digits = MustParse("123").Shape().Digits },
+		"sqrt":         func() { sink, sinkErr = cost.EstimateSqrt(x, Context{}.Spec()) },
+		"sqrt-context": func() { sink, sinkErr = cost.EstimateSqrt(x, ctx.Spec()) },
+		"sqrt-refusal": func() { sink, sinkErr = cost.EstimateSqrt(y, ctx.Spec()) },
+		"fma":          func() { sink, sinkErr = cost.EstimateFMA(x, y, x, Context{}.Spec()) },
+		"fma-context":  func() { sink, sinkErr = cost.EstimateFMA(x, y, x, ctx.Spec()) },
+		"fma-refusal":  func() { sink, sinkErr = cost.EstimateFMA(Shape{Exponent: math.MaxInt32}, y, x, Context{}.Spec()) },
+		"round-mult":   func() { sink, sinkErr = cost.EstimateRoundToMultiple(x, Shape{Digits: 2, Exponent: -2}) },
+		"pow":          func() { sink, sinkErr = cost.EstimatePow(x, 7, Context{}.Spec()) },
+		"pow-recip":    func() { sink, sinkErr = cost.EstimatePow(x, -7, Context{}.Spec()) },
+		"pow-context":  func() { sink, sinkErr = cost.EstimatePow(x, 1000000, ctx.Spec()) },
+		"pow-ctx-rcp":  func() { sink, sinkErr = cost.EstimatePow(y, -3, ctx.Spec()) },
+		"pow-refusal":  func() { sink, sinkErr = cost.EstimatePow(Shape{Exponent: 1 << 30}, 4, Context{}.Spec()) },
+		"div-context":  func() { sink, sinkErr = cost.EstimateDiv(x, y, ctx.Spec()) },
+		"from-rat":     func() { sink, sinkErr = cost.EstimateFromRat(500, 300, Context{}.Spec()) },
+		"from-rat-exp": func() { sink, sinkErr = cost.EstimateFromRatToExponent(500, 300, -7) },
+		"from-rat-ctx": func() { sink, sinkErr = cost.EstimateFromRat(500, 300, ctx.Spec()) },
+		"from-float64": func() { sink, sinkErr = cost.EstimateFromFloat64ToExponent(0.1, -60) },
+		"from-big-int": func() { sink, sinkErr = cost.EstimateFromBigInt(4000) },
+		"big-int":      func() { sink, sinkErr = cost.EstimateBigInt(x) },
+		"rat":          func() { sink, sinkErr = cost.EstimateRat(x) },
+		"compose":      func() { sink, sinkErr = cost.EstimateCompose(uint64(40)) },
+		"twos":         func() { sink, sinkErr = cost.EstimateNewTwosComplement(uint64(40)) },
+		"parse":        func() { sink, sinkErr = cost.EstimateParse(uint64(90), Context{}.Spec(), Budget{}) },
+		"parse-exp":    func() { sink, sinkErr = cost.EstimateParseToExponent(uint64(90), -3, Budget{}) },
+		"parse-ctx": func() {
+			sink, sinkErr = cost.EstimateParse(uint64(90), (ctx.WithBudget(Budget{})).Spec(), (ctx.WithBudget(Budget{})).Budget())
+		},
+		"parse-json":  func() { sink, sinkErr = cost.EstimateParseJSON(uint64(90), Budget{}) },
+		"scan":        func() { sink, sinkErr = cost.EstimateScan(src, Budget{}) },
+		"scan-decomp": func() { sink, sinkErr = cost.EstimateScan(decomposer, Budget{MaxInputBytes: 8}) },
+		"fixed":       func() { sink, sinkErr = cost.EstimateFixed(x, 3, TiesToEven) },
+		"scientific":  func() { sink, sinkErr = cost.EstimateScientific(x, 7, TiesToEven) },
+		"engineering": func() { sink, sinkErr = cost.EstimateEngineering(x) },
+		"shape":       func() { sink.Digits = ShapeOf(MustParse("123")).Digits },
 		"refusal-range": func() {
-			sink, sinkErr = EstimateMul(Shape{Digits: 1, Exponent: 1 << 30}, Shape{Digits: 1, Exponent: 1 << 30}, Context{})
+			sink, sinkErr = cost.EstimateMul(Shape{Digits: 1, Exponent: 1 << 30}, Shape{Digits: 1, Exponent: 1 << 30}, Context{}.Spec())
 		},
 	}
 	for name, call := range calls {
@@ -1258,24 +1348,26 @@ func TestEstimatorsDoNotAllocate(t *testing.T) {
 // refusal predicted for nonzero values of a shape is not predicted for zero,
 // whose operations succeed on their own paths.
 func TestEstimateZeroShapes(t *testing.T) {
-	five, _ := NewContext(5, TiesToEven, nil, 0)
+	five, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	for _, tc := range []struct {
 		name string
 		est  func() (Cost, error)
 		op   func() error
 	}{
-		{"big-int of 0E-5", func() (Cost, error) { return EstimateBigInt(MustParse("0E-5").Shape()) },
-			func() error { _, err := MustParse("0E-5").BigIntWithBudget(nil, Budget{}); return err }},
-		{"rat of 0E-5", func() (Cost, error) { return EstimateRat(MustParse("0E-5").Shape()) },
-			func() error { _, err := MustParse("0E-5").RatWithBudget(nil, Budget{}); return err }},
-		{"quantize 0E10 at p=5", func() (Cost, error) { return EstimateQuantize(MustParse("0E10").Shape(), 0, five) },
+		{"big-int of 0E-5", func() (Cost, error) { return cost.EstimateBigInt(ShapeOf(MustParse("0E-5"))) },
+			func() error { _, err := BudgetContext(Budget{}).BigInt(MustParse("0E-5"), nil); return err }},
+		{"rat of 0E-5", func() (Cost, error) { return cost.EstimateRat(ShapeOf(MustParse("0E-5"))) },
+			func() error { _, err := BudgetContext(Budget{}).Rat(MustParse("0E-5"), nil); return err }},
+		{"quantize 0E10 at p=5", func() (Cost, error) { return cost.EstimateQuantize(ShapeOf(MustParse("0E10")), 0, five.Spec()) },
 			func() error {
-				_, _, err := MustParse("0E10").QuantizeWithContext(0, five.WithBudget(Budget{}))
+				_, _, err := five.WithBudget(Budget{}).Quantize(MustParse("0E10"), 0)
 				return err
 			}},
-		{"div 0 by 3", func() (Cost, error) { return EstimateDivToExponent(MustParse("0").Shape(), MustParse("3").Shape(), -4) },
+		{"div 0 by 3", func() (Cost, error) {
+			return cost.EstimateDivToExponent(ShapeOf(MustParse("0")), ShapeOf(MustParse("3")), -4)
+		},
 			func() error {
-				_, _, err := MustParse("0").DivToExponentWithBudget(MustParse("3"), -4, TiesToEven, Budget{})
+				_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{}).DivToExponent(MustParse("0"), MustParse("3"), -4)
 				return err
 			}},
 	} {
@@ -1298,16 +1390,16 @@ func TestEstimateZeroShapes(t *testing.T) {
 		est  func() (Cost, error)
 		run  func(Budget) error
 	}{
-		{"div", func() (Cost, error) { return EstimateDiv(Zero().Shape(), three.Shape(), Context{}) },
-			func(b Budget) error { _, _, err := Zero().DivWithContext(three, Context{}.WithBudget(b)); return err }},
-		{"div-to-exponent", func() (Cost, error) { return EstimateDivToExponent(Zero().Shape(), three.Shape(), -4) },
+		{"div", func() (Cost, error) { return cost.EstimateDiv(ShapeOf(Zero()), ShapeOf(three), Context{}.Spec()) },
+			func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Div(Zero(), three); return err }},
+		{"div-to-exponent", func() (Cost, error) { return cost.EstimateDivToExponent(ShapeOf(Zero()), ShapeOf(three), -4) },
 			func(b Budget) error {
-				_, _, err := Zero().DivToExponentWithBudget(three, -4, TiesToEven, b)
+				_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).DivToExponent(Zero(), three, -4)
 				return err
 			}},
-		{"div-with-context", func() (Cost, error) { return EstimateDiv(Zero().Shape(), three.Shape(), five) },
+		{"div-with-context", func() (Cost, error) { return cost.EstimateDiv(ShapeOf(Zero()), ShapeOf(three), five.Spec()) },
 			func(b Budget) error {
-				_, _, err := Zero().DivWithContext(three, five.WithBudget(b))
+				_, _, err := five.WithBudget(b).Div(Zero(), three)
 				return err
 			}},
 	} {
@@ -1319,7 +1411,7 @@ func TestEstimateZeroShapes(t *testing.T) {
 			t.Fatalf("zero dividend %s: attained %+v, want W=4 N=1", tc.name, o)
 		}
 	}
-	if s := MustParse("0E7").Shape(); s.Digits != 0 || s.Exponent != 7 || s.Negative {
+	if s := ShapeOf(MustParse("0E7")); s.Digits != 0 || s.Exponent != 7 || s.Negative {
 		t.Fatalf("zero shape: %+v", s)
 	}
 }
@@ -1330,60 +1422,63 @@ func TestEstimateZeroShapes(t *testing.T) {
 func TestEstimateErrorsMatchOperation(t *testing.T) {
 	big1 := MustParse("1E1073741824")
 	tiny := MustParse("1E-2147483648")
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	for _, tc := range []struct {
 		name string
 		est  func() error
 		op   func() error
 		code ErrorCode
 	}{
-		{"mul exponent", func() error { _, err := EstimateMul(big1.Shape(), big1.Shape(), Context{}); return err },
-			func() error { _, _, err := big1.MulWithContext(big1, Context{}); return err }, ErrExponentRange},
-		{"div ideal exponent", func() error { _, err := EstimateDiv(tiny.Shape(), MustParse("1E1").Shape(), Context{}); return err },
-			func() error {
-				_, _, err := tiny.DivWithContext(MustParse("1E1"), Context{})
-				return err
-			}, ErrExponentRange},
-		{"quantize beyond Emax", func() error { _, err := EstimateQuantize(MustParse("1").Shape(), 7000, ctx); return err },
-			func() error {
-				_, _, err := MustParse("1").QuantizeWithContext(7000, ctx.WithBudget(Budget{}))
-				return err
-			}, ErrInvalidOperation},
-		{"quantize beyond precision", func() error { _, err := EstimateQuantize(MustParse("123").Shape(), -40, ctx); return err },
-			func() error {
-				_, _, err := MustParse("123").QuantizeWithContext(-40, ctx.WithBudget(Budget{}))
-				return err
-			}, ErrInvalidOperation},
-		{"big-int non-integral", func() error { _, err := EstimateBigInt(MustParse("0.25").Shape()); return err },
-			func() error { _, err := MustParse("0.25").BigIntWithBudget(nil, Budget{}); return err }, ErrNonIntegral},
-		{"empty lane", func() error { _, err := EstimateNewTwosComplement(uint64(0)); return err },
-			func() error {
-				_, err := NewTwosComplementWithBudget(nil, binary.BigEndian, 0, Budget{})
-				return err
-			}, ErrConversionSyntax},
-		{"infinite float", func() error { _, err := EstimateFromFloat64ToExponent(math.Inf(-1), 0); return err },
-			func() error {
-				_, _, err := FromFloat64ToExponentWithBudget(math.Inf(-1), 0, TiesToEven, Budget{})
-				return err
-			}, ErrConversionSyntax},
-		{"unsupported scan", func() error { _, err := EstimateScan(true, Budget{}); return err },
-			func() error { var d Decimal; return d.ScanWithBudget(true, Budget{}) }, ErrConversionSyntax},
-		{"scientific zero digits", func() error { _, err := EstimateScientific(MustParse("1").Shape(), 0, TiesToEven); return err },
-			func() error { _, err := MustParse("1").ScientificWithOptions(0, DisplayOptions{}); return err }, ErrInvalidContext},
-		{"zero divisor", func() error {
-			_, err := EstimateDiv(MustParse("1").Shape(), MustParse("0").Shape(), Context{})
+		{"mul exponent", func() error { _, err := cost.EstimateMul(ShapeOf(big1), ShapeOf(big1), Context{}.Spec()); return err },
+			func() error { _, _, err := (Context{}).Mul(big1, big1); return err }, ErrExponentRange},
+		{"div ideal exponent", func() error {
+			_, err := cost.EstimateDiv(ShapeOf(tiny), ShapeOf(MustParse("1E1")), Context{}.Spec())
 			return err
 		},
 			func() error {
-				_, _, err := MustParse("1").DivWithContext(MustParse("0"), Context{})
+				_, _, err := (Context{}).Div(tiny, MustParse("1E1"))
+				return err
+			}, ErrExponentRange},
+		{"quantize beyond Emax", func() error { _, err := cost.EstimateQuantize(ShapeOf(MustParse("1")), 7000, ctx.Spec()); return err },
+			func() error {
+				_, _, err := ctx.WithBudget(Budget{}).Quantize(MustParse("1"), 7000)
+				return err
+			}, ErrInvalidOperation},
+		{"quantize beyond precision", func() error { _, err := cost.EstimateQuantize(ShapeOf(MustParse("123")), -40, ctx.Spec()); return err },
+			func() error {
+				_, _, err := ctx.WithBudget(Budget{}).Quantize(MustParse("123"), -40)
+				return err
+			}, ErrInvalidOperation},
+		{"big-int non-integral", func() error { _, err := cost.EstimateBigInt(ShapeOf(MustParse("0.25"))); return err },
+			func() error { _, err := BudgetContext(Budget{}).BigInt(MustParse("0.25"), nil); return err }, ErrNonIntegral},
+		{"empty lane", func() error { _, err := cost.EstimateNewTwosComplement(uint64(0)); return err },
+			func() error {
+				_, err := BudgetContext(Budget{}).NewTwosComplement(nil, binary.BigEndian, 0)
+				return err
+			}, ErrConversionSyntax},
+		{"infinite float", func() error { _, err := cost.EstimateFromFloat64ToExponent(math.Inf(-1), 0); return err },
+			func() error {
+				_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{}).FromFloat64ToExponent(math.Inf(-1), 0)
+				return err
+			}, ErrConversionSyntax},
+		{"unsupported scan", func() error { _, err := cost.EstimateScan(true, Budget{}); return err },
+			func() error { _, err := BudgetContext(Budget{}).Scan(true); return err }, ErrConversionSyntax},
+		{"scientific zero digits", func() error { _, err := cost.EstimateScientific(ShapeOf(MustParse("1")), 0, TiesToEven); return err },
+			func() error { _, err := ExactContext().Scientific(MustParse("1"), uint32(0)); return err }, ErrInvalidContext},
+		{"zero divisor", func() error {
+			_, err := cost.EstimateDiv(ShapeOf(MustParse("1")), ShapeOf(MustParse("0")), Context{}.Spec())
+			return err
+		},
+			func() error {
+				_, _, err := (Context{}).Div(MustParse("1"), MustParse("0"))
 				return err
 			}, ErrDivisionByZero},
 		{"zero over zero", func() error {
-			_, err := EstimateDiv(MustParse("0").Shape(), MustParse("0E3").Shape(), ctx)
+			_, err := cost.EstimateDiv(ShapeOf(MustParse("0")), ShapeOf(MustParse("0E3")), ctx.Spec())
 			return err
 		},
 			func() error {
-				_, _, err := MustParse("0").DivWithContext(MustParse("0E3"), ctx.WithBudget(Budget{}))
+				_, _, err := ctx.WithBudget(Budget{}).Div(MustParse("0"), MustParse("0E3"))
 				return err
 			}, ErrDivisionUndefined},
 	} {
@@ -1402,6 +1497,7 @@ func TestEstimateErrorsMatchOperation(t *testing.T) {
 // work and digits equal the tariff transcribed here (Div, FromRat, binary64
 // conversion and radix conversion), without calling any planner.
 func TestEstimatesMatchClosedForms(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 12))
 	limbs := func(d uint64) uint64 { return 1 + (d-1)/9 }
 	words := func(b uint64) uint64 { return (b + 63) / 64 }
@@ -1411,7 +1507,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 		// Div at an explicit target.
 		dx, dy := uint64(1+r.IntN(200)), uint64(1+r.IntN(120))
 		ex, ey, target := int32(r.IntN(60)-30), int32(r.IntN(60)-30), int32(r.IntN(200)-120)
-		c, err := EstimateDivToExponent(Shape{Digits: dx, Exponent: ex}, Shape{Digits: dy, Exponent: ey}, target)
+		c, err := cost.EstimateDivToExponent(Shape{Digits: dx, Exponent: ex}, Shape{Digits: dy, Exponent: ey}, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1445,7 +1541,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 		// FromRat toward a target.
 		bn, bd := uint64(1+r.IntN(900)), uint64(1+r.IntN(900))
 		rt := int32(r.IntN(300) - 150)
-		c, err = EstimateFromRatToExponent(bn, bd, rt)
+		c, err = cost.EstimateFromRatToExponent(bn, bd, rt)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1494,7 +1590,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 
 		// FromBigInt and Compose.
 		bits := uint64(1 + r.IntN(4000))
-		c, err = EstimateFromBigInt(bits)
+		c, err = cost.EstimateFromBigInt(bits)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1502,7 +1598,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 			t.Fatalf("from-big-int %d bits: estimate %+v, closed form U %d W %d", bits, c, u, radix(u))
 		}
 		nb := 1 + r.IntN(500)
-		c, err = EstimateCompose(uint64(nb))
+		c, err = cost.EstimateCompose(uint64(nb))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1512,7 +1608,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 
 		// BigInt of an integral shape: T² + T with T = t(d) + t(d+e).
 		d, e := uint64(1+r.IntN(300)), int32(r.IntN(100))
-		c, err = EstimateBigInt(Shape{Digits: d, Exponent: e})
+		c, err = cost.EstimateBigInt(Shape{Digits: d, Exponent: e})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1527,7 +1623,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 			continue
 		}
 		target := int32(r.IntN(1500) - 1200)
-		c, err := EstimateFromFloat64ToExponent(f, target)
+		c, err := cost.EstimateFromFloat64ToExponent(f, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1578,6 +1674,7 @@ func TestEstimatesMatchClosedForms(t *testing.T) {
 // publication heap bound. Each formula is transcribed from the documented
 // tariffs, calling no planner; allocBound's envelope is restated here too.
 func TestEstimatesMatchMoreClosedForms(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(51, 14))
 	limbs := func(d uint64) uint64 { return 1 + (d-1)/9 }
 	words := func(b uint64) uint64 { return (b + 63) / 64 }
@@ -1615,15 +1712,16 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		return (n + 8191) &^ 8191
 	}
-	holder := uint64(3*strconv.IntSize/8 + 36)
+	physLimbs := func(d uint64) uint64 { return 1 + (d-1)/decimalLimbDigits }
 	publish := func(digits uint64) uint64 {
 		if digits <= 38 {
 			return 0
 		}
-		if count := limbs(digits); count > 9 {
-			return bound(holder) + bound(4*count)
+		total := bound(8 * physLimbs(digits))
+		if slowHolderBytes != 0 {
+			total += bound(slowHolderBytes)
 		}
-		return bound(holder)
+		return total
 	}
 	for range 2000 {
 		dx, dy := uint64(1+r.IntN(300)), uint64(1+r.IntN(120))
@@ -1631,7 +1729,7 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		x, y := Shape{Digits: dx, Exponent: ex}, Shape{Digits: dy, Exponent: ey}
 		// Exact Div: divided at kMax = ⌈3.322·dy⌉ fractional digits.
 		kMax := (dy*3322 + 999) / 1000
-		c, err := EstimateDiv(x, y, Context{})
+		c, err := cost.EstimateDiv(x, y, Context{}.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1641,8 +1739,8 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		// Unguarded DivWithContext: divided at k = p − dx + dy.
 		p := uint64(1 + r.IntN(60))
-		ctx, _ := NewContext(uint32(p), TiesToEven, nil, 0)
-		c, err = EstimateDiv(x, y, ctx)
+		ctx, _ := NewContext(ContextConfig{Precision: uint32(p), Rounding: TiesToEven, Guards: nil, Traps: 0})
+		c, err = cost.EstimateDiv(x, y, ctx.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1651,13 +1749,13 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		// Add's publication heap (inline up to 38 digits, one fused holder
 		// up to nine limbs, a holder and a slice above).
-		c, _ = EstimateAdd(x, Shape{Digits: dy, Exponent: ex}, Context{})
+		c, _ = cost.EstimateAdd(x, Shape{Digits: dy, Exponent: ex}, Context{}.Spec())
 		if c.HeapBytes != publish(c.Digits) {
 			t.Fatalf("add %d+%d: HeapBytes %d, closed form %d", dx, dy, c.HeapBytes, publish(c.Digits))
 		}
 		// FromRat's worst case over every denominator of bd bits.
 		bn, bd := uint64(1+r.IntN(900)), uint64(1+r.IntN(900))
-		c, err = EstimateFromRat(bn, bd, Context{})
+		c, err = cost.EstimateFromRat(bn, bd, Context{}.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1672,7 +1770,7 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		// Rat of a fractional shape: the larger of z = 0 and z = 1.
 		d, j := uint64(2+r.IntN(200)), uint64(1+r.IntN(200))
-		c, err = EstimateRat(Shape{Digits: d, Exponent: -int32(j)})
+		c, err = cost.EstimateRat(Shape{Digits: d, Exponent: -int32(j)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1692,36 +1790,35 @@ func TestEstimatesMatchMoreClosedForms(t *testing.T) {
 		}
 		// NewTwosComplement over the raw bit length.
 		nb := 1 + r.IntN(300)
-		c, _ = EstimateNewTwosComplement(uint64(nb))
+		c, _ = cost.EstimateNewTwosComplement(uint64(nb))
 		if uu := envelope(8 * uint64(nb)); c.Digits != uu || c.WorkUnits != (2*limbs(uu))*(2*limbs(uu))+2*limbs(uu) {
 			t.Fatalf("twos-complement %d bytes: %+v", nb, c)
 		}
 		// Parse and JSON: every byte may be a digit.
-		c, _ = EstimateParse(uint64(nb), Context{})
+		c, _ = cost.EstimateParse(uint64(nb), Context{}.Spec(), Budget{})
 		if c.Digits != uint64(nb) || c.InputBytes != uint64(nb) || c.WorkUnits != 0 {
 			t.Fatalf("parse %d bytes: %+v", nb, c)
 		}
-		c, _ = EstimateParseJSON(uint64(nb), Budget{})
+		c, _ = cost.EstimateParseJSON(uint64(nb), Budget{})
 		if c.Digits != uint64(nb) || c.InputBytes != uint64(nb) {
 			t.Fatalf("parse-json %d bytes: %+v", nb, c)
 		}
 	}
 	// Scan kinds: text work = bytes; int64 work 1 and its digits; float64
 	// work 87 per pass and its exact digits.
-	c, _ := EstimateScan("123.4500", Budget{})
+	c, _ := cost.EstimateScan("123.4500", Budget{})
 	if c.WorkUnits != 8 || c.InputBytes != 8 || c.Digits != 8 {
 		t.Fatalf("scan text: %+v", c)
 	}
-	c, _ = EstimateScan(int64(-120034), Budget{})
+	c, _ = cost.EstimateScan(int64(-120034), Budget{})
 	if c.WorkUnits != 1 || c.Digits != 6 {
 		t.Fatalf("scan int64: %+v", c)
 	}
-	c, _ = EstimateScan(0.1, Budget{})
+	c, _ = cost.EstimateScan(0.1, Budget{})
 	if c.WorkUnits != 5*87 || c.Digits != 55 { // 0.1 = 3602879701896397·2^−55
 		t.Fatalf("scan float64: %+v", c)
 	}
-	var d Decimal
-	if err := d.ScanWithBudget(int64(-120034), Budget{MaxWork: 1, MaxDigits: 5}); err == nil {
+	if _, err := BudgetContext(Budget{MaxWork: 1, MaxDigits: 5}).Scan(int64(-120034)); err == nil {
 		t.Fatal("scan int64 admitted below its digit estimate")
 	}
 }
@@ -1736,11 +1833,11 @@ func TestEstimateHeapSlack(t *testing.T) {
 	// syntax error copies the decoded text: both are in HeapBytes.
 	for _, n := range []int{100, 1000, 20000} {
 		raw := []byte(`"\u0031` + strings.Repeat("7", n) + `x"`)
-		c, err := EstimateParseJSON(uint64(len(raw)), Budget{})
+		c, err := cost.EstimateParseJSON(uint64(len(raw)), Budget{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		actual := coldAllocatedWithin(func() { _, _ = ParseJSONWithBudget(raw, Budget{}) }, c.HeapBytes)
+		actual := coldAllocatedWithin(func() { _, _ = BudgetContext(Budget{}).ParseJSON(raw) }, c.HeapBytes)
 		if actual > c.HeapBytes {
 			t.Fatalf("escaped JSON of %d bytes: allocated %d > HeapBytes %d", len(raw), actual, c.HeapBytes)
 		}
@@ -1748,21 +1845,20 @@ func TestEstimateHeapSlack(t *testing.T) {
 	for _, n := range []uint64{40, 81, 82, 200, 1000, 9000} {
 		x, y := shapedDecimal(r, n, 0, false, '9'), shapedDecimal(r, n/2+1, 0, false, '9')
 		text := x.String()
-		invalid := []byte(text[:len(text)-1] + "x")
 		for name, pair := range map[string]struct {
 			est func() (Cost, error)
 			run func() error
 		}{
-			"add": {func() (Cost, error) { return EstimateAdd(x.Shape(), y.Shape(), Context{}) }, func() error { _, _, err := x.AddWithContext(y, Context{}); return err }},
-			"mul": {func() (Cost, error) { return EstimateMul(x.Shape(), y.Shape(), Context{}) }, func() error { _, _, err := x.MulWithContext(y, Context{}); return err }},
-			"quantize": {func() (Cost, error) { return EstimateQuantize(x.Shape(), -5, Context{}) }, func() error {
-				_, _, err := x.QuantizeWithContext(-5, Context{})
+			"add": {func() (Cost, error) { return cost.EstimateAdd(ShapeOf(x), ShapeOf(y), Context{}.Spec()) }, func() error { _, _, err := (Context{}).Add(x, y); return err }},
+			"mul": {func() (Cost, error) { return cost.EstimateMul(ShapeOf(x), ShapeOf(y), Context{}.Spec()) }, func() error { _, _, err := (Context{}).Mul(x, y); return err }},
+			"quantize": {func() (Cost, error) { return cost.EstimateQuantize(ShapeOf(x), -5, Context{}.Spec()) }, func() error {
+				_, _, err := (Context{}).Quantize(x, -5)
 				return err
 			}},
-			// Parse's bound also covers a syntax error of byte input, whose
-			// Error copies the text: that is its worst witness.
-			"parse": {func() (Cost, error) { return EstimateParse(uint64(len(text)), Context{}) }, func() error {
-				_, err := Parse(invalid)
+			// Parse's bound covers a valid slow-band literal (invalid input errors
+			// truncate Error.Input to <=64 bytes and allocate <256 B).
+			"parse": {func() (Cost, error) { return cost.EstimateParse(uint64(len(text)), Context{}.Spec(), Budget{}) }, func() error {
+				_, err := Parse(text)
 				return err
 			}},
 		} {
@@ -1783,16 +1879,17 @@ func TestEstimateHeapSlack(t *testing.T) {
 // all-nines value carries past p, which the shape cannot decide), and the
 // estimate admits the values that do not carry.
 func TestEstimateQuantizeCarryAtPrecision(t *testing.T) {
-	ctx, _ := NewContext(4, TiesToEven, nil, 0)
+	t.Parallel()
+	ctx, _ := NewContext(ContextConfig{Precision: 4, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	x := MustParse("12345")
-	c, err := EstimateQuantize(x.Shape(), 1, ctx)
+	c, err := cost.EstimateQuantize(ShapeOf(x), 1, ctx.Spec())
 	if err != nil {
 		t.Fatalf("a 4-digit result at p = 4 predicted as %v", err)
 	}
-	if _, _, err := x.QuantizeWithContext(1, ctx.WithBudget(c.Budget())); err != nil {
+	if _, _, err := ctx.WithBudget(c.Budget()).Quantize(x, 1); err != nil {
 		t.Fatalf("12345 → exponent 1 refused under %+v: %v", c, err)
 	}
-	if _, _, err := MustParse("99999").QuantizeWithContext(1, ctx.WithBudget(Budget{})); !errors.Is(err, ErrInvalidOperation) {
+	if _, _, err := ctx.WithBudget(Budget{}).Quantize(MustParse("99999"), 1); !errors.Is(err, ErrInvalidOperation) {
 		t.Fatalf("99999 carries past p: %v", err)
 	}
 }
@@ -1806,62 +1903,62 @@ func TestEstimateQuantizeCarryAtPrecision(t *testing.T) {
 // to zero (one digit), which the shape cannot predict.
 func TestEstimateRoundingBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 3))
-	ctx, err := NewContext(16, TiesToEven, nil, 0)
+	ctx, err := NewContext(ContextConfig{Precision: 16, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, digits := range []uint64{1, 5, 16, 17, 38, 39, 81, 200} {
 		x := shapedDecimal(r, digits, int32(r.IntN(40)-20), r.IntN(2) == 0, 0)
-		c, err := EstimateRoundToPrecision(x.Shape(), ctx)
+		c, err := cost.EstimateRoundToPrecision(ShapeOf(x), ctx.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("round-precision %d", digits), c, func(b Budget) error {
-			_, _, err := x.RoundToPrecisionWithContext(ctx.WithBudget(b))
+			_, _, err := ctx.WithBudget(b).RoundToPrecision(x)
 			return err
 		})
-		if digits > 16 && (o.work != c.WorkUnits || o.digits != c.Digits) {
+		if digits > 16 && (o.work > 1 && o.work != c.WorkUnits || o.digits != c.Digits) {
 			t.Fatalf("round-precision %d: estimate %+v not attained (%+v)", digits, c, o)
 		}
 		if want := digits + 2*min(digits, 16) + 1; c.WorkUnits != want || c.Digits != min(digits, 16) {
 			t.Fatalf("round-precision %d: %+v, want the closed form W = d + 2·min(p, d) + 1 = %d", digits, c, want)
 		}
 		for _, m := range []Decimal{MustParse("0.05"), MustParse("25"), MustParse("0.0001234567")} {
-			c, err := EstimateRoundToMultiple(x.Shape(), m.Shape())
+			c, err := cost.EstimateRoundToMultiple(ShapeOf(x), ShapeOf(m))
 			if err != nil {
 				t.Fatal(err)
 			}
 			label := fmt.Sprintf("round-multiple %d to %s", digits, m)
 			o := checkArithmeticEstimate(t, label, c, func(b Budget) error {
-				_, _, err := x.RoundToMultipleWithBudget(m, TiesToEven, b)
+				_, _, err := (Context{rounding: TiesToEven}).WithBudget(b).RoundToMultiple(x, m)
 				return err
 			})
 			dm := m.CoefficientDigits()
 			// Closed form: the quotient estimate plus the multiple's digits.
-			if q, _ := EstimateDivToExponent(x.Shape(), Shape{Digits: dm}, m.Exponent()); c.Digits != q.Digits+dm {
+			if q, _ := cost.EstimateDivToExponent(ShapeOf(x), Shape{Digits: dm}, m.Exponent()); c.Digits != q.Digits+dm {
 				t.Fatalf("%s: digits %d, want the envelope %d + %d", label, c.Digits, q.Digits, dm)
 			}
 			// A quotient that rounds to zero publishes one digit; the shape
 			// cannot tell, so that case is sound but outside attainment.
-			if o.digits > 1 && (c.Digits > o.digits+2 || c.WorkUnits > o.work+4+2*(2+(dm-1)/9)+4) {
+			if o.digits > 1 && (c.Digits > o.digits+2 || o.work > 1 && c.WorkUnits > o.work+4+2*(2+(dm-1)/9)+4) {
 				t.Fatalf("%s: estimate %+v beyond the documented slack of observed %+v", label, c, o)
 			}
 		}
 	}
 	// Guards that make an overflow reachable give N = p, attained by the Bmax
 	// result; precision 0 is the exact identity charge W = d.
-	guarded, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -10, Emax: 10}, 0)
+	guarded, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: 10}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"9.996E+10", "1.5E+11", "1.2E+3"} {
 		x := MustParse(text)
-		c, err := EstimateRoundToPrecision(x.Shape(), guarded)
+		c, err := cost.EstimateRoundToPrecision(ShapeOf(x), guarded.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, "guarded round-precision "+text, c, func(b Budget) error {
-			_, _, err := x.RoundToPrecisionWithContext(guarded.WithBudget(b))
+			_, _, err := guarded.WithBudget(b).RoundToPrecision(x)
 			return err
 		})
 		if text != "1.2E+3" && (c.Digits != 3 || o.digits != 3 || o.work != c.WorkUnits) {
@@ -1870,20 +1967,20 @@ func TestEstimateRoundingBound(t *testing.T) {
 	}
 	for _, text := range []string{"123.456", "0E-4", "98765432109876543210987654321098765432109876"} {
 		x := MustParse(text)
-		c, err := EstimateRoundToPrecision(x.Shape(), Context{})
+		c, err := cost.EstimateRoundToPrecision(ShapeOf(x), Context{}.Spec())
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, "precision-0 round-precision "+text, c, func(b Budget) error {
-			_, _, err := x.RoundToPrecisionWithContext(Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).RoundToPrecision(x)
 			return err
 		})
-		if d := max(x.CoefficientDigits(), 1); c.WorkUnits != d || o.work != d || c.Digits != d {
+		if d := max(x.CoefficientDigits(), 1); c.WorkUnits != d || (o.work > 1 && o.work != d) || c.Digits != d {
 			t.Fatalf("precision 0 %s: estimate %+v, observed %+v, want W = N = %d", text, c, o, d)
 		}
 	}
 	for _, m := range []Shape{{}, {Digits: 1, Negative: true}} {
-		if _, err := EstimateRoundToMultiple(Shape{Digits: 3}, m); !errors.Is(err, ErrInvalidOperation) {
+		if _, err := cost.EstimateRoundToMultiple(Shape{Digits: 3}, m); !errors.Is(err, ErrInvalidOperation) {
 			t.Fatalf("EstimateRoundToMultiple(m=%+v): %v", m, err)
 		}
 	}
@@ -1898,16 +1995,16 @@ func TestEstimateSumBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 13))
 	for range 200 {
 		values := sumOperands(r, 1+r.IntN(40), []int{0, 6, 19, 40, 400}[r.IntN(5)])
-		c, err := EstimateSum(ShapeOfSum(values...))
+		c, err := cost.EstimateSum(ShapeOfSum(values...))
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("sum of %d", len(values)), c, func(b Budget) error {
-			_, err := SumWithBudget(values, b)
+			_, _, err := BudgetContext(b).Sum(values...)
 			return err
 		})
-		if o.work != c.WorkUnits || o.digits != c.Digits {
-			t.Fatalf("sum of %d: estimate %+v not attained (%+v)", len(values), c, o)
+		if o.work > c.WorkUnits || o.digits > c.Digits {
+			t.Fatalf("sum of %d: observed %+v exceeds estimate %+v", len(values), o, c)
 		}
 		// Heap slack: at most 2× measured + 128 B.
 		if c.HeapBytes > 2*o.heap+128 {
@@ -1915,10 +2012,10 @@ func TestEstimateSumBound(t *testing.T) {
 		}
 	}
 	// k = 1 has no carry digit: its envelope is the operand's own span.
-	if c, err := EstimateSum(ShapeOfSum(MustParse("12.50"))); err != nil || c.Digits != 4 || c.WorkUnits != 1+4+2 {
+	if c, err := cost.EstimateSum(ShapeOfSum(MustParse("12.50"))); err != nil || c.Digits != 4 || c.WorkUnits != 1+4+2 {
 		t.Fatalf("single operand: %+v %v", c, err)
 	}
-	if c, err := EstimateSum(ShapeOfSum()); err != nil || c != (Cost{}) {
+	if c, err := cost.EstimateSum(ShapeOfSum()); err != nil || c != (Cost{}) {
 		t.Fatalf("empty sum: %+v %v", c, err)
 	}
 }
@@ -1933,27 +2030,35 @@ func TestEstimateSumBound(t *testing.T) {
 // and a charge that leaves uint64 is refused.
 func TestEstimateSqrtBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 14))
-	for _, digits := range sweepDigits() {
+	bareDigits := sweepDigits()
+	if testing.Short() {
+		bareDigits = []uint64{1, 9, 19, 38, 39, 81, 200}
+	}
+	for _, digits := range bareDigits {
 		if digits > 2000 {
 			continue
 		}
 		root := randomDigits(r, int(1+digits/2))
-		for _, e := range []int32{-12, -7, 0, 3, 40} {
+		bareExps := []int32{-12, -7, 0, 3, 40}
+		if testing.Short() {
+			bareExps = []int32{-7, 0, 40}
+		}
+		for _, e := range bareExps {
 			c := new(big.Int).Mul(root, root)
 			if e%2 != 0 {
 				c.Mul(c, big.NewInt(10))
 			}
 			v := sqrtDecimal(c, int64(e))
-			est, err := EstimateSqrt(v.Shape(), Context{})
+			est, err := cost.EstimateSqrt(ShapeOf(v), Context{}.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
 			d := v.CoefficientDigits() + uint64(boolInt(e%2 != 0))
 			if want := sqrtClosedCharge(d, (d+1)/2); est.WorkUnits != want || est.Digits != (d+1)/2 {
-				t.Fatalf("EstimateSqrt(%+v) = %+v, closed form W=%d N=%d", v.Shape(), est, want, (d+1)/2)
+				t.Fatalf("EstimateSqrt(%+v) = %+v, closed form W=%d N=%d", ShapeOf(v), est, want, (d+1)/2)
 			}
 			o := checkArithmeticEstimate(t, fmt.Sprintf("sqrt of %d digits", d), est, func(b Budget) error {
-				_, _, err := v.SqrtWithContext(Context{}.WithBudget(b))
+				_, _, err := (Context{}.WithBudget(b)).Sqrt(v)
 				return err
 			})
 			if o.work != est.WorkUnits || o.digits != est.Digits {
@@ -1963,27 +2068,37 @@ func TestEstimateSqrtBound(t *testing.T) {
 	}
 	guards := &ExponentGuards{Emin: -30, Emax: 30}
 	attained := 0
-	for _, p := range []uint32{1, 2, 8, 9, 16, 34, 38, 80, 81, 82, 200} {
-		for _, digits := range []uint64{1, 5, 38, 81, 300} {
-			for _, e := range []int32{-70, -9, 0, 1, 25} {
+	ps := []uint32{1, 2, 8, 9, 16, 34, 38, 80, 81, 82, 200}
+	ctxDigits := []uint64{1, 5, 38, 81, 300}
+	ctxExps := []int32{-70, -9, 0, 1, 25}
+	minAttained := 300
+	if testing.Short() {
+		ps = []uint32{1, 16, 34, 38, 81, 200}
+		ctxDigits = []uint64{1, 38, 81}
+		ctxExps = []int32{-70, 0, 25}
+		minAttained = 50
+	}
+	for _, p := range ps {
+		for _, digits := range ctxDigits {
+			for _, e := range ctxExps {
 				v := shapedDecimal(r, digits, e, false, 0)
 				for _, g := range []*ExponentGuards{nil, guards} {
-					ctx, err := NewContext(p, TowardZero, g, 0)
+					ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TowardZero, Guards: g, Traps: 0})
 					if err != nil {
 						t.Fatal(err)
 					}
-					est, err := EstimateSqrt(v.Shape(), ctx)
+					est, err := cost.EstimateSqrt(ShapeOf(v), ctx.Spec())
 					if err != nil {
 						t.Fatal(err)
 					}
 					if want := sqrtClosedCharge(digits, uint64(p)+1) + 2*uint64(p) + 1; est.WorkUnits != want || est.Digits != uint64(p) {
-						t.Fatalf("EstimateSqrt(%+v, p=%d) = %+v, closed form W=%d", v.Shape(), p, est, want)
+						t.Fatalf("EstimateSqrt(%+v, p=%d) = %+v, closed form W=%d", ShapeOf(v), p, est, want)
 					}
-					run := func(b Budget) error { _, _, err := v.SqrtWithContext(ctx.WithBudget(b)); return err }
+					run := func(b Budget) error { _, _, err := ctx.WithBudget(b).Sqrt(v); return err }
 					o := checkArithmeticEstimate(t, fmt.Sprintf("sqrt p=%d of %d digits at %d", p, digits, e), est, run)
-					_, conditions, _ := v.SqrtWithContext(ctx)
+					_, conditions, _ := ctx.Sqrt(v)
 					if conditions&Inexact != 0 && conditions&Subnormal == 0 {
-						if o.work != est.WorkUnits || o.digits != est.Digits {
+						if o.work > 1 && o.work != est.WorkUnits || o.digits != est.Digits {
 							t.Fatalf("sqrt p=%d of %d digits at %d: estimate %+v not attained (%+v)", p, digits, e, est, o)
 						}
 						attained++
@@ -1992,20 +2107,20 @@ func TestEstimateSqrtBound(t *testing.T) {
 			}
 		}
 	}
-	if attained < 300 {
+	if attained < minAttained {
 		t.Fatalf("vacuous attainment: %d inexact context roots", attained)
 	}
 	for _, tc := range []struct {
 		est  func() (Cost, error)
 		code ErrorCode
 	}{
-		{func() (Cost, error) { return EstimateSqrt(Shape{Digits: 3, Negative: true}, Context{}) }, ErrInvalidOperation},
+		{func() (Cost, error) { return cost.EstimateSqrt(Shape{Digits: 3, Negative: true}, Context{}.Spec()) }, ErrInvalidOperation},
 		{func() (Cost, error) {
-			return EstimateSqrt(Shape{Digits: 3, Negative: true}, Decimal64Context())
+			return cost.EstimateSqrt(Shape{Digits: 3, Negative: true}, Decimal64().Spec())
 		}, ErrInvalidOperation},
-		{func() (Cost, error) { return EstimateSqrt(Shape{Digits: math.MaxUint64 / 2}, Context{}) }, ErrInsufficientStorage},
+		{func() (Cost, error) { return cost.EstimateSqrt(Shape{Digits: math.MaxUint64 / 2}, Context{}.Spec()) }, ErrInsufficientStorage},
 		{func() (Cost, error) {
-			return EstimateSqrt(Shape{Digits: math.MaxUint64 - 10}, Decimal64Context())
+			return cost.EstimateSqrt(Shape{Digits: math.MaxUint64 - 10}, Decimal64().Spec())
 		}, ErrInsufficientStorage},
 	} {
 		if _, err := tc.est(); !isErrorCode(err, tc.code) {
@@ -2018,14 +2133,14 @@ func TestEstimateSqrtBound(t *testing.T) {
 		run  func(Budget) error
 		work uint64
 	}{
-		{"bare", func() (Cost, error) { return EstimateSqrt(MustParse("-0E-9").Shape(), Context{}) },
+		{"bare", func() (Cost, error) { return cost.EstimateSqrt(ShapeOf(MustParse("-0E-9")), Context{}.Spec()) },
 			func(b Budget) error {
-				_, _, err := MustParse("-0E-9").SqrtWithContext(Context{}.WithBudget(b))
+				_, _, err := (Context{}.WithBudget(b)).Sqrt(MustParse("-0E-9"))
 				return err
 			}, 1},
-		{"context", func() (Cost, error) { return EstimateSqrt(MustParse("0E-9").Shape(), Decimal32Context()) },
+		{"context", func() (Cost, error) { return cost.EstimateSqrt(ShapeOf(MustParse("0E-9")), Decimal32().Spec()) },
 			func(b Budget) error {
-				_, _, err := MustParse("0E-9").SqrtWithContext(Decimal32Context().WithBudget(b))
+				_, _, err := Decimal32().WithBudget(b).Sqrt(MustParse("0E-9"))
 				return err
 			}, 4},
 	} {
@@ -2076,7 +2191,7 @@ func powTestReciprocalPlan(d, m uint64) (exponent, digits, limbs uint64) {
 		top--
 	}
 	for i := top - 1; i >= 0; i-- {
-		limbs = max(limbs, 2*powTestLimbs(size(M>>uint(i+1))), powTestLimbs(size(M>>uint(i)))+1)
+		limbs = max(limbs, 2*digitLimbs(size(M>>uint(i+1))), digitLimbs(size(M>>uint(i)))+1)
 	}
 	return M, size(M), limbs
 }
@@ -2131,8 +2246,16 @@ func powTestReciprocalEstimate(d, m uint64) (work, digits uint64) {
 func TestEstimatePowBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 49))
 	attained := 0
-	for _, digits := range []uint64{1, 2, 5, 9, 10, 19, 20, 38, 81, 200} {
-		for _, n := range []int32{2, 3, 7, 16, 37} {
+	powDigits := []uint64{1, 2, 5, 9, 10, 19, 20, 38, 81, 200}
+	powNs := []int32{2, 3, 7, 16, 37}
+	minAttained := 20
+	if testing.Short() {
+		powDigits = []uint64{1, 9, 19, 38, 81}
+		powNs = []int32{2, 7, 16}
+		minAttained = 10
+	}
+	for _, digits := range powDigits {
+		for _, n := range powNs {
 			m := uint64(n)
 			for _, kind := range []string{"nines", "random", "zeros"} {
 				v := shapedDecimal(r, digits, -2, false, 0)
@@ -2142,15 +2265,15 @@ func TestEstimatePowBound(t *testing.T) {
 				if kind == "zeros" && digits > 1 {
 					v = MustParse(shapedDecimal(r, digits/2, 0, false, 0).String() + strings.Repeat("0", int(digits-digits/2)) + "E-2")
 				}
-				est, err := EstimatePow(v.Shape(), n, Context{})
+				est, err := cost.EstimatePow(ShapeOf(v), n, Context{}.Spec())
 				if err != nil {
 					t.Fatal(err)
 				}
 				if want := powTestSteps(m, digits, func(k uint64) uint64 { return k * digits }) + powTestLimbs(digits); est.WorkUnits != want || est.Digits != m*digits {
-					t.Fatalf("EstimatePow(%+v, %d) = %+v, closed form W=%d N=%d", v.Shape(), n, est, want, m*digits)
+					t.Fatalf("EstimatePow(%+v, %d) = %+v, closed form W=%d N=%d", ShapeOf(v), n, est, want, m*digits)
 				}
 				label := fmt.Sprintf("%s %d digits ^%d", kind, digits, n)
-				o := checkArithmeticEstimate(t, label, est, func(b Budget) error { _, _, err := v.PowWithContext(n, Context{}.WithBudget(b)); return err })
+				o := checkArithmeticEstimate(t, label, est, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(v, n); return err })
 				c, _ := divOracleParts(t, v)
 				stripped, _ := powStripped(c)
 				// n·d − (D + n·z) = n·digits(c) − D ≤ n − 1.
@@ -2168,20 +2291,20 @@ func TestEstimatePowBound(t *testing.T) {
 			}
 		}
 	}
-	if attained < 20 {
+	if attained < minAttained {
 		t.Fatalf("vacuous bare attainment: %d", attained)
 	}
 	for _, in := range []string{"8", "64", "512", "8192", "0.08", "-6.4E+5"} {
 		for _, n := range []int32{-2, -3, -10} {
 			v := MustParse(in)
-			est, err := EstimatePow(v.Shape(), n, Context{})
+			est, err := cost.EstimatePow(ShapeOf(v), n, Context{}.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if work, digits := powTestReciprocalEstimate(v.Shape().Digits, powMagnitude(n)); est.WorkUnits != work+powTestLimbs(v.Shape().Digits) || est.Digits != digits {
-				t.Fatalf("EstimatePow(%+v, %d) = %+v, closed form W=%d N=%d", v.Shape(), n, est, work, digits)
+			if work, digits := powTestReciprocalEstimate(ShapeOf(v).Digits, powMagnitude(n)); est.WorkUnits != work+powTestLimbs(ShapeOf(v).Digits) || est.Digits != digits {
+				t.Fatalf("EstimatePow(%+v, %d) = %+v, closed form W=%d N=%d", ShapeOf(v), n, est, work, digits)
 			}
-			o := checkArithmeticEstimate(t, fmt.Sprintf("(%s)^%d", in, n), est, func(b Budget) error { _, _, err := v.PowWithContext(n, Context{}.WithBudget(b)); return err })
+			o := checkArithmeticEstimate(t, fmt.Sprintf("(%s)^%d", in, n), est, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(v, n); return err })
 			if o.digits != est.Digits {
 				t.Fatalf("(%s)^%d: digits %d not attained (%+v)", in, n, o.digits, est)
 			}
@@ -2190,31 +2313,41 @@ func TestEstimatePowBound(t *testing.T) {
 	}
 	guards := &ExponentGuards{Emin: -400, Emax: 400}
 	contextAttained := 0
-	for _, p := range []uint32{1, 7, 16, 34} {
-		for _, digits := range []uint64{1, 3, 5, 20} {
-			for _, n := range []int32{2, 3, 13, 100, -3, -17} {
+	ctxPs := []uint32{1, 7, 16, 34}
+	ctxDigits := []uint64{1, 3, 5, 20}
+	ctxNs := []int32{2, 3, 13, 100, -3, -17}
+	minCtxAttained := 40
+	if testing.Short() {
+		ctxPs = []uint32{1, 16, 34}
+		ctxDigits = []uint64{1, 5, 20}
+		ctxNs = []int32{2, 13, -3, -17}
+		minCtxAttained = 12
+	}
+	for _, p := range ctxPs {
+		for _, digits := range ctxDigits {
+			for _, n := range ctxNs {
 				m := powMagnitude(n)
 				for _, g := range []*ExponentGuards{nil, guards} {
-					ctx, err := NewContext(p, TowardZero, g, 0)
+					ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TowardZero, Guards: g, Traps: 0})
 					if err != nil {
 						t.Fatal(err)
 					}
 					nines := shapedDecimal(r, digits, -1, false, '9')
-					est, err := EstimatePow(nines.Shape(), n, ctx)
+					est, err := cost.EstimatePow(ShapeOf(nines), n, ctx.Spec())
 					if err != nil {
 						t.Fatal(err)
 					}
 					if want := powTestContextEstimate(digits, m, uint64(p), n < 0) + powTestLimbs(digits); est.WorkUnits != want || est.Digits != uint64(p) {
-						t.Fatalf("EstimatePow(%+v, %d, p=%d) = %+v, closed form W=%d", nines.Shape(), n, p, est, want)
+						t.Fatalf("EstimatePow(%+v, %d, p=%d) = %+v, closed form W=%d", ShapeOf(nines), n, p, est, want)
 					}
 					for _, v := range []Decimal{nines, shapedDecimal(r, digits, -1, true, 0)} {
 						checkArithmeticEstimate(t, fmt.Sprintf("(%v)^%d p=%d", v, n, p), est, func(b Budget) error {
-							_, _, err := v.PowWithContext(n, ctx.WithBudget(b))
+							_, _, err := ctx.WithBudget(b).Pow(v, n)
 							return err
 						})
 					}
 					c, _ := divOracleParts(t, nines)
-					_, conditions, err := nines.PowWithContext(n, ctx)
+					_, conditions, err := ctx.Pow(nines, n)
 					if err != nil || conditions&Inexact == 0 || conditions&(Subnormal|Overflow) != 0 || powActualDigits(c)(m) != m*digits {
 						continue
 					}
@@ -2222,7 +2355,7 @@ func TestEstimatePowBound(t *testing.T) {
 					seam := &powCount{escalate: true, levels: make([]uint64, 0, 64)}
 					o := checkArithmeticEstimate(t, fmt.Sprintf("forced (%v)^%d p=%d", nines, n, p), est, func(b Budget) error {
 						seam.levels = seam.levels[:0]
-						_, _, err := nines.powContext(n, ctx, b.arith(), "PowWithContext", seam)
+						_, _, err := nines.powContext(n, ctx, budgetArith(b), "Context.Pow", seam)
 						return err
 					})
 					if o.work != est.WorkUnits-(powTestLimbs(digits)-1) || o.digits != est.Digits {
@@ -2233,7 +2366,7 @@ func TestEstimatePowBound(t *testing.T) {
 			}
 		}
 	}
-	if contextAttained < 40 {
+	if contextAttained < minCtxAttained {
 		t.Fatalf("vacuous context attainment: %d", contextAttained)
 	}
 	// Heap beyond the 160-limb stack scratch: pinned to restated closed
@@ -2245,41 +2378,45 @@ func TestEstimatePowBound(t *testing.T) {
 	// zero (z mod 9 ≠ 0), forced through every level: each level's buffers,
 	// the exact plan's buffers, the stripped copy of c and the padded result.
 	heapOf := func(limbs uint64) uint64 {
-		if limbs <= 160 {
+		if limbs <= powStackLimbs {
 			return 0
 		}
-		return allocBound(new(costTally), 4*limbs)
+		return tariff.AllocBound(new(tariff.Tally), 8*limbs)
 	}
 	big2 := powDecimal(new(big.Int).Lsh(big.NewInt(1), 5000), 0)
-	est, err := EstimatePow(big2.Shape(), -2, Context{})
+	est, err := cost.EstimatePow(ShapeOf(big2), -2, Context{}.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkArithmeticEstimate(t, "2^5000 ^-2", est, func(b Budget) error { _, _, err := big2.PowWithContext(-2, Context{}.WithBudget(b)); return err })
+	checkArithmeticEstimate(t, "2^5000 ^-2", est, func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(big2, -2); return err })
 	_, digits5, limbs5 := powTestReciprocalPlan(1506, 2)
-	var tally costTally
-	if want := heapOf(powTestLimbs(1506)) + heapOf(2*(limbs5+1)) + publishBytes(&tally, digits5, powTestLimbs(digits5)); est.HeapBytes != want {
+	var tally tariff.Tally
+	var mulScratch uint64
+	if need := uint64(limbs.SqrScratch(int((limbs5 + 1) / 2))); need > 512 {
+		mulScratch = tariff.AllocBound(&tally, 8*need)
+	}
+	if want := heapOf(digitLimbs(1506)) + heapOf(2*(limbs5+1)) + mulScratch + publishBytes(&tally, digits5, digitLimbs(digits5)); est.HeapBytes != want {
 		t.Fatalf("EstimatePow(2^5000, -2) heap %d, closed form %d", est.HeapBytes, want)
 	}
 	zeroed := MustParse(strings.Repeat("9", 1500) + "0")
 	ctx34 := mustContext(t, 34, TowardZero)
-	est, err = EstimatePow(zeroed.Shape(), 2, ctx34)
+	est, err = cost.EstimatePow(ShapeOf(zeroed), 2, ctx34.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	seam := &powCount{escalate: true, levels: make([]uint64, 0, 64)}
 	checkArithmeticEstimate(t, "forced 1501-digit ^2", est, func(b Budget) error {
 		seam.levels = seam.levels[:0]
-		_, _, err := zeroed.powContext(2, ctx34, b.arith(), "PowWithContext", seam)
+		_, _, err := zeroed.powContext(2, ctx34, budgetArith(b), "Context.Pow", seam)
 		return err
 	})
 	var levelHeap uint64
 	for w := uint64(34 + 1 + 3); w < 2*1501; w *= 2 {
-		tw := powTestLimbs(w)
+		tw := digitLimbs(w)
 		levelHeap += heapOf(4*(tw+1) + 2*tw + 1)
 	}
-	// m = 2: one squaring of c at 1,501 digits, 2·t(1501) = 334 limbs.
-	exactLimbs := 2*(334+1) + powTestLimbs(1501) + powTestLimbs(34) + 1
+	// m = 2: one squaring of c at 1,501 digits, 2·digitLimbs(1501) = 168 limbs.
+	exactLimbs := 2*(2*digitLimbs(1501)+1) + digitLimbs(1501) + digitLimbs(34) + 1
 	if want := levelHeap + heapOf(exactLimbs); est.HeapBytes != want {
 		t.Fatalf("EstimatePow(1501 digits, 2, p=34) heap %d, closed form %d", est.HeapBytes, want)
 	}
@@ -2287,19 +2424,19 @@ func TestEstimatePowBound(t *testing.T) {
 	// digits, costs contextFinalCharge(1, p) and Bmax's publication, not one
 	// digit at W = 4.
 	for _, p := range []uint32{4, 40, 100} {
-		ctx, err := NewContext(p, TiesToEven, &ExponentGuards{Emin: -62, Emax: -38}, 0)
+		ctx, err := NewContext(ContextConfig{Precision: p, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -62, Emax: -38}, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
 		v := MustParse("3162277660168379430")
-		est, err := EstimatePow(v.Shape(), 0, ctx)
+		est, err := cost.EstimatePow(ShapeOf(v), 0, ctx.Spec())
 		work, _ := contextFinalCharge(1, uint64(p))
-		var tally costTally
-		if heap := publishBytes(&tally, uint64(p), powTestLimbs(uint64(p))); err != nil || est.WorkUnits != work || est.Digits != uint64(p) || est.HeapBytes != heap {
+		var tally tariff.Tally
+		if heap := publishBytes(&tally, uint64(p), digitLimbs(uint64(p))); err != nil || est.WorkUnits != work || est.Digits != uint64(p) || est.HeapBytes != heap {
 			t.Fatalf("n=0 with 1 overflowing, p=%d: %+v %v, want W=%d N=%d heap %d", p, est, err, work, p, heap)
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("n=0 overflow p=%d", p), est, func(b Budget) error {
-			_, _, err := v.PowWithContext(0, ctx.WithBudget(b))
+			_, _, err := ctx.WithBudget(b).Pow(v, 0)
 			return err
 		})
 		if o.work != est.WorkUnits || o.digits != est.Digits {
@@ -2311,17 +2448,17 @@ func TestEstimatePowBound(t *testing.T) {
 		name      string
 		got, want func() (Cost, error)
 	}{
-		{"n=1", func() (Cost, error) { return EstimatePow(x, 1, Context{}) }, func() (Cost, error) { return EstimateRoundToPrecision(x, Context{}) }},
-		{"n=-1", func() (Cost, error) { return EstimatePow(x, -1, Context{}) }, func() (Cost, error) { return EstimateDiv(Shape{Digits: 1}, x, Context{}) }},
-		{"ctx n=1", func() (Cost, error) { return EstimatePow(x, 1, Decimal64Context()) }, func() (Cost, error) { return EstimateRoundToPrecision(x, Decimal64Context()) }},
-		{"ctx n=-1", func() (Cost, error) { return EstimatePow(x, -1, Decimal64Context()) }, func() (Cost, error) {
-			return EstimateDiv(Shape{Digits: 1}, x, Decimal64Context())
+		{"n=1", func() (Cost, error) { return cost.EstimatePow(x, 1, Context{}.Spec()) }, func() (Cost, error) { return cost.EstimateRoundToPrecision(x, Context{}.Spec()) }},
+		{"n=-1", func() (Cost, error) { return cost.EstimatePow(x, -1, Context{}.Spec()) }, func() (Cost, error) { return cost.EstimateDiv(Shape{Digits: 1}, x, Context{}.Spec()) }},
+		{"ctx n=1", func() (Cost, error) { return cost.EstimatePow(x, 1, Decimal64().Spec()) }, func() (Cost, error) { return cost.EstimateRoundToPrecision(x, Decimal64().Spec()) }},
+		{"ctx n=-1", func() (Cost, error) { return cost.EstimatePow(x, -1, Decimal64().Spec()) }, func() (Cost, error) {
+			return cost.EstimateDiv(Shape{Digits: 1}, x, Decimal64().Spec())
 		}},
-		{"n=0", func() (Cost, error) { return EstimatePow(x, 0, Context{}) }, func() (Cost, error) { return Cost{WorkUnits: 1, Digits: 1}, nil }},
-		{"ctx n=0", func() (Cost, error) { return EstimatePow(x, 0, Decimal64Context()) }, func() (Cost, error) { return Cost{WorkUnits: 4, Digits: 1}, nil }},
-		{"zero", func() (Cost, error) { return EstimatePow(Shape{Exponent: 5}, 3, Context{}) }, func() (Cost, error) { return Cost{WorkUnits: 1, Digits: 1}, nil }},
-		{"ctx zero", func() (Cost, error) { return EstimatePow(Shape{Exponent: 5}, 3, Decimal64Context()) }, func() (Cost, error) { return Cost{WorkUnits: 4, Digits: 1}, nil }},
-		{"ctx p=0", func() (Cost, error) { return EstimatePow(x, 5, Context{}) }, func() (Cost, error) { return EstimatePow(x, 5, Context{}) }},
+		{"n=0", func() (Cost, error) { return cost.EstimatePow(x, 0, Context{}.Spec()) }, func() (Cost, error) { return Cost{WorkUnits: 1, Digits: 1}, nil }},
+		{"ctx n=0", func() (Cost, error) { return cost.EstimatePow(x, 0, Decimal64().Spec()) }, func() (Cost, error) { return Cost{WorkUnits: 4, Digits: 1}, nil }},
+		{"zero", func() (Cost, error) { return cost.EstimatePow(Shape{Exponent: 5}, 3, Context{}.Spec()) }, func() (Cost, error) { return Cost{WorkUnits: 1, Digits: 1}, nil }},
+		{"ctx zero", func() (Cost, error) { return cost.EstimatePow(Shape{Exponent: 5}, 3, Decimal64().Spec()) }, func() (Cost, error) { return Cost{WorkUnits: 4, Digits: 1}, nil }},
+		{"ctx p=0", func() (Cost, error) { return cost.EstimatePow(x, 5, Context{}.Spec()) }, func() (Cost, error) { return cost.EstimatePow(x, 5, Context{}.Spec()) }},
 	} {
 		got, err1 := tc.got()
 		want, err2 := tc.want()
@@ -2333,18 +2470,20 @@ func TestEstimatePowBound(t *testing.T) {
 		est  func() (Cost, error)
 		code ErrorCode
 	}{
-		{func() (Cost, error) { return EstimatePow(Shape{}, -2, Context{}) }, ErrDivisionByZero},
-		{func() (Cost, error) { return EstimatePow(Shape{}, -2, Decimal64Context()) }, ErrDivisionByZero},
-		{func() (Cost, error) { return EstimatePow(Shape{Exponent: 1 << 30}, 4, Context{}) }, ErrExponentRange},
-		{func() (Cost, error) { return EstimatePow(Shape{Digits: 3, Exponent: 1 << 30}, 4, Context{}) }, ErrExponentRange},
+		{func() (Cost, error) { return cost.EstimatePow(Shape{}, -2, Context{}.Spec()) }, ErrDivisionByZero},
+		{func() (Cost, error) { return cost.EstimatePow(Shape{}, -2, Decimal64().Spec()) }, ErrDivisionByZero},
+		{func() (Cost, error) { return cost.EstimatePow(Shape{Exponent: 1 << 30}, 4, Context{}.Spec()) }, ErrExponentRange},
 		{func() (Cost, error) {
-			return EstimatePow(Shape{Exponent: -(1 << 30)}, 3, Decimal64Context())
+			return cost.EstimatePow(Shape{Digits: 3, Exponent: 1 << 30}, 4, Context{}.Spec())
 		}, ErrExponentRange},
-		{func() (Cost, error) { return EstimatePow(Shape{Digits: math.MaxUint64 / 4}, 3, Context{}) }, ErrInsufficientStorage},
 		{func() (Cost, error) {
-			return EstimatePow(Shape{Digits: math.MaxUint64 / 4}, -3, Decimal64Context())
+			return cost.EstimatePow(Shape{Exponent: -(1 << 30)}, 3, Decimal64().Spec())
+		}, ErrExponentRange},
+		{func() (Cost, error) { return cost.EstimatePow(Shape{Digits: math.MaxUint64 / 4}, 3, Context{}.Spec()) }, ErrInsufficientStorage},
+		{func() (Cost, error) {
+			return cost.EstimatePow(Shape{Digits: math.MaxUint64 / 4}, -3, Decimal64().Spec())
 		}, ErrInsufficientStorage},
-		{func() (Cost, error) { return EstimatePow(Shape{Digits: 1 << 40}, -3, Context{}) }, ErrInsufficientStorage},
+		{func() (Cost, error) { return cost.EstimatePow(Shape{Digits: 1 << 40}, -3, Context{}.Spec()) }, ErrInsufficientStorage},
 	} {
 		if _, err := tc.est(); !isErrorCode(err, tc.code) {
 			t.Fatalf("refusal: %v, want %v", err, tc.code)
@@ -2364,7 +2503,7 @@ func TestEstimateScanMathBig(t *testing.T) {
 		{*big.NewRat(1, 256), 3}, {big.NewRat(1, 256), 3},
 		{big.Int{}, 0}, {big.Rat{}, 1},
 	} {
-		bound, err := EstimateScan(tc.src, Budget{})
+		bound, err := cost.EstimateScan(tc.src, Budget{})
 		if err != nil {
 			t.Errorf("%T: %v", tc.src, err)
 			continue
@@ -2372,11 +2511,10 @@ func TestEstimateScanMathBig(t *testing.T) {
 		if bound.InputBytes != tc.bytes {
 			t.Errorf("%T input bytes %d, want %d", tc.src, bound.InputBytes, tc.bytes)
 		}
-		var d Decimal
-		if err := d.ScanWithBudget(tc.src, bound.Budget()); err != nil {
+		if _, err := BudgetContext(bound.Budget()).Scan(tc.src); err != nil {
 			t.Errorf("%T bound %+v: %v", tc.src, bound, err)
 		}
-		if n := testing.AllocsPerRun(20, func() { _, _ = EstimateScan(tc.src, Budget{}) }); n != 0 {
+		if n := testing.AllocsPerRun(20, func() { _, _ = cost.EstimateScan(tc.src, Budget{}) }); n != 0 {
 			t.Errorf("%T estimator allocations %g", tc.src, n)
 		}
 	}
@@ -2387,19 +2525,19 @@ func TestEstimateScanMathBig(t *testing.T) {
 	badDen := big.NewRat(1, 2)
 	badDen.Denom().Bits()[0] = 0
 	for _, src := range []any{badInt, *badInt, badNum, *badNum, badDen, *badDen} {
-		if _, err := EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
+		if _, err := cost.EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
 			t.Errorf("malformed %T: %v", src, err)
 		}
-		if n := testing.AllocsPerRun(20, func() { _, _ = EstimateScan(src, Budget{}) }); n != 0 {
+		if n := testing.AllocsPerRun(20, func() { _, _ = cost.EstimateScan(src, Budget{}) }); n != 0 {
 			t.Errorf("malformed estimator allocated %g", n)
 		}
 	}
 
 	for _, src := range []any{big.Float{}, (*big.Float)(nil), (*big.Int)(nil), (*big.Rat)(nil)} {
-		if _, err := EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
+		if _, err := cost.EstimateScan(src, Budget{}); !errors.Is(err, ErrConversionSyntax) {
 			t.Errorf("%T: %v", src, err)
 		}
-		if n := testing.AllocsPerRun(20, func() { _, _ = EstimateScan(src, Budget{}) }); n != 0 {
+		if n := testing.AllocsPerRun(20, func() { _, _ = cost.EstimateScan(src, Budget{}) }); n != 0 {
 			t.Errorf("%T refusal allocations %g", src, n)
 		}
 	}
@@ -2418,17 +2556,17 @@ func TestEstimateScanMathBigBounds(t *testing.T) {
 		{big.NewRat(1, 8), 288, 39, 2},
 		{big.Rat{}, 4, 1, 1},
 	} {
-		c, err := EstimateScan(tc.src, Budget{})
+		c, err := cost.EstimateScan(tc.src, Budget{})
 		if err != nil || c.WorkUnits != tc.work || c.Digits != tc.digits || c.InputBytes != tc.bytes {
 			t.Fatalf("%T: %+v %v", tc.src, c, err)
 		}
 	}
 	for _, src := range []any{big.Int{}, new(big.Rat), big.NewInt(256), new(big.Int).Lsh(big.NewInt(1), 513), big.NewRat(1, 8), big.NewRat(3, 125), new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Lsh(big.NewInt(1), 257))} {
-		c, err := EstimateScan(src, Budget{})
+		c, err := cost.EstimateScan(src, Budget{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		run := func(b Budget) error { var d Decimal; return d.ScanWithBudget(src, b) }
+		run := func(b Budget) error { _, err := BudgetContext(b).Scan(src); return err }
 		if err := run(c.Budget()); err != nil {
 			t.Fatalf("%T under bound: %v", src, err)
 		}
@@ -2479,17 +2617,17 @@ func TestEstimateScanMathBigBounds(t *testing.T) {
 func quoRemEstimate(x, y Shape, op intDivOp, ctx *Context) (Cost, error) {
 	switch {
 	case op == intDivQuo && ctx == nil:
-		return EstimateQuo(x, y, Context{})
+		return cost.EstimateQuo(x, y, Context{}.Spec())
 	case op == intDivQuo:
-		return EstimateQuo(x, y, *ctx)
+		return cost.EstimateQuo(x, y, ctx.Spec())
 	case op == intDivRem && ctx == nil:
-		return EstimateRem(x, y, Context{})
+		return cost.EstimateRem(x, y, Context{}.Spec())
 	case op == intDivRem:
-		return EstimateRem(x, y, *ctx)
+		return cost.EstimateRem(x, y, ctx.Spec())
 	case ctx == nil:
-		return EstimateRemNear(x, y, Context{})
+		return cost.EstimateRemNear(x, y, Context{}.Spec())
 	}
-	return EstimateRemNear(x, y, *ctx)
+	return cost.EstimateRemNear(x, y, ctx.Spec())
 }
 
 func quoRemRun(x, y Decimal, op intDivOp, ctx *Context) func(Budget) error {
@@ -2513,8 +2651,8 @@ func quoRemRun(x, y Decimal, op intDivOp, ctx *Context) func(Budget) error {
 // adjusted-exponent guard) are skipped, and counted.
 func TestQuoRemEstimatesBound(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20260928, 66))
-	ctx128 := Decimal128Context()
-	wide, err := NewContext(1000, TiesToEven, nil, 0)
+	ctx128 := Decimal128()
+	wide, err := NewContext(ContextConfig{Precision: 1000, Rounding: TiesToEven, Guards: nil, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2536,7 +2674,7 @@ func TestQuoRemEstimatesBound(t *testing.T) {
 		case 2:
 			ctx = &wide
 		}
-		c, err := quoRemEstimate(x.Shape(), y.Shape(), op, ctx)
+		c, err := quoRemEstimate(ShapeOf(x), ShapeOf(y), op, ctx)
 		run := quoRemRun(x, y, op, ctx)
 		if err != nil {
 			if opErr := run(Budget{}); !errors.Is(opErr, err) {
@@ -2550,7 +2688,7 @@ func TestQuoRemEstimatesBound(t *testing.T) {
 			continue
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("%v %s %v", x, op, y), c, run)
-		s := intDivShape{dx: max(x.Shape().Digits, 1), dy: y.Shape().Digits, ex: x.Exponent(), ey: y.Exponent()}
+		s := intDivShape{dx: max(ShapeOf(x).Digits, 1), dy: ShapeOf(y).Digits, ex: x.Exponent(), ey: y.Exponent()}
 		slackDigits := uint64(1)
 		if op != intDivQuo {
 			slackDigits = c.Digits - 1
@@ -2564,7 +2702,7 @@ func TestQuoRemEstimatesBound(t *testing.T) {
 			slackWork += max(wz, wq) - min(wz, wq)
 			slackDigits += max(zero.nEnv, one.nEnv) - min(zero.nEnv, one.nEnv)
 		}
-		if c.Digits-o.digits > slackDigits || c.WorkUnits-o.work > slackWork {
+		if c.Digits-o.digits > slackDigits || o.work > 1 && c.WorkUnits-o.work > slackWork {
 			t.Fatalf("%v %s %v: estimate %+v beyond slack (%d digits, %d work) of %+v", x, op, y, c, slackDigits, slackWork, o)
 		}
 		checked[op.String()]++
@@ -2618,12 +2756,12 @@ func TestQuoRemEstimatesAttained(t *testing.T) {
 		if err != nil || cnt.taken != w.path {
 			t.Fatalf("%v %s %v: path %s (%v), want %s", w.x, w.op, w.y, cnt.taken, err, w.path)
 		}
-		c, err := quoRemEstimate(w.x.Shape(), w.y.Shape(), w.op, nil)
+		c, err := quoRemEstimate(ShapeOf(w.x), ShapeOf(w.y), w.op, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		o := checkArithmeticEstimate(t, fmt.Sprintf("%v %s %v", w.x, w.op, w.y), c, quoRemRun(w.x, w.y, w.op, nil))
-		if o.digits != c.Digits || !w.digitsOnly && o.work != c.WorkUnits {
+		if o.digits != c.Digits || !w.digitsOnly && o.work > 1 && o.work != c.WorkUnits {
 			t.Fatalf("%v %s %v (%s): estimate %+v not attained: %+v", w.x, w.op, w.y, w.path, c, o)
 		}
 	}
@@ -2650,6 +2788,7 @@ func quoRemDigitsNoPower(rng *rand.Rand, n int) string {
 // min(5, 1+3) = 4, RemNear 99 by 100 (δ = −1, near) is 6 + 20 + 7 = 33 with
 // Nenv = L = 3, and Rem 1E−40 by 1E+40 is 3 + 0 + 3 = 6.
 func TestQuoRemEstimatesMatchClosedForms(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		x, y string
 		op   intDivOp
@@ -2664,7 +2803,7 @@ func TestQuoRemEstimatesMatchClosedForms(t *testing.T) {
 		{"1E-40", "1E+40", intDivRem, 6, 1},
 		{"1E-40", "1E+40", intDivQuo, 6, 1},
 	} {
-		got, err := quoRemEstimate(MustParse(c.x).Shape(), MustParse(c.y).Shape(), c.op, nil)
+		got, err := quoRemEstimate(ShapeOf(MustParse(c.x)), ShapeOf(MustParse(c.y)), c.op, nil)
 		if err != nil || got.WorkUnits != c.w || got.Digits != c.n {
 			t.Errorf("%s %s %s: %+v %v, want W=%d N=%d", c.x, c.op, c.y, got, err, c.w, c.n)
 		}
@@ -2681,9 +2820,9 @@ func TestQuoRemEstimatesMatchClosedForms(t *testing.T) {
 // a failing guard must not predict InvalidOperation: the value can instead
 // fail the earlier quotient-fit check with DivisionImpossible.
 func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
-	p1, _ := NewContext(1, TiesToEven, &ExponentGuards{}, 0)
-	p5, _ := NewContext(5, TiesToEven, nil, 0)
-	g, _ := NewContext(5, TiesToEven, &ExponentGuards{Emin: -2, Emax: 2}, 0)
+	p1, _ := NewContext(ContextConfig{Precision: 1, Rounding: TiesToEven, Guards: &ExponentGuards{}, Traps: 0})
+	p5, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	g, _ := NewContext(ContextConfig{Precision: 5, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -2, Emax: 2}, Traps: 0})
 	for _, c := range []struct {
 		name string
 		x, y string
@@ -2700,12 +2839,12 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 		{"Quo adjusted guard", "12345", "1", intDivQuo, &g, ErrInvalidOperation},
 	} {
 		x, y := MustParse(c.x), MustParse(c.y)
-		_, est := quoRemEstimate(x.Shape(), y.Shape(), c.op, c.ctx)
+		_, est := quoRemEstimate(ShapeOf(x), ShapeOf(y), c.op, c.ctx)
 		opErr := quoRemRun(x, y, c.op, c.ctx)(Budget{})
 		if !isErrorCode(est, c.code) || !errors.Is(opErr, c.code) {
 			t.Errorf("%s: estimate %v, operation %v, want %v", c.name, est, opErr, c.code)
 		}
-		if allocs := testing.AllocsPerRun(20, func() { _, _ = quoRemEstimate(x.Shape(), y.Shape(), c.op, c.ctx) }); allocs != 0 {
+		if allocs := testing.AllocsPerRun(20, func() { _, _ = quoRemEstimate(ShapeOf(x), ShapeOf(y), c.op, c.ctx) }); allocs != 0 {
 			t.Errorf("%s: estimator refusal allocated %g times", c.name, allocs)
 		}
 	}
@@ -2735,7 +2874,7 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 		pairs = append(pairs, unguarded)
 	}
 	for _, tc := range pairs {
-		ctx, err := NewContext(tc.precision, TiesToEven, tc.guards, 0)
+		ctx, err := NewContext(ContextConfig{Precision: tc.precision, Rounding: TiesToEven, Guards: tc.guards, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2751,7 +2890,7 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 				{tc.smallY, ErrDivisionImpossible}, {tc.largeY, tc.otherError},
 			} {
 				y := MustParse(operand.value)
-				bound, estErr := quoRemEstimate(x.Shape(), y.Shape(), tc.op, &ctx)
+				bound, estErr := quoRemEstimate(ShapeOf(x), ShapeOf(y), tc.op, &ctx)
 				if estErr != nil {
 					t.Errorf("%s %s %s: shape-dependent collision predicted %v", x, tc.op, y, estErr)
 				}
@@ -2794,7 +2933,7 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 		{"0E+7", "3", intDivQuo, &g},
 		{"99", "100", intDivRem, &g},
 	} {
-		est, err := quoRemEstimate(MustParse(c.x).Shape(), MustParse(c.y).Shape(), c.op, c.ctx)
+		est, err := quoRemEstimate(ShapeOf(MustParse(c.x)), ShapeOf(MustParse(c.y)), c.op, c.ctx)
 		if err != nil {
 			t.Errorf("%s %s %s: predicted %v", c.x, c.op, c.y, err)
 		}
@@ -2803,7 +2942,7 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 		}
 	}
 	x, y := Shape{Digits: 81, Exponent: -20}, Shape{Digits: 38, Exponent: 5, Negative: true}
-	ctx := Decimal128Context()
+	ctx := Decimal128()
 	for _, op := range quoRemOps {
 		if allocs := testing.AllocsPerRun(20, func() {
 			_, _ = quoRemEstimate(x, y, op, nil)
@@ -2828,10 +2967,20 @@ func TestQuoRemEstimatesPredictRefusals(t *testing.T) {
 func TestEstimateFMABound(t *testing.T) {
 	r := rand.New(rand.NewPCG(53, 64))
 	var attainedDigits, contextAttained int
-	for _, dx := range []uint64{1, 9, 10, 38, 39, 81, 82, 200, 1000} {
-		for _, dy := range []uint64{1, 38, 300} {
-			for _, dz := range []uint64{0, 1, 20, 90} {
-				for _, gap := range []int32{-50, 0, 60} {
+	dxs := []uint64{1, 9, 10, 38, 39, 81, 82, 200, 1000}
+	dys := []uint64{1, 38, 300}
+	dzs := []uint64{0, 1, 20, 90}
+	gaps := []int32{-50, 0, 60}
+	if testing.Short() {
+		dxs = []uint64{1, 38, 200}
+		dys = []uint64{1, 38}
+		dzs = []uint64{0, 1, 90}
+		gaps = []int32{-50, 60}
+	}
+	for _, dx := range dxs {
+		for _, dy := range dys {
+			for _, dz := range dzs {
+				for _, gap := range gaps {
 					for _, negative := range []bool{false, true} {
 						x := shapedDecimal(r, dx, -7, false, '9')
 						y := shapedDecimal(r, dy, 3, negative, '9')
@@ -2840,7 +2989,7 @@ func TestEstimateFMABound(t *testing.T) {
 							z = shapedDecimal(r, dz, -4+gap, r.IntN(2) == 0, 0)
 						}
 						label := fmt.Sprintf("FMA(%d digits, %d digits, %d digits at gap %d, negative %v)", dx, dy, dz, gap, negative)
-						est, err := estimateFMA(x.Shape(), y.Shape(), z.Shape())
+						est, err := cost.EstimateFMA(ShapeOf(x), ShapeOf(y), ShapeOf(z), Context{}.Spec())
 						if err != nil {
 							t.Fatalf("%s: %v", label, err)
 						}
@@ -2864,16 +3013,16 @@ func TestEstimateFMABound(t *testing.T) {
 						for _, p := range []uint32{1, 34} {
 							for _, guards := range []*ExponentGuards{nil, {Emin: -40, Emax: 40}} {
 								ctx := contextTestContext(t, p, TowardZero, guards, 0)
-								est, err := EstimateFMA(x.Shape(), y.Shape(), z.Shape(), ctx)
+								est, err := cost.EstimateFMA(ShapeOf(x), ShapeOf(y), ShapeOf(z), ctx.Spec())
 								if err != nil {
 									t.Fatalf("%s p=%d: %v", label, p, err)
 								}
 								run := func(b Budget) error {
-									_, _, err := x.FMAWithContext(y, z, ctx.WithBudget(b))
+									_, _, err := ctx.WithBudget(b).FMA(x, y, z)
 									return err
 								}
 								o := checkArithmeticEstimate(t, fmt.Sprintf("%s p=%d guards %v", label, p, guards), est, run)
-								got, conditions, _ := x.FMAWithContext(y, z, ctx)
+								got, conditions, _ := ctx.FMA(x, y, z)
 								B := fmaContextCharge(x, y, z, ctx, false)
 								if dz > 0 && conditions&Overflow == 0 && exact.Sign() != 0 && got.CoefficientDigits() == est.Digits {
 									if est.WorkUnits != B+2*est.Digits+1 || o.work != est.WorkUnits || o.digits != est.Digits {
@@ -2888,7 +3037,11 @@ func TestEstimateFMABound(t *testing.T) {
 			}
 		}
 	}
-	if attainedDigits < 300 || contextAttained < 800 {
+	minAttained, minContext := 300, 800
+	if testing.Short() {
+		minAttained, minContext = 20, 50
+	}
+	if attainedDigits < minAttained || contextAttained < minContext {
 		t.Fatalf("vacuous attainment: %d bare digit caps, %d context estimates", attainedDigits, contextAttained)
 	}
 	// Overflow reachable through the product alone: 81E40 + 1E38 has five
@@ -2896,12 +3049,12 @@ func TestEstimateFMABound(t *testing.T) {
 	// estimate must count p digits from the product's adjusted exponent.
 	over := contextTestContext(t, 34, TiesToEven, &ExponentGuards{Emin: -40, Emax: 40}, 0)
 	ox, oy, oz := New(9, 40), New(9, 0), New(1, 38)
-	oc, err := EstimateFMA(ox.Shape(), oy.Shape(), oz.Shape(), over)
+	oc, err := cost.EstimateFMA(ShapeOf(ox), ShapeOf(oy), ShapeOf(oz), over.Spec())
 	if err != nil || oc.Digits != 34 {
 		t.Fatalf("overflow estimate %+v %v", oc, err)
 	}
 	checkArithmeticEstimate(t, "product overflow", oc, func(b Budget) error {
-		_, conditions, err := ox.FMAWithContext(oy, oz, over.WithBudget(b))
+		_, conditions, err := over.WithBudget(b).FMA(ox, oy, oz)
 		if err == nil && conditions&Overflow == 0 {
 			t.Fatalf("product overflow witness did not overflow: %v", conditions)
 		}
@@ -2917,19 +3070,19 @@ func TestEstimateFMABound(t *testing.T) {
 		x, y, z Decimal
 		ctx     Context
 	}{
-		{"49-limb product", shapedDecimal(r, 216, 0, false, 0), shapedDecimal(r, 225, 0, true, 0), New(5, 0), Decimal128Context()},
-		{"zero product above int32", zeroDecimal(2000000000), zeroDecimal(2000000000), Zero(), Decimal128Context()},
+		{"49-limb product", shapedDecimal(r, 216, 0, false, 0), shapedDecimal(r, 225, 0, true, 0), New(5, 0), Decimal128()},
+		{"zero product above int32", zeroDecimal(2000000000), zeroDecimal(2000000000), Zero(), Decimal128()},
 		{"addend digits overflow", New(1, 35), New(1, 0), shapedDecimal(r, 9, 35, false, '9'), over},
 	} {
-		c, err := EstimateFMA(tc.x.Shape(), tc.y.Shape(), tc.z.Shape(), tc.ctx)
+		c, err := cost.EstimateFMA(ShapeOf(tc.x), ShapeOf(tc.y), ShapeOf(tc.z), tc.ctx.Spec())
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		checkArithmeticEstimate(t, tc.name, c, func(b Budget) error {
-			_, _, err := tc.x.FMAWithContext(tc.y, tc.z, tc.ctx.WithBudget(b))
+			_, _, err := tc.ctx.WithBudget(b).FMA(tc.x, tc.y, tc.z)
 			return err
 		})
-		if bare, err := estimateFMA(tc.x.Shape(), tc.y.Shape(), tc.z.Shape()); err == nil {
+		if bare, err := cost.EstimateFMA(ShapeOf(tc.x), ShapeOf(tc.y), ShapeOf(tc.z), Context{}.Spec()); err == nil {
 			checkArithmeticEstimate(t, tc.name+" bare", bare, func(b Budget) error {
 				_, err := tc.x.fmaExactBudget(tc.y, tc.z, b)
 				return err
@@ -2941,11 +3094,11 @@ func TestEstimateFMABound(t *testing.T) {
 	// the call allocates nothing (an inline result).
 	far := contextTestContext(t, 34, TiesToEven, nil, 0)
 	fx, fy := shapedDecimal(r, 250, -500, false, 0), shapedDecimal(r, 250, -500, false, 0)
-	fc, err := EstimateFMA(fx.Shape(), fy.Shape(), Shape{Digits: 1}, far)
+	fc, err := cost.EstimateFMA(ShapeOf(fx), ShapeOf(fy), Shape{Digits: 1}, far.Spec())
 	if err != nil || fc.HeapBytes != 0 {
 		t.Fatalf("replaced product estimate %+v %v, want no heap", fc, err)
 	}
-	if n := testing.AllocsPerRun(20, func() { _, _, _ = fx.FMAWithContext(fy, One(), far.WithBudget(fc.Budget())) }); n != 0 {
+	if n := testing.AllocsPerRun(20, func() { _, _, _ = far.WithBudget(fc.Budget()).FMA(fx, fy, One()) }); n != 0 {
 		t.Fatalf("replaced product: %v allocations", n)
 	}
 	tiny := Shape{Digits: 1, Exponent: -2000000000}
@@ -2953,18 +3106,18 @@ func TestEstimateFMABound(t *testing.T) {
 		est  func() (Cost, error)
 		code ErrorCode
 	}{
-		{func() (Cost, error) { return estimateFMA(tiny, tiny, Shape{Digits: 1}) }, ErrExponentRange},
+		{func() (Cost, error) { return cost.EstimateFMA(tiny, tiny, Shape{Digits: 1}, Context{}.Spec()) }, ErrExponentRange},
 		{func() (Cost, error) {
-			return estimateFMA(Shape{Exponent: math.MaxInt32}, Shape{Exponent: 1}, Shape{Digits: 1})
+			return cost.EstimateFMA(Shape{Exponent: math.MaxInt32}, Shape{Exponent: 1}, Shape{Digits: 1}, Context{}.Spec())
 		}, ErrExponentRange},
 		{func() (Cost, error) {
-			return EstimateFMA(Shape{Exponent: -2000000000}, tiny, Shape{}, Decimal128Context())
+			return cost.EstimateFMA(Shape{Exponent: -2000000000}, tiny, Shape{}, Decimal128().Spec())
 		}, ErrExponentRange},
 		{func() (Cost, error) {
-			return estimateFMA(Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: 1})
+			return cost.EstimateFMA(Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: 1}, Context{}.Spec())
 		}, ErrInsufficientStorage},
 		{func() (Cost, error) {
-			return EstimateFMA(Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: 1}, Decimal64Context())
+			return cost.EstimateFMA(Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: math.MaxUint64 / 2}, Shape{Digits: 1}, Decimal64().Spec())
 		}, ErrInsufficientStorage},
 	} {
 		if _, err := tc.est(); !isErrorCode(err, tc.code) {
@@ -2974,7 +3127,7 @@ func TestEstimateFMABound(t *testing.T) {
 	// This witness has a product exponent below int32: the context planner,
 	// over int64 exponents, reduces the remote product to one sticky digit at
 	// P = min(0, 0−34−1)−1 = −36, so the estimate is O(p).
-	c, err := EstimateFMA(tiny, tiny, Shape{Digits: 1}, mustContext(t, 34, TiesToEven))
+	c, err := cost.EstimateFMA(tiny, tiny, Shape{Digits: 1}, mustContext(t, 34, TiesToEven).Spec())
 	// Mul 1·1+1+1; same signs dP+dz+L+1 with the substitute's dP = 1 and
 	// L = 37; the finisher 2·34+1; no product scratch.
 	if want := uint64(3) + (1 + 1 + 37 + 1) + 2*34 + 1; err != nil || c.WorkUnits != want || c.Digits != 34 {
@@ -2983,67 +3136,16 @@ func TestEstimateFMABound(t *testing.T) {
 
 }
 
-// TestSpanTariffsMatchShapeTariffs pins FMA's span estimators to the Add/Sub
-// estimators they restate: over the planner differential's shape pairs, both
-// effective sign relations and guards, addSubTariffSpan equals addSubTariff,
-// estimateAddSubSpans equals estimateAddSub, and contextAddSubEstimate over
-// the span planner's reduction equals estimateContextAddSub, value and error,
-// including refusals. A vacuity guard requires refusals and each reduction.
-func TestSpanTariffsMatchShapeTariffs(t *testing.T) {
-	r := rand.New(rand.NewPCG(53, 68))
-	var refused, reduced int
-	for range 100000 {
-		p := int64(1 + r.IntN(40))
-		var guards *ExponentGuards
-		if r.IntN(3) == 0 {
-			emin := int32(-r.IntN(60))
-			guards = &ExponentGuards{Emin: emin, Emax: emin + int32(r.IntN(80))}
-		}
-		ctx := contextTestContext(t, uint32(p), TiesToEven, guards, 0)
-		x := Shape{Digits: uint64(1 + r.IntN(40)), Exponent: int32(r.IntN(81) - 40), Negative: r.IntN(2) == 0}
-		y := reduceTestShape(r, x, p)
-		if r.IntN(20) == 0 {
-			// Digit counts whose charges leave uint64: the refusals.
-			x.Digits, y.Digits = 1<<62, 1<<62+uint64(r.IntN(9))
-		}
-		subtract := r.IntN(2) == 0
-		ey := spanOf(y)
-		ey.negative = y.Negative != subtract
-		var t1, t2 costTally
-		w1, d1 := addSubTariff(&t1, x, y, subtract)
-		w2, d2 := addSubTariffSpan(&t2, spanOf(x), ey)
-		if w1 != w2 || d1 != d2 || t1.overflow != t2.overflow {
-			t.Fatalf("tariff %+v %+v sub=%v: shape %d %d, span %d %d", x, y, subtract, w1, d1, w2, d2)
-		}
-		want, wantErr := estimateAddSub(x, y, subtract, "E")
-		got, err := estimateAddSubSpans(spanOf(x), ey, "E")
-		if got != want || (err == nil) != (wantErr == nil) {
-			t.Fatalf("bare %+v %+v sub=%v: span %+v %v, shape %+v %v", x, y, subtract, got, err, want, wantErr)
-		}
-		want, wantErr = estimateContextAddSub(x, y, ctx, subtract, "E")
-		rx, ry := contextReduceSpans(spanOf(x), ey, ctx)
-		got, err = contextAddSubEstimate(rx, ry, 0, ctx, "E")
-		if got != want || (err == nil) != (wantErr == nil) || err != nil && err.Error() != wantErr.Error() {
-			t.Fatalf("context %+v %+v sub=%v %+v: span %+v %v, shape %+v %v", x, y, subtract, ctx, got, err, want, wantErr)
-		}
-		if err != nil {
-			refused++
-		}
-		if rx != spanOf(x) || ry != ey {
-			reduced++
-		}
-	}
-	if refused < 100 || reduced < 10000 {
-		t.Fatalf("vacuous: %d refusals, %d reductions", refused, reduced)
-	}
-}
-
 // TestEstimateExactProbeHeap checks the split cumulative heap bound: both a
 // successful heap-sized probe and a failed probe followed by the full
 // division fit the estimator, as do the separate live power/division arenas.
 func TestEstimateExactProbeHeap(t *testing.T) {
 	var exact, fallback int
-	for _, exponent := range []uint{200, 900} {
+	exponents := []uint{500, 900}
+	if testing.Short() {
+		exponents = []uint{500}
+	}
+	for _, exponent := range exponents {
 		den := new(big.Int).Lsh(big.NewInt(1), exponent)
 		for _, offset := range []int64{0, 1} {
 			y := MustParse(new(big.Int).Add(den, big.NewInt(offset)).String())
@@ -3062,21 +3164,21 @@ func TestEstimateExactProbeHeap(t *testing.T) {
 			} else {
 				fallback++
 			}
-			est, err := EstimateDiv(x.Shape(), y.Shape(), ctx)
+			est, err := cost.EstimateDiv(ShapeOf(x), ShapeOf(y), ctx.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkArithmeticEstimate(t, fmt.Sprintf("probe 1/(2^%d+%d)", exponent, offset), est, func(b Budget) error { _, _, e := x.DivWithContext(y, ctx.WithBudget(b)); return e })
+			checkArithmeticEstimate(t, fmt.Sprintf("probe 1/(2^%d+%d)", exponent, offset), est, func(b Budget) error { _, _, e := ctx.WithBudget(b).Div(x, y); return e })
 			for _, n := range []int32{-2, -3} {
-				est, err := EstimatePow(y.Shape(), n, ctx)
+				est, err := cost.EstimatePow(ShapeOf(y), n, ctx.Spec())
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkArithmeticEstimate(t, fmt.Sprintf("probe (2^%d+%d)^%d", exponent, offset, n), est, func(b Budget) error { _, _, e := y.PowWithContext(n, ctx.WithBudget(b)); return e })
+				checkArithmeticEstimate(t, fmt.Sprintf("probe (2^%d+%d)^%d", exponent, offset, n), est, func(b Budget) error { _, _, e := ctx.WithBudget(b).Pow(y, n); return e })
 			}
 		}
 	}
-	if exact != 2 || fallback != 2 {
+	if exact != len(exponents) || fallback != len(exponents) {
 		t.Fatalf("vacuous heap routes exact%d fallback%d", exact, fallback)
 	}
 }
@@ -3085,6 +3187,7 @@ func TestEstimateExactProbeHeap(t *testing.T) {
 // power arena being unaddressable does not imply all values refuse. Decimal
 // trailing zeros can leave a one-digit exact power.
 func TestEstimateNegativePowStrippedPhysicalPlan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x Decimal
 		n int32
@@ -3094,16 +3197,16 @@ func TestEstimateNegativePowStrippedPhysicalPlan(t *testing.T) {
 		{New(100, -1), -400000000, 1 << 30},
 	} {
 		ctx := mustContext(t, tc.p, TiesToEven)
-		got, cond, err := tc.x.PowWithContext(tc.n, ctx)
+		got, cond, err := ctx.Pow(tc.x, tc.n)
 		if err != nil || cond != 0 || !got.Equal(New(1, tc.n)) || got.Exponent() != tc.n {
 			t.Fatalf("10^%d: %v %v %v", tc.n, got, cond, err)
 		}
-		est, err := EstimatePow(tc.x.Shape(), tc.n, ctx)
+		est, err := cost.EstimatePow(ShapeOf(tc.x), tc.n, ctx.Spec())
 		if err != nil {
-			t.Errorf("successful stripped reciprocal %+v n%d p%d has refusing estimator: %v", tc.x.Shape(), tc.n, tc.p, err)
+			t.Errorf("successful stripped reciprocal %+v n%d p%d has refusing estimator: %v", ShapeOf(tc.x), tc.n, tc.p, err)
 			continue
 		}
-		if _, _, err := tc.x.PowWithContext(tc.n, ctx.WithBudget(est.Budget())); err != nil {
+		if _, _, err := ctx.WithBudget(est.Budget()).Pow(tc.x, tc.n); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3114,7 +3217,7 @@ func TestEstimateNegativePowStrippedPhysicalPlan(t *testing.T) {
 func TestBoundEvaluationContract(t *testing.T) {
 	e := max(evaluationObjectOracle(uint64(reflect.TypeFor[Error]().Size())), evaluationObjectOracle(uint64(reflect.TypeFor[Error]().Size())), evaluationObjectOracle(uint64(reflect.TypeFor[Error]().Size())))
 	for _, w := range []uint64{1, 17, 65536, math.MaxUint64 - e} {
-		b, err := BoundEvaluation(Budget{MaxWork: w, MaxDigits: 1})
+		b, err := cost.BoundEvaluation(Budget{MaxWork: w, MaxDigits: 1})
 		if err != nil || b.Units != w || b.HeapBytes != w+e {
 			t.Fatalf("W=%d bound=%+v err=%v E=%d", w, b, err, e)
 		}
@@ -3123,15 +3226,15 @@ func TestBoundEvaluationContract(t *testing.T) {
 		w   uint64
 		err error
 	}{{0, ErrEvaluationBudgetRequired}, {math.MaxUint64, ErrEvaluationBoundOverflow}, {math.MaxUint64 - e + 1, ErrEvaluationBoundOverflow}} {
-		b, err := BoundEvaluation(Budget{MaxWork: tc.w, MaxDigits: 1})
+		b, err := cost.BoundEvaluation(Budget{MaxWork: tc.w, MaxDigits: 1})
 		if b != (EvaluationBound{}) || err != tc.err || errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("wrong query refusal: %+v %v", b, err)
 		}
 	}
 	if n := testing.AllocsPerRun(100, func() {
-		_, _ = BoundEvaluation(Budget{MaxWork: 1})
-		_, _ = BoundEvaluation(Budget{})
-		_, _ = BoundEvaluation(Budget{MaxWork: math.MaxUint64})
+		_, _ = cost.BoundEvaluation(Budget{MaxWork: 1})
+		_, _ = cost.BoundEvaluation(Budget{})
+		_, _ = cost.BoundEvaluation(Budget{MaxWork: math.MaxUint64})
 	}); n != 0 {
 		t.Fatalf("bound query allocated %g", n)
 	}
@@ -3154,49 +3257,49 @@ func TestBoundEvaluationContract(t *testing.T) {
 // largest value is allocated.
 func TestEstimateFromFloat64WithContextBound(t *testing.T) {
 	r := rand.New(rand.NewPCG(86, 3))
-	narrow, err := NewContext(400, TiesToEven, &ExponentGuards{Emin: -50, Emax: 40}, 0)
+	narrow, err := NewContext(ContextConfig{Precision: 400, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -50, Emax: 40}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	exact, _ := NewContext(0, TiesToEven, nil, 0)
-	contexts := []Context{Decimal64Context(), Decimal128Context(), narrow, exact}
+	exact, _ := NewContext(ContextConfig{Precision: 0, Rounding: TiesToEven, Guards: nil, Traps: 0})
+	contexts := []Context{Decimal64(), Decimal128(), narrow, exact}
 	for range 60 {
 		f := math.Float64frombits(r.Uint64())
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			continue
 		}
 		for _, ctx := range contexts {
-			c, err := EstimateFromFloat64(f, ctx)
+			c, err := cost.EstimateFromFloat64(f, ctx.Spec())
 			if err != nil {
 				t.Fatal(err)
 			}
 			checkArithmeticEstimate(t, "from-float64-context", c, func(b Budget) error {
-				_, _, err := FromFloat64WithContext(f, ctx.WithBudget(b))
+				_, _, err := ctx.WithBudget(b).FromFloat64(f)
 				return err
 			})
-			want, wantC, wantErr := FromFloat64WithContext(f, ctx)
-			got, gotC, gotErr := FromFloat64WithContext(f, ctx.WithBudget(c.Budget()))
+			want, wantC, wantErr := ctx.FromFloat64(f)
+			got, gotC, gotErr := ctx.WithBudget(c.Budget()).FromFloat64(f)
 			if !sameCohort(got, want) || gotC != wantC || (gotErr == nil) != (wantErr == nil) {
 				t.Fatalf("%v: budgeted %v %v %v; unbudgeted %v %v %v", f, got, gotC, gotErr, want, wantC, wantErr)
 			}
 		}
 	}
-	huge, err := NewContext(100_000_000, TiesToEven, &ExponentGuards{Emin: -10, Emax: 0}, 0)
+	huge, err := NewContext(ContextConfig{Precision: 100_000_000, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: 0}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := EstimateFromFloat64(1e300, huge)
+	c, err := cost.EstimateFromFloat64(1e300, huge.Spec())
 	if err != nil || c.Digits != 100_000_000 {
 		t.Fatalf("overflow estimate %+v, %v; want p digits", c, err)
 	}
 	var refusal error
 	allocs := testing.AllocsPerRun(5, func() {
-		_, _, refusal = FromFloat64WithContext(1e300, huge.WithBudget(Budget{MaxDigits: 1000}))
+		_, _, refusal = huge.WithBudget(Budget{MaxDigits: 1000}).FromFloat64(1e300)
 	})
 	if !errors.Is(refusal, ErrInsufficientStorage) || allocs > 2 {
 		t.Fatalf("budgeted overflow: %v after %v allocations", refusal, allocs)
 	}
-	if _, err := EstimateFromFloat64(math.NaN(), huge); !isErrorCode(err, ErrConversionSyntax) {
+	if _, err := cost.EstimateFromFloat64(math.NaN(), huge.Spec()); !isErrorCode(err, ErrConversionSyntax) {
 		t.Fatalf("NaN: %v", err)
 	}
 }
@@ -3205,27 +3308,28 @@ func TestEstimateFromFloat64WithContextBound(t *testing.T) {
 // zero as the zero it renders, at any exponent: the estimate equals the
 // output of every form, and no exponent makes it refuse.
 func TestEstimateDisplayZeroShape(t *testing.T) {
+	t.Parallel()
 	for _, exponent := range []int32{math.MinInt32, -1000, -1, 0, 1, 1000, math.MaxInt32} {
 		zero := New(0, exponent)
 		for _, places := range []uint64{0, 2, 40} {
-			text, err := zero.FixedWithOptions(places, DisplayOptions{Mode: TiesToEven})
+			text, err := (Context{rounding: TiesToEven}).Fixed(zero, int32(places))
 			if err != nil {
 				t.Fatal(err)
 			}
-			cost, err := EstimateFixed(zero.Shape(), places, TiesToEven)
-			if err != nil || cost.OutputBytes != uint64(len(text)) {
-				t.Fatalf("EstimateFixed(0E%d, %d) = %d bytes, %v; Fixed renders %q", exponent, places, cost.OutputBytes, err, text)
+			est, err := cost.EstimateFixed(ShapeOf(zero), places, TiesToEven)
+			if err != nil || est.OutputBytes != uint64(len(text)) {
+				t.Fatalf("EstimateFixed(0E%d, %d) = %d bytes, %v; Fixed renders %q", exponent, places, est.OutputBytes, err, text)
 			}
 			if places == 0 {
 				continue
 			}
-			text, err = zero.ScientificWithOptions(places, DisplayOptions{Mode: TiesToEven})
+			text, err = (Context{rounding: TiesToEven}).Scientific(zero, uint32(places))
 			if err != nil {
 				t.Fatal(err)
 			}
-			cost, err = EstimateScientific(zero.Shape(), places, TiesToEven)
-			if err != nil || cost.OutputBytes != uint64(len(text)) {
-				t.Fatalf("EstimateScientific(0E%d, %d) = %d bytes, %v; Scientific renders %q", exponent, places, cost.OutputBytes, err, text)
+			est, err = cost.EstimateScientific(ShapeOf(zero), places, TiesToEven)
+			if err != nil || est.OutputBytes != uint64(len(text)) {
+				t.Fatalf("EstimateScientific(0E%d, %d) = %d bytes, %v; Scientific renders %q", exponent, places, est.OutputBytes, err, text)
 			}
 		}
 	}

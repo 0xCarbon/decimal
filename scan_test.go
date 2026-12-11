@@ -12,6 +12,7 @@ import (
 )
 
 func TestScanGrammar(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		text, integral, fraction string
 		exponent                 int32
@@ -84,6 +85,7 @@ func compareScanOracle(t testing.TB, s string) {
 }
 
 func TestScanOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(20260922, 15))
 	const alphabet = "0000000000112233445566778899.eE+-_ x\xff"
 	for range 20000 {

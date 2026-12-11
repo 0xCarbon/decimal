@@ -9,10 +9,10 @@ import (
 	"math/rand"
 	"regexp"
 	"strconv"
-	"strings"
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
 // oracleRow is one supplemental portfolio row: a 256-entry
@@ -75,80 +75,23 @@ func testOracleRows(t *testing.T, rows []oracleRow, want []string) {
 	}
 }
 
-// decimalParts splits decimal text (optional sign, digits with an optional
-// point, optional E exponent) into sign, coefficient and exponent, without
-// the library: the cohort oracle for every row.
 func decimalParts(s string) (negative bool, coefficient *big.Int, exponent int64, err error) {
-	if s != "" && (s[0] == '-' || s[0] == '+') {
-		negative = s[0] == '-'
-		s = s[1:]
-	}
-	if at := strings.IndexAny(s, "Ee"); at >= 0 {
-		exponent, err = strconv.ParseInt(s[at+1:], 10, 64)
-		if err != nil {
-			return false, nil, 0, err
-		}
-		s = s[:at]
-	}
-	integer, fraction, _ := strings.Cut(s, ".")
-	exponent -= int64(len(fraction))
-	coefficient, ok := new(big.Int).SetString(integer+fraction, 10)
-	if !ok || integer+fraction == "" {
-		return false, nil, 0, fmt.Errorf("not decimal text: %q", s)
-	}
-	return negative, coefficient, exponent, nil
+	return workloads.DecimalParts(s)
 }
 
-// cohortOf is decimalParts applied to the library's canonical String.
-func cohortOf(d decimal.Decimal) (bool, *big.Int, int64, error) { return decimalParts(d.String()) }
+func cohortOf(d decimal.Decimal) (bool, *big.Int, int64, error) { return workloads.CohortOf(d) }
 
-// sameCohort compares a result's sign, coefficient and exponent with the
-// oracle's.
 func sameCohort(got decimal.Decimal, negative bool, coefficient *big.Int, exponent int64) error {
-	gn, gc, ge, err := cohortOf(got)
-	if err != nil {
-		return err
-	}
-	if gn != negative && gc.Sign() != 0 || gc.Cmp(coefficient) != 0 || ge != exponent {
-		sign := ""
-		if negative {
-			sign = "-"
-		}
-		return fmt.Errorf("got %s, oracle %s%sE%d", got, sign, coefficient, exponent)
-	}
-	return nil
+	return workloads.SameCohort(got, negative, coefficient, exponent)
 }
 
-var bigTen = big.NewInt(10)
+var bigTen = workloads.BigTen
 
-func pow10(n int) *big.Int { return new(big.Int).Exp(bigTen, big.NewInt(int64(n)), nil) }
+func pow10(n int) *big.Int      { return workloads.Pow10(n) }
+func digitCount(x *big.Int) int { return workloads.DigitCount(x) }
 
-func digitCount(x *big.Int) int {
-	if x.Sign() == 0 {
-		return 1
-	}
-	return len(new(big.Int).Abs(x).String())
-}
-
-// roundDigits rounds the magnitude c to at most p digits, ties to even or
-// away from zero, and returns the kept digits, the number of digits cut and
-// whether a nonzero digit was discarded.
 func roundDigits(c *big.Int, p int, tiesAway bool) (*big.Int, int, bool) {
-	cut := digitCount(c) - p
-	if cut <= 0 {
-		return new(big.Int).Set(c), 0, false
-	}
-	unit := pow10(cut)
-	q, r := new(big.Int).QuoRem(c, unit, new(big.Int))
-	half := new(big.Int).Lsh(r, 1).Cmp(unit)
-	if half > 0 || half == 0 && (tiesAway || q.Bit(0) == 1) {
-		q.Add(q, big.NewInt(1))
-	}
-	if digitCount(q) > p {
-		q.Quo(q, bigTen)
-		cut++
-	}
-	return q, cut, r.Sign() != 0
+	return workloads.RoundDigits(c, p, tiesAway)
 }
 
 // checkInexact requires the Inexact condition exactly when the oracle
@@ -216,7 +159,7 @@ func parseAll(inputs []string) ([]decimal.Decimal, error) {
 
 // catalogueRows builds the catalogue family: RoundToPrecision,
 // RoundToMultiple, Sqrt, Pow and budgeted context Sub on money- and
-// Decimal128-shaped operands. Sum and SumWithBudget are timed by
+// Decimal128-shaped operands. Sum and BudgetContext.Sum are timed by
 // BenchmarkSumVsFold, context Add by BenchmarkContextAddGap/Near and binary64
 // egress by BenchmarkBinary64Egress.
 func catalogueRows(tb testing.TB) []oracleRow {
@@ -243,9 +186,11 @@ func catalogueRows(tb testing.TB) []oracleRow {
 	for i, pair := range pairText {
 		xs[i], ys[i] = decimal.MustParse(pair[0]), decimal.MustParse(pair[1])
 	}
-	d128 := decimal.Decimal128Context()
+	d128 := decimal.Decimal128()
+	p7Ctx := decimal.MustNewContext(decimal.ContextConfig{Precision: 7, Rounding: decimal.TiesToEven})
+	awayCtx := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TiesAwayFromZero})
 	nickel := decimal.MustParse("0.05")
-	budget := decimal.Budget{MaxWork: 1 << 40}
+	d128Budget := d128.WithBudget(decimal.Budget{MaxWork: 1 << 40})
 
 	// roundTo checks a precision rounding of text to p digits (ties to even).
 	roundTo := func(text string, got decimal.Decimal, c decimal.Conditions, p int) error {
@@ -265,20 +210,20 @@ func catalogueRows(tb testing.TB) []oracleRow {
 			variant: "roundprecision-p7", size: len(p7),
 			check: func() error {
 				return eachEntry(len(p7), func(i int) error {
-					got, c, err := p7[i].RoundToPrecision(7, decimal.TiesToEven)
+					got, c, err := p7Ctx.RoundToPrecision(p7[i])
 					if err != nil {
 						return err
 					}
 					return roundTo(p7Text[i], got, c, 7)
 				})
 			},
-			run: func(i int) (err error) { sinkDecimal, _, err = p7[i].RoundToPrecision(7, decimal.TiesToEven); return },
+			run: func(i int) (err error) { sinkDecimal, _, err = p7Ctx.RoundToPrecision(p7[i]); return },
 		},
 		{
 			variant: "roundprecision-d128", size: len(big40Values),
 			check: func() error {
 				return eachEntry(len(big40Values), func(i int) error {
-					got, c, err := big40Values[i].RoundToPrecisionWithContext(d128)
+					got, c, err := d128.RoundToPrecision(big40Values[i])
 					if err != nil {
 						return err
 					}
@@ -286,7 +231,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 				})
 			},
 			run: func(i int) (err error) {
-				sinkDecimal, _, err = big40Values[i].RoundToPrecisionWithContext(d128)
+				sinkDecimal, _, err = d128.RoundToPrecision(big40Values[i])
 				return
 			},
 		},
@@ -296,7 +241,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 			variant: "roundmultiple-nickel", size: len(prices),
 			check: func() error {
 				return eachEntry(len(prices), func(i int) error {
-					got, c, err := prices[i].RoundToMultiple(nickel, decimal.TiesAwayFromZero)
+					got, c, err := awayCtx.RoundToMultiple(prices[i], nickel)
 					if err != nil {
 						return err
 					}
@@ -313,7 +258,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 				})
 			},
 			run: func(i int) (err error) {
-				sinkDecimal, _, err = prices[i].RoundToMultiple(nickel, decimal.TiesAwayFromZero)
+				sinkDecimal, _, err = awayCtx.RoundToMultiple(prices[i], nickel)
 				return
 			},
 		},
@@ -339,7 +284,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 			variant: "sqrt-d128", size: len(moneyValues),
 			check: func() error {
 				return eachEntry(len(moneyValues), func(i int) error {
-					got, c, err := moneyValues[i].SqrtWithContext(d128)
+					got, c, err := d128.Sqrt(moneyValues[i])
 					if err != nil {
 						return err
 					}
@@ -367,7 +312,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 					return checkInexact(c, 1, true)
 				})
 			},
-			run: func(i int) (err error) { sinkDecimal, _, err = moneyValues[i].SqrtWithContext(d128); return },
+			run: func(i int) (err error) { sinkDecimal, _, err = d128.Sqrt(moneyValues[i]); return },
 		},
 		{
 			variant: "pow-cube", size: len(moneyValues),
@@ -389,7 +334,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 			variant: "pow365-d128", size: len(rates),
 			check: func() error {
 				return eachEntry(len(rates), func(i int) error {
-					got, c, err := rates[i].PowWithContext(365, d128)
+					got, c, err := d128.Pow(rates[i], 365)
 					if err != nil {
 						return err
 					}
@@ -404,7 +349,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 					return checkInexact(c, cut, inexact)
 				})
 			},
-			run: func(i int) (err error) { sinkDecimal, _, err = rates[i].PowWithContext(365, d128); return },
+			run: func(i int) (err error) { sinkDecimal, _, err = d128.Pow(rates[i], 365); return },
 		},
 		{
 			// x − y with x a 37-digit and y a 33-digit operand near 10^9..10^10
@@ -413,7 +358,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 			check: func() error {
 				rounded := 0
 				err := eachEntry(len(xs), func(i int) error {
-					got, c, err := xs[i].SubWithContext(ys[i], d128.WithBudget(budget))
+					got, c, err := d128Budget.Sub(xs[i], ys[i])
 					if err != nil {
 						return err
 					}
@@ -438,7 +383,7 @@ func catalogueRows(tb testing.TB) []oracleRow {
 				return err
 			},
 			run: func(i int) (err error) {
-				sinkDecimal, _, err = xs[i].SubWithContext(ys[i], d128.WithBudget(budget))
+				sinkDecimal, _, err = d128Budget.Sub(xs[i], ys[i])
 				return
 			},
 		},

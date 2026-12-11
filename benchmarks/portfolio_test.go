@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Benchmark portfolio for the F1–F8 families.
+// Benchmark portfolio for the F1–F12 families.
 //
-// Every family's inputs are generated deterministically at init from the
-// committed seed 20260918 with the timer reset after setup; sub-benchmark
-// names are stable in Family/library/variant form so benchstat keys never
-// churn; every benchmark reports allocations; conversion (F1/F4) and
-// arithmetic (F2/F3/F6) families are reported separately, never merged.
-//
-// Incumbent libraries never enter this module: the comparison harness is the
-// separate module in benchmarks/incumbents.
+// Shared corpora, fixtures, and independent math/big oracles live in
+// github.com/0xCarbon/decimal/benchmarks/workloads so both benchmarks and
+// benchmarks/incumbents run identical workloads without code duplication.
 package benchmarks
 
 import (
@@ -21,119 +16,36 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
-// portfolioSeed is the committed input seed.
-const portfolioSeed = 20260918
+const portfolioSeed = workloads.PortfolioSeed
 
-// newPortfolioRNG returns a fresh deterministic source rooted at the
-// committed seed; calling it twice yields identical sequences.
-func newPortfolioRNG() *rand.Rand {
-	return rand.New(rand.NewSource(portfolioSeed))
+func newPortfolioRNG() *rand.Rand { return workloads.NewPortfolioRNG() }
+
+var (
+	portfolioFamilyVariants = workloads.PortfolioFamilyVariants
+	portfolioF1Inputs       = workloads.PortfolioF1Inputs
+	portfolioF2Inputs       = workloads.PortfolioF2Inputs
+	portfolioF4Inputs       = workloads.PortfolioF4Inputs
+	portfolioF5Inputs       = workloads.PortfolioF5Inputs
+	portfolioF6Inputs       = workloads.PortfolioF6Inputs
+)
+
+func randDigits(r *rand.Rand, n int) string        { return workloads.RandDigits(r, n) }
+func randNonzeroDigits(r *rand.Rand, n int) string { return workloads.RandNonzeroDigits(r, n) }
+func f1ParseInputs() map[string][]string           { return workloads.F1ParseInputs() }
+func f2AggregateInputs() []string                  { return workloads.F2AggregateInputs() }
+func f3MoneyLoopInputs() (prices, qtys []string)   { return workloads.F3MoneyLoopInputs() }
+func f4FormatInputs() map[string][]string          { return workloads.F4FormatInputs() }
+func f5MapKeyInputs() []workloads.F5KeyInput       { return workloads.F5MapKeyInputs() }
+func f6TightInputs() map[string][2]string          { return workloads.F6TightInputs() }
+func f6TightInputsFrom(r *rand.Rand) map[string][2]string {
+	return workloads.F6TightInputsFrom(r)
 }
-
-// portfolioFamilyVariants is the fixed name table (names key
-// identically on two commits because inputs derive from the committed seed
-// and names are fixed).
-var portfolioFamilyVariants = map[string][]string{
-	"F1Parse":      {"money6", "int19", "big40", "expform"},
-	"F2Aggregate":  {"mixed1000"},
-	"F3MoneyLoop":  {"price-qty-round-fee"},
-	"F4Format":     {"plain", "fixed2dp", "scientific"},
-	"F5MapKey":     {"string1024", "hasher1024"},
-	"F6TightArith": {"add19", "mul19", "mulsmall", "div2dp", "divby4", "cmp19"},
-	"F7JSON":       {"plain", "quoted"},
-	"F8Database":   {"valuer-scan", "sqldecimal-compose", "null-roundtrip"},
-}
-
-func randDigits(r *rand.Rand, n int) string {
-	var sb strings.Builder
-	sb.Grow(n)
-	for range n {
-		sb.WriteByte(byte('0' + r.Intn(10)))
-	}
-	return sb.String()
-}
-
-func randNonzeroDigits(r *rand.Rand, n int) string {
-	return strconv.Itoa(1+r.Intn(9)) + randDigits(r, n-1)
-}
-
-// f1ParseInputs returns the F1 parse corpus per variant.
-func f1ParseInputs() map[string][]string {
-	r := newPortfolioRNG()
-	out := map[string][]string{}
-	for range 256 {
-		major := randNonzeroDigits(r, 4)
-		minor := randDigits(r, 2)
-		out["money6"] = append(out["money6"], major+"."+minor)
-		out["int19"] = append(out["int19"], randNonzeroDigits(r, 19))
-		out["big40"] = append(out["big40"], randNonzeroDigits(r, 1)+"."+randDigits(r, 39))
-		out["expform"] = append(out["expform"], "1."+randDigits(r, 4)+"E+"+strconv.Itoa(r.Intn(9)+1))
-	}
-	return out
-}
-
-var portfolioF1Inputs = f1ParseInputs()
-
-// f2AggregateInputs returns 1000 mixed-scale exact-add operands.
-func f2AggregateInputs() []string {
-	r := newPortfolioRNG()
-	out := make([]string, 0, 1000)
-	for range 1000 {
-		scale := r.Intn(4)
-		var sb strings.Builder
-		sb.WriteString(strings.TrimLeft(randDigits(r, 1+r.Intn(6)), "0"))
-		if scale > 0 {
-			sb.WriteByte('.')
-			sb.WriteString(randDigits(r, scale))
-		}
-		if sb.Len() == 0 || sb.String() == "." {
-			sb.Reset()
-			sb.WriteByte('0')
-		}
-		out = append(out, sb.String())
-	}
-	return out
-}
-
-var portfolioF2Inputs = f2AggregateInputs()
-
-// f3MoneyLoopInputs follows the MoneyLoop shape: 256 prices with
-// integer quantities 1..50. Three or four fractional price digits keep the
-// half-up cent round active; the first six pin clean/sticky ties and neighbors.
-func f3MoneyLoopInputs() (prices, qtys []string) {
-	prices = []string{"0.005", "0.015", "0.0050", "0.0051", "0.004", "0.006"}
-	qtys = []string{"1", "1", "1", "1", "1", "1"}
-	r := newPortfolioRNG()
-	for range 256 - len(prices) {
-		prices = append(prices, randNonzeroDigits(r, 1+r.Intn(3))+"."+randDigits(r, 3+r.Intn(2)))
-		qtys = append(qtys, strconv.Itoa(1+r.Intn(50)))
-	}
-	return prices, qtys
-}
-
-// f4FormatInputs returns pre-parsed values per F4 variant.
-func f4FormatInputs() map[string][]string {
-	r := newPortfolioRNG()
-	out := map[string][]string{}
-	fixedSuffixes := [...]string{".00", ".12", ".123", ".126", ".125", ".135", ".999", ".995"}
-	for i := range 256 {
-		out["plain"] = append(out["plain"], randDigits(r, 1+r.Intn(9)))
-		fixed := randDigits(r, 1+r.Intn(5)) + fixedSuffixes[i%len(fixedSuffixes)]
-		if i%16 >= 8 {
-			fixed = "-" + fixed
-		}
-		out["fixed2dp"] = append(out["fixed2dp"], fixed)
-		out["scientific"] = append(out["scientific"], randDigits(r, 1)+"."+randDigits(r, 6)+"E-"+strconv.Itoa(r.Intn(6)))
-	}
-	return out
-}
-
-var portfolioF4Inputs = f4FormatInputs()
 
 func TestF4FixedCorpusRoundingShapes(t *testing.T) {
 	inputs := f4FormatInputs()["fixed2dp"]
@@ -153,53 +65,6 @@ func TestF4FixedCorpusRoundingShapes(t *testing.T) {
 			}
 		}
 	}
-}
-
-// f5MapKeyInputs returns distinct numeric keys plus alternate same-value
-// cohorts. The permutation and fractional digits come from the fixed seed.
-type f5KeyInput struct {
-	base   string
-	cohort string
-}
-
-func f5MapKeyInputs() []f5KeyInput {
-	r := newPortfolioRNG()
-	out := make([]f5KeyInput, 0, 1024)
-	for _, index := range r.Perm(1024) {
-		base := strconv.Itoa(1000+index) + "." + randDigits(r, 2)
-		out = append(out, f5KeyInput{base: base, cohort: base + "0"})
-	}
-	return out
-}
-
-var portfolioF5Inputs = f5MapKeyInputs()
-
-// f6TightInputs returns operand pairs per F6 variant.
-func f6TightInputs() map[string][2]string { return f6TightInputsFrom(newPortfolioRNG()) }
-
-func f6TightInputsFrom(r *rand.Rand) map[string][2]string {
-	pair := func() [2]string {
-		return [2]string{randNonzeroDigits(r, 19), randNonzeroDigits(r, 19)}
-	}
-	return map[string][2]string{
-		"add19": pair(), "mul19": pair(), "mulsmall": {randNonzeroDigits(r, 19), strconv.Itoa(1 + r.Intn(9))},
-		"div2dp": pair(), "divby4": {randNonzeroDigits(r, 19), strconv.Itoa(4)}, "cmp19": pair(),
-	}
-}
-
-var portfolioF6Inputs = f6TightInputs()
-
-// f7JSONValues returns the F7 JSON corpus per variant: valid JSON number
-// tokens (no leading integer zeros) with two fractional digits, bare or quoted.
-func f7JSONValues() map[string][]string {
-	r := newPortfolioRNG()
-	out := map[string][]string{}
-	for range 256 {
-		v := strconv.Itoa(r.Intn(1_000_000)) + "." + randDigits(r, 2)
-		out["plain"] = append(out["plain"], v)
-		out["quoted"] = append(out["quoted"], `"`+v+`"`)
-	}
-	return out
 }
 
 // TestPortfolioInputs checks the portfolio's own machinery: inputs are
@@ -234,10 +99,10 @@ func TestPortfolioInputs(t *testing.T) {
 		}
 		seenF5 := make(map[string]bool, len(portfolioF5Inputs))
 		for _, pair := range portfolioF5Inputs {
-			if len(pair.base) != 7 || pair.base[4] != '.' || pair.base[0] == '0' || seenF5[pair.base] || pair.cohort != pair.base+"0" {
+			if len(pair.Base) != 7 || pair.Base[4] != '.' || pair.Base[0] == '0' || seenF5[pair.Base] || pair.Cohort != pair.Base+"0" {
 				t.Fatalf("F5 duplicate or broken cohort pair: %+v", pair)
 			}
-			seenF5[pair.base] = true
+			seenF5[pair.Base] = true
 		}
 		a, b := f2AggregateInputs(), f2AggregateInputs()
 		if len(a) != 1000 || len(portfolioF2Inputs) != 1000 || !reflect.DeepEqual(a, portfolioF2Inputs) {
@@ -312,13 +177,17 @@ func benchmarkFunctions(t *testing.T) map[string]*ast.FuncDecl {
 	return out
 }
 
-// TestPortfolioFamiliesAreF1ToF8 checks that the family table is exactly
-// F1–F8 and that no benchmark runs in parallel.
-func TestPortfolioFamiliesAreF1ToF8(t *testing.T) {
+// TestPortfolioFamiliesAreF1ToF12 checks that the family table is F1–F12
+// and that no benchmark runs in parallel.
+func TestPortfolioFamiliesAreF1ToF12(t *testing.T) {
+	familyPattern := regexp.MustCompile(`^F([1-9]|1[0-2])[A-Za-z]+$`)
 	for family := range portfolioFamilyVariants {
-		if !regexp.MustCompile(`^F[1-8][A-Za-z]+$`).MatchString(family) {
-			t.Errorf("family %q is outside F1–F8", family)
+		if !familyPattern.MatchString(family) {
+			t.Errorf("family %q is outside F1–F12", family)
 		}
+	}
+	if len(portfolioFamilyVariants) != 12 {
+		t.Errorf("portfolioFamilyVariants has %d families, want 12 (F1–F12)", len(portfolioFamilyVariants))
 	}
 	for name, fn := range benchmarkFunctions(t) {
 		ast.Inspect(fn, func(n ast.Node) bool {

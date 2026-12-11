@@ -4,11 +4,12 @@ package decimal
 
 import (
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/internal/simd"
 )
 
 // digitSpanBytewise is the one-byte-at-a-time oracle for digitSpan.
@@ -25,6 +26,7 @@ func digitSpanBytewise(s string) int {
 // length through two full SWAR words plus a tail, checking both the span and
 // the whole-string predicate.
 func TestDigitPredicate(t *testing.T) {
+	t.Parallel()
 	t.Logf("runtime=%s %s/%s", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	for n := 0; n <= 129; n++ {
 		data := []byte(strings.Repeat("9", n))
@@ -54,6 +56,7 @@ func TestDigitPredicate(t *testing.T) {
 // TestZeroSpan checks the SWAR zero run against every byte at every
 // position through two words plus a tail.
 func TestZeroSpan(t *testing.T) {
+	t.Parallel()
 	for n := 0; n <= 40; n++ {
 		data := []byte(strings.Repeat("0", n))
 		if got := zeroSpan(string(data)); got != n {
@@ -76,6 +79,7 @@ func TestZeroSpan(t *testing.T) {
 }
 
 func TestRandomDigits(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260922, 1))
 	for i := range 10000 {
 		n := rng.IntN(4097)
@@ -93,17 +97,12 @@ func TestRandomDigits(t *testing.T) {
 	}
 }
 
-// TestDigitSpanBytesMatchesScalarTwin checks the portable SIMD digit
-// kernel against its scalar twin: seeded []byte
-// inputs, the only carrier digitSpan dispatches to vectorDigitSpanBytes,
-// run through the dispatched kernel and must equal both the SWAR scalar
-// twin and the bytewise oracle, with one byte planted at a random position
-// in three of every four inputs; the planted bytes cycle through all 256
-// values, and the test asserts each was planted at least once. In the simd
-// profile on a non-emulated target at least 1000 inputs reach the vector
-// kernel; the scalar profile runs the same differential through the SWAR
-// twin.
+// TestDigitSpanBytesMatchesScalarTwin checks the dispatched internal/simd digit
+// kernel against its SWAR scalar twin and bytewise oracle across seeded []byte
+// and string inputs, with one byte planted at a random position in three of
+// every four inputs cycling through all 256 byte values.
 func TestDigitSpanBytesMatchesScalarTwin(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20260929, 3))
 	vector := 0
 	var seen [256]bool
@@ -120,11 +119,12 @@ func TestDigitSpanBytesMatchesScalarTwin(t *testing.T) {
 			data[rng.IntN(n)] = b
 			seen[b] = true
 		}
-		want := digitSpanBytewise(string(data))
-		if got, swar := digitSpan(data), swarDigitSpan(data); got != want || swar != want {
-			t.Fatalf("case=%d length=%d dispatched=%d swar=%d want=%d", i, n, got, swar, want)
+		s := string(data)
+		want := digitSpanBytewise(s)
+		if gotB, gotS, swar := digitSpan(data), digitSpan(s), swarDigitSpan(data); gotB != want || gotS != want || swar != want {
+			t.Fatalf("case=%d length=%d bytes=%d string=%d swar=%d want=%d", i, n, gotB, gotS, swar, want)
 		}
-		if n >= vectorSpanMin {
+		if n >= 16 {
 			vector++
 		}
 	}
@@ -137,10 +137,10 @@ func TestDigitSpanBytesMatchesScalarTwin(t *testing.T) {
 	if len(unseen) > 0 {
 		t.Fatalf("%d byte values never planted: %#x", len(unseen), unseen)
 	}
-	if vectorSpanMin < math.MaxInt && vector < 1000 {
-		t.Fatalf("only %d inputs reached the vector dispatch threshold %d", vector, vectorSpanMin)
+	if vector < 1000 {
+		t.Fatalf("only %d inputs reached the 16-byte SIMD threshold", vector)
 	}
-	t.Logf("vector-eligible inputs: %d (threshold %d)", vector, vectorSpanMin)
+	t.Logf("vector-eligible inputs: %d (active tier: %s)", vector, simd.ActiveTier())
 }
 
 func TestDigitAllocations(t *testing.T) {

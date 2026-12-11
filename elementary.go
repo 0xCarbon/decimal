@@ -2,612 +2,1187 @@
 
 package decimal
 
-import "math/bits"
+import (
+	"math"
+	"math/bits"
 
-// Certified enclosures of exp, ln and ln 10. Each helper takes its scratch from
-// the stage arena in stack order, writes its result into a caller buffer and
-// returns the scratch. Directions: up = true encloses from above (toward +∞).
-
-// evalStage is one working precision: L retained limbs for results and
-// buffers of size limbs each.
-type evalStage struct {
-	ar   evalArena
-	L    int
-	size int
-}
-
-func (st *evalStage) buf(ev *evaluator) []uint32 { return ev.take(&st.ar, st.size) }
-
-// scope returns a restore point for the stage's scratch.
-func (st *evalStage) scope() []uint32 { return st.ar.free }
-
-func (st *evalStage) restore(free []uint32) { st.ar.free = free }
-
-// evalOne writes the exact endpoint 1 into dst.
-func evalOne(dst []uint32) evalNum {
-	dst[0] = 1
-	return evalNum{m: dst[:1]}
-}
-
-// atanhInverse encloses atanh(1/q) = Σ 1/((2j+1)·q^(2j+1)) for q ≥ 3 at L
-// limbs. After the last added term P_N/(2N+1) the tail is at most
-// Σ_{i>N} P_i = P_N/(q²−1) ≤ P_N, which the upper bound adds. Every sum
-// stays in the limb below one, on one grid of unit u, and the loop stops
-// on the power P_N < u, so the last term is at most P_N/3 and the tail
-// below u/40: the last addition's upward unit already covers both. Without
-// the tail addend the bound is one unit tighter and still sound, so no
-// enclosure test can detect its omission.
-func (ev *evaluator) atanhInverse(st *evalStage, dst []uint32, q uint64, L int, up bool) evalNum {
-	mark := st.scope()
-	defer st.restore(mark)
-	var one [3]uint32
-	pb, tb, sb, nb := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}
-	}
-	p := ev.divSmall(pb, evalOne(one[:]), q, L, up)
-	sum := ev.round(sb, p, L, up)
-	for j := uint64(1); ev.ok(); j++ {
-		if !ev.charge(1) {
-			break
-		}
-		p = ev.divSmall(pb, p, q*q, L, up)
-		term := ev.divSmall(tb, p, 2*j+1, L, up)
-		sum = ev.add(nb, sum, term, L, up)
-		sb, nb = nb, sb
-		if p.top() <= sum.top()-int64(L) {
-			break
-		}
-	}
-	if up {
-		sum = ev.add(nb, sum, p, L, up)
-	}
-	return ev.round(dst, sum, L, up)
-}
-
-// ln10Fraction and ln2Fraction are the first 1008 fractional digits of
-// ln 10 and ln 2 as big-endian base-10⁹ limbs. They are constants, not a
-// cache: an enclosure truncates them and adds one unit of the last kept
-// limb (the omitted digits of an irrational constant are nonzero), and
-// TestLogConstantTables certifies them against the series below and the
-// independent oracle. Longer enclosures come from the series.
-var ln10Fraction = [evalConstantLimbs]uint32{
-	302585092, 994045684, 17991454, 684364207, 601101488, 628772976, 33327900, 967572609,
-	677352480, 235997205, 89598298, 341967784, 42286248, 633409525, 465082806, 756666287,
-	369098781, 689482907, 208325554, 680843799, 894826233, 198528393, 505308965, 377732628,
-	846163366, 222287698, 219886746, 543667474, 404243274, 365155048, 934314939, 391479619,
-	404400222, 105101714, 174800368, 808401264, 708068556, 774321622, 835522011, 480466371,
-	565912137, 345074785, 694768346, 361679210, 180644507, 64800027, 750268491, 674655058,
-	685693567, 342067058, 113642922, 455440575, 892572420, 824131469, 568901675, 894025677,
-	631135691, 929203337, 658714166, 23010570, 308963457, 207544037, 84746994, 16826928,
-	280848118, 428931484, 852494864, 487192780, 967627127, 577539702, 766860595, 249671667,
-	418348570, 442250719, 796500471, 495105049, 221477656, 763693866, 297697952, 211071826,
-	454973477, 266242570, 942932258, 279850258, 550978526, 538320760, 672631716, 430950599,
-	508780752, 371033310, 119785754, 733154142, 180842754, 386359177, 811705430, 982748238,
-	504564801, 909561029, 929182431, 823752535, 770975053, 956518769, 751037497, 88869218,
-	20518933, 950723853, 920514463, 419726528, 728696511, 86257149, 219884997, 874887377,
-}
-
-var ln2Fraction = [evalConstantLimbs]uint32{
-	693147180, 559945309, 417232121, 458176568, 75500134, 360255254, 120680009, 493393621,
-	969694715, 605863326, 996418687, 542001481, 20570685, 733685520, 235758130, 557032670,
-	751635075, 961930727, 570828371, 435190307, 38623891, 673471123, 350115364, 497955239,
-	120475172, 681574932, 65155524, 734139525, 882950453, 7095326, 366642654, 104239157,
-	814952043, 740430385, 500801944, 170641671, 518644712, 839968171, 784546957, 26271631,
-	64546150, 257207402, 481637773, 389638550, 695260668, 341137273, 873722928, 956493547,
-	25762652, 98859693, 201965058, 554764703, 306793654, 432547632, 744951250, 406069438,
-	147104689, 946506220, 167720424, 524529612, 687946546, 193165174, 681392672, 504103802,
-	546259656, 869144192, 871608293, 803172714, 367782654, 877566485, 85674077, 648451464,
-	439940461, 422603193, 96735402, 574446070, 308096085, 47486638, 523138181, 676751438,
-	667476647, 890881437, 141985494, 231519973, 548803751, 658612753, 529166100, 71053558,
-	249879414, 729509293, 113897155, 998205654, 392871700, 72180857, 610252368, 892132449,
-	713893203, 784393530, 887748259, 701715591, 70882368, 362758984, 258918535, 302436342,
-	143670611, 892367891, 923723146, 723217205, 340164925, 687274778, 234453534, 764811494,
-}
-
-const evalConstantLimbs = 112
-
-// piFraction is the first 1008 fractional digits of π, a constant
-// certified like the logarithm tables (TestLogConstantTables).
-var piFraction = [evalConstantLimbs]uint32{
-	141592653, 589793238, 462643383, 279502884, 197169399, 375105820, 974944592, 307816406,
-	286208998, 628034825, 342117067, 982148086, 513282306, 647093844, 609550582, 231725359,
-	408128481, 117450284, 102701938, 521105559, 644622948, 954930381, 964428810, 975665933,
-	446128475, 648233786, 783165271, 201909145, 648566923, 460348610, 454326648, 213393607,
-	260249141, 273724587, 6606315, 588174881, 520920962, 829254091, 715364367, 892590360,
-	11330530, 548820466, 521384146, 951941511, 609433057, 270365759, 591953092, 186117381,
-	932611793, 105118548, 74462379, 962749567, 351885752, 724891227, 938183011, 949129833,
-	673362440, 656643086, 21394946, 395224737, 190702179, 860943702, 770539217, 176293176,
-	752384674, 818467669, 405132000, 568127145, 263560827, 785771342, 757789609, 173637178,
-	721468440, 901224953, 430146549, 585371050, 792279689, 258923542, 19956112, 129021960,
-	864034418, 159813629, 774771309, 960518707, 211349999, 998372978, 49951059, 731732816,
-	96318595, 24459455, 346908302, 642522308, 253344685, 35261931, 188171010, 3137838,
-	752886587, 533208381, 420617177, 669147303, 598253490, 428755468, 731159562, 863882353,
-	787593751, 957781857, 780532171, 226806613, 1927876, 611195909, 216420198, 938095257,
-}
-
-// evalConstantKind selects a constant table.
-type evalConstantKind uint8
-
-const (
-	evalLn10 evalConstantKind = iota
-	evalLn2
-	evalPi
+	"github.com/0xCarbon/decimal/core/ball"
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
-// evalConstant encloses a tabled constant at L limbs.
-func (ev *evaluator) evalConstant(dst []uint32, kind evalConstantKind, L int, up bool) evalNum {
-	var whole uint32
-	switch kind {
-	case evalLn10:
-		whole = 2
-	case evalPi:
-		whole = 3
-	}
-	n := L
-	if whole != 0 {
-		n--
-	}
-	if !ev.charge(uint64(n) + 1) {
-		return evalNum{}
-	}
-	for i := range n {
-		switch kind {
-		case evalLn10:
-			dst[i] = ln10Fraction[n-1-i]
-		case evalLn2:
-			dst[i] = ln2Fraction[n-1-i]
-		default:
-			dst[i] = piFraction[n-1-i]
-		}
-	}
-	count := n
-	if whole != 0 {
-		dst[n] = whole
-		count++
-	}
-	return ev.settle(dst, count, -int64(n), false, true, L, up)
-}
+// Certified transcendental driver built on core/ball.
+//
+// Two execution tiers serve every adaptive function (Exp, Ln, Log10, Sin, Cos,
+// Tan, Asin, Acos, Atan, Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, and
+// PowDecimal's irrational path):
+//
+//   - Tier 1 (stack-only, 0 heap allocations): Ball128 for p <= 16 and Ball256
+//     for p <= 34 on inline operands. If the certified binary enclosure decides
+//     the p-digit GDA rounding directly (RoundToDecimalInline), the result is
+//     published inline without touching a Workspace.
+//   - Tier 2 (arbitrary precision): ball.Workspace with doubling precBits until
+//     BallRoundDecimal certifies the rounding prefix, handed once to
+//     roundContext. Repeated calls through Session reuse Session.ballWS.
+//
+// Analytic extreme-exponent shortcuts (IsTinyExp, IsTinyOdd, IsTinyEven,
+// IsHugeTanh, and overflow/underflow range filters) resolve extreme exponents
+// in O(1) without materializing exponent-sized working precision.
 
-// ln10 encloses ln 10 at L limbs: from the table, or as
-// 6·atanh(1/3) + 2·atanh(1/9) under the shared meter.
-func (ev *evaluator) ln10(st *evalStage, dst []uint32, L int, up bool) evalNum {
-	if L < evalConstantLimbs {
-		return ev.evalConstant(dst, evalLn10, L, up)
-	}
-	mark := st.scope()
-	defer st.restore(mark)
-	a3, a9, t3, t9, sum := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}
-	}
-	var six, two [3]uint32
-	x := ev.atanhInverse(st, a3, 3, L+1, up)
-	y := ev.atanhInverse(st, a9, 9, L+1, up)
-	x = ev.mul(t3, x, evalSmall(six[:], 6, false), L+1, up)
-	y = ev.mul(t9, y, evalSmall(two[:], 2, false), L+1, up)
-	return ev.round(dst, ev.add(sum, x, y, L+1, up), L, up)
-}
-
-// ln2 encloses ln 2 at L limbs: from the table, or as 2·atanh(1/3).
-func (ev *evaluator) ln2(st *evalStage, dst []uint32, L int, up bool) evalNum {
-	if L < evalConstantLimbs {
-		return ev.evalConstant(dst, evalLn2, L, up)
-	}
-	mark := st.scope()
-	defer st.restore(mark)
-	a, s := st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}
-	}
-	x := ev.atanhInverse(st, a, 3, L+1, up)
-	return ev.round(dst, ev.add(s, x, x, L+1, up), L, up)
-}
-
-// evalExpDepth is h: arguments are halved to at most 2^−h before the
-// Taylor sum, trading about 3.3L/h terms for h squarings.
-func evalExpDepth(L int) int64 {
-	h := int64(1)
-	for (h+1)*(h+1) <= int64(8*L) {
-		h++
-	}
-	return h
-}
-
-// expPositive encloses exp(a) for an exact a ≥ 0 at L limbs. With
-// u = a/2^s ≤ 2^−h ≤ 1/2, the Taylor tail after the last added term
-// t_N = u^N/N! is at most t_N·(u/(N+1))/(1−u/(N+2)) ≤ t_N, which the upper
-// bound adds; the sum is then squared s times in the same direction. The
-// loop stops on a term below one unit of the sum, which the tail can carry
-// the true value past (TestExpSeriesEnclosesTailCriticalArguments).
-func (ev *evaluator) expPositive(st *evalStage, dst []uint32, a evalNum, L int, up bool) evalNum {
-	if a.isZero() {
-		dst[0] = 1
-		return evalNum{m: dst[:1]}
-	}
-	h := evalExpDepth(L)
-	// a < 10^(adj+1) < 2^(10(adj+1)/3), so s halvings give u < 2^−h.
-	adj := a.adjusted()
-	var s int64
-	if adj >= -1 {
-		s = h + (10*(adj+1)+2)/3
-	} else {
-		s = max(0, h-3*(-adj-1))
-	}
-	// The s squarings amplify the relative error by 2^s, almost one limb per
-	// 30 squarings. Rounding that to the nearest limb leaves at most 2^15
-	// uncovered, which the stage's spare digits absorb; truncating would
-	// leave up to 2^29 and force a second stage at precisions of several
-	// hundred digits.
-	W := L + int((s+14)/30)
-	mark := st.scope()
-	defer st.restore(mark)
-	ub, sb, nb, tb, pb := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	if !ev.ok() || !ev.charge(uint64(s)) {
-		return evalNum{}
-	}
-	u := ev.round(ub, a, W, up)
-	for left := s; left > 0 && ev.ok(); left -= 30 {
-		u = ev.divSmall(ub, u, 1<<min(left, 30), W, up)
-	}
-	var one [3]uint32
-	sum := ev.add(sb, evalOne(one[:]), u, W, up)
-	term := ev.round(tb, u, W, up)
-	for j := uint64(2); ev.ok(); j++ {
-		if !ev.charge(1) {
-			break
-		}
-		term = ev.divSmall(tb, ev.mul(pb, term, u, W, up), j, W, up)
-		sum = ev.add(nb, sum, term, W, up)
-		sb, nb = nb, sb
-		if term.isZero() || term.top() <= sum.top()-int64(W) {
-			break
-		}
-	}
-	if up {
-		sum = ev.add(nb, sum, term, W, up)
-		sb, nb = nb, sb
-	}
-	for range s {
-		if !ev.charge(1) {
-			break
-		}
-		sum = ev.mul(pb, sum, sum, W, up)
-		sum = ev.round(sb, sum, W, up)
-	}
-	return ev.round(dst, sum, L, up)
-}
-
-// expDirected encloses exp(a) for an exact signed a: exp(−b) = 1/exp(b)
-// with the opposite inner direction.
-func (ev *evaluator) expDirected(st *evalStage, dst []uint32, a evalNum, L int, up bool) evalNum {
-	if !a.neg {
-		return ev.expPositive(st, dst, a, L, up)
-	}
-	mark := st.scope()
-	defer st.restore(mark)
-	eb, sb := st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}
-	}
-	e := ev.expPositive(st, eb, a.negate(), L+1, !up)
-	var one [3]uint32
-	return ev.div(dst, sb, evalOne(one[:]), e, L, up)
-}
-
-// evalRange reports a value certainly outside every representable
-// magnitude, before any reduction proportional to its exponent.
-type evalRange uint8
+// ballRange reports a certified out-of-range or retry outcome from a Tier-2
+// kernel evaluation.
+type ballRange uint8
 
 const (
-	evalInRange evalRange = iota
-	evalHuge              // exp(z) > 10^(4·10^10)
-	evalTiny              // exp(z) < 10^(−4·10^10)
-	evalWide              // the enclosure is too wide to reduce; refine
+	ballRangeOK           ballRange = iota
+	ballRangeHuge                   // |v| >> 10^(MaxInt32 + MaxUint32)
+	ballRangeTiny                   // 0 < |v| << 10^(MinInt32 - MaxUint32)
+	ballRangeWide                   // enclosure too wide; double precBits and retry
+	ballRangeNearOneAbove           // |v| in (1, 1 + 10^(-p-4))
+	ballRangeNearOneBelow           // |v| in (1 - 10^(-p-4), 1)
 )
 
-// evalRangeDigits is the adjusted exponent at which |z| ≥ 10^11 puts
-// exp(z) beyond 10^±(4·10^10): no p-digit result of a uint32 precision has
-// a stored or guarded exponent there.
-const evalRangeDigits = 11
+// expRangeDigits is the adjusted exponent at which |z| >= 10^11 puts exp(z)
+// strictly outside 10^±(4*10^10), far beyond any representable int32 exponent.
+const expRangeDigits = 11
 
-// expEnclose encloses exp(z) for z in [zlo, zhi] at L limbs: z = k·ln10+r
-// with an integer k chosen from zlo, exp(z) = 10^k·exp(r).
-func (ev *evaluator) expEnclose(st *evalStage, lo, hi []uint32, zlo, zhi evalNum, L int) (evalNum, evalNum, evalRange) {
-	switch {
-	case !zlo.isZero() && !zlo.neg && zlo.adjusted() >= evalRangeDigits:
-		return evalNum{}, evalNum{}, evalHuge
-	case !zhi.isZero() && zhi.neg && zhi.adjusted() >= evalRangeDigits:
-		return evalNum{}, evalNum{}, evalTiny
-	case !zlo.isZero() && zlo.adjusted() >= evalRangeDigits, !zhi.isZero() && zhi.adjusted() >= evalRangeDigits:
-		return evalNum{}, evalNum{}, evalWide
+// decimalAdjusted returns floor(log10(|x|)) for a nonzero Decimal in O(1).
+func decimalAdjusted(x Decimal) int64 {
+	if x.slow == nil {
+		return int64(x.exponent()) + int64(inlineDigits(x.words)) - 1
 	}
-	mark := st.scope()
-	defer st.restore(mark)
-	rl, rh, cl, ch, kl, kh := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	el, eh := st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}, evalNum{}, evalInRange
-	}
-	k := evalNearestLn10(zlo)
-	rlo, rhi := zlo, zhi
-	if k != 0 {
-		var kb [3]uint32
-		K := evalSmall(kb[:], uint64(max(k, -k)), k < 0)
-		// |k| < 5·10^10 spans at most two limbs of the absolute error.
-		Lc := L + len(K.m)
-		c0 := ev.ln10(st, cl, Lc, false)
-		c1 := ev.ln10(st, ch, Lc, true)
-		// k·ln10 ∈ [K·c0, K·c1] for k > 0 and [K·c1, K·c0] for k < 0.
-		klo, khi := ev.mul(kl, K, c0, Lc+3, false), ev.mul(kh, K, c1, Lc+3, true)
-		if k < 0 {
-			klo, khi = ev.mul(kl, K, c1, Lc+3, false), ev.mul(kh, K, c0, Lc+3, true)
-		}
-		rlo = ev.add(rl, zlo, khi.negate(), L+1, false)
-		rhi = ev.add(rh, zhi, klo.negate(), L+1, true)
-	}
-	elo := ev.expDirected(st, el, rlo, L, false)
-	ehi := ev.expDirected(st, eh, rhi, L, true)
-	return ev.scale(lo, elo, k), ev.scale(hi, ehi, k), evalInRange
+	return int64(x.exponent()) + int64(limbsDigits(x.slowLimbs())) - 1
 }
 
-// evalNearestLn10 is an integer near z/ln 10 for |z| < 10^11, from z's
-// micro units in exact integer arithmetic; any nearby integer is correct,
-// since the enclosure of z − k·ln 10 is certified independently.
-func evalNearestLn10(z evalNum) int64 {
-	if z.isZero() || z.adjusted() < 0 {
-		return 0
+// decimalToBall converts a Decimal into a certified Tier-2 ball.Ball at
+// precBits bits inside ws.
+func decimalToBall(ws *ball.Workspace, x Decimal, precBits int) ball.Ball {
+	return decimalToBallShifted(ws, x, 0, precBits)
+}
+
+// decimalToBallShifted converts x * 10^shiftExp10 into a certified Tier-2
+// ball.Ball at precBits bits inside ws.
+func decimalToBallShifted(ws *ball.Workspace, x Decimal, shiftExp10 int64, precBits int) ball.Ball {
+	if x.isZero() {
+		return ball.Ball{}
 	}
-	var whole, frac uint64
-	for i := z.top() - 1; i >= max(z.e, -1); i-- {
-		limb := uint64(z.m[i-z.e])
-		switch {
-		case i >= 0:
-			for range i {
-				limb *= decimalLimbBase
+	exp10 := int64(x.exponent()) + shiftExp10
+	if x.slow != nil {
+		return ball.DecimalToBall(ws, x.slowLimbs(), exp10, x.negative(), precBits)
+	}
+	// Inline uint128 coefficient: convert to up to 3 base-10^18 limbs on stack.
+	var c18 [3]uint64
+	n := inlineToLimbs18(c18[:], x.words)
+	return ball.DecimalToBall(ws, c18[:n], exp10, x.negative(), precBits)
+}
+
+// inlineToLimbs18 writes a nonzero uint128 into little-endian base-10^18 limbs
+// in dst (len >= 3) and returns the trimmed limb count.
+func inlineToLimbs18(dst []uint64, w uint128) int {
+	if w.hi == 0 {
+		if w.lo < decimalLimbBase {
+			dst[0] = w.lo
+			return 1
+		}
+		q, r := divPow10Word(w.lo, decimalLimbDigits)
+		dst[0] = r
+		dst[1] = q
+		return 2
+	}
+	q, r0 := divPow10Wide(w, decimalLimbDigits)
+	dst[0] = r0
+	if q.hi == 0 && q.lo < decimalLimbBase {
+		dst[1] = q.lo
+		return 2
+	}
+	q2, r1 := divPow10Wide(q, decimalLimbDigits)
+	dst[1] = r1
+	dst[2] = q2.lo
+	return 3
+}
+
+// ballFinishInline finalizes a certified Tier-1 RoundToDecimalInline outcome
+// (always inexact; exact cases return before entering Tier-1). It returns
+// ok=false when the result is guarded subnormal (which escalates to Tier-2 for
+// exact Etiny rounding).
+func ballFinishInline(lo, hi uint64, exp10 int32, neg bool, dir int8, tierWork uint64, ctx Context, op string) (Decimal, Conditions, error, bool) {
+	p := ctx.precision
+	if ctx.budget != nil {
+		b := *ctx.budget
+		if b.MaxDigits != 0 && uint64(p) > b.MaxDigits {
+			return Decimal{}, 0, budgetError(op, AxisDigits, b.MaxDigits), true
+		}
+		if b.MaxWork != 0 {
+			m := newEvaluationMeter(b)
+			if s := m.phase(tierWork, 0); s.code != 0 {
+				return Decimal{}, 0, evaluationFailure(op, s), true
 			}
-			whole += limb
-		default:
-			frac = limb
 		}
 	}
-	micro := whole*1_000_000 + frac/1000
-	// k = round(micro·1000/2302585093), with ln 10 ≈ 2.302585093.
-	hi, lo := bits.Mul64(micro, 1000)
-	lo, carry := bits.Add64(lo, 1_151_292_546, 0)
-	k, _ := bits.Div64(hi+carry, lo, 2_302_585_093)
-	if z.neg {
-		return -int64(k)
+	if ctx.guarded() {
+		adj := int64(exp10) + int64(p) - 1
+		if adj > int64(ctx.emax) {
+			res, cond, err := ballFinishOverflowInline(neg, ctx, op)
+			return res, cond, err, true
+		}
+		if adj < int64(ctx.emin) {
+			// Subnormal rounding uses Etiny quantum; escalate to Tier-2.
+			return Decimal{}, 0, nil, false
+		}
 	}
-	return int64(k)
+	events := Inexact | Rounded
+	if dir > 0 {
+		events |= Increased
+	} else {
+		events |= Decreased
+	}
+	res := inlineDecimal(uint128{lo: lo, hi: hi}, exp10, neg)
+	if ctx.traps == 0 {
+		return res, events, nil, true
+	}
+	r, c, err := contextOutcome(res, events, ctx.traps, op)
+	return r, c, err, true
 }
 
-// atanhDirected encloses atanh(z) for an exact |z| ≤ 0.52 at L limbs: the
-// series at one guard limb, rounded once.
-func (ev *evaluator) atanhDirected(st *evalStage, dst []uint32, z evalNum, L int, up bool) evalNum {
-	if z.isZero() {
-		return evalNum{}
+// ballFinishOverflowInline publishes a guarded overflow for p <= 38 without
+// heap allocations.
+func ballFinishOverflowInline(neg bool, ctx Context, op string) (Decimal, Conditions, error) {
+	p := ctx.precision
+	var nines uint128
+	if p <= 19 {
+		nines = uint128{lo: pow10Words[p] - 1}
+	} else {
+		lo, brw := bits.Sub64(pow10Wide[p].lo, 1, 0)
+		nines = uint128{lo: lo, hi: pow10Wide[p].hi - brw}
 	}
-	if z.neg {
-		return ev.atanhDirected(st, dst, z.negate(), L, !up).negate()
+	exp := ctx.emax - int32(p) + 1
+	res := inlineDecimal(nines, exp, neg)
+	events := Overflow | Inexact | Rounded | roundingDirection(false, neg)
+	if ctx.traps == 0 {
+		return res, events, nil
 	}
-	mark := st.scope()
-	defer st.restore(mark)
-	return ev.round(dst, ev.atanhSeries(st, z, L+1, up), L, up)
+	return contextOutcome(res, events, ctx.traps, op)
 }
 
-// atanhSeries encloses atanh(z) for an exact 0 < z ≤ 0.52 at W limbs in
-// the stage's scratch, which the caller scopes. After the last added term
-// z^(2N+1)/(2N+1) the tail is at most that term·z²/(1−z²), below the term
-// itself, which the upper bound adds: the loop stops on a term below one
-// unit of the sum, not on the power, so that term can lie just below the
-// unit and the tail can carry the true value past it
-// (TestAtanhSeriesEnclosesTailCriticalArguments).
-func (ev *evaluator) atanhSeries(st *evalStage, z evalNum, W int, up bool) evalNum {
-	zb, pb, qb, tb, sb, nb := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}
+// ballFinishOverflow publishes a guarded overflow for any precision under meter.
+func ballFinishOverflow(meter *evaluationMeter, neg bool, ctx Context, op string) (Decimal, Conditions, error) {
+	p := uint64(ctx.precision)
+	if p <= 38 {
+		if s := meter.resultDigits(p); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		if s := meter.phase(p, 0); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		return ballFinishOverflowInline(neg, ctx, op)
 	}
-	z2 := ev.mul(zb, z, z, W, up)
-	p := ev.round(pb, z, W, up)
-	sum := ev.round(sb, z, W, up)
-	var term evalNum
-	for j := uint64(1); ev.ok(); j++ {
-		if !ev.charge(1) {
+	if s := meter.resultDigits(p); s.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+	n18 := int((p + decimalLimbDigits - 1) / decimalLimbDigits)
+	var tally tariff.Tally
+	heap := publishBytes(&tally, p, uint64(n18))
+	if tally.Overflow {
+		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	if heap != 0 && meter.budget.MaxAllocBytes != 0 {
+		next, carry := bits.Add64(meter.allocBytes, heap, 0)
+		if carry != 0 || next > meter.budget.MaxAllocBytes {
+			return Decimal{}, 0, evaluationFailure(op, meter.allocRefusal())
+		}
+		meter.allocBytes = next
+	}
+	if s := meter.phase(p, heap); s.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+	if s := meter.physical(uint64(n18)*8 + slowHolderBytes); s.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+	out := make([]uint64, n18)
+	for i := range n18 - 1 {
+		out[i] = decimalLimbBase - 1
+	}
+	topDigs := int(1 + (p-1)%decimalLimbDigits)
+	out[n18-1] = pow10Words[topDigs] - 1
+	exp := int64(ctx.emax) - int64(p) + 1
+	if exp < math.MinInt32 || exp > math.MaxInt32 {
+		return Decimal{}, 0, newError(op, ErrExponentRange)
+	}
+	res := publishOwned(out, int32(exp), neg)
+	events := Overflow | Inexact | Rounded | roundingDirection(false, neg)
+	return contextOutcome(res, events, ctx.traps, op)
+}
+
+// ballFinishTinyUnderflow publishes a guarded value strictly in (0, 0.5 * 10^Etiny)
+// (with sign neg): rounds to 0E(Etiny) or ±1E(Etiny) with Subnormal|Underflow.
+func ballFinishTinyUnderflow(meter *evaluationMeter, neg bool, ctx Context, op string) (Decimal, Conditions, error) {
+	if s := meter.phase(4, 0); s.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+	etiny := int64(ctx.emin) - (int64(ctx.precision) - 1)
+	var buf [1]uint64
+	out, verdict := roundContext(buf[:0], divBelow, etiny, etiny, etiny, neg, &ctx)
+	return ballPublishVerdict(meter, out, verdict, neg, ctx, op)
+}
+
+// ballFinishExactZero publishes exact 0E0 under budget.
+func ballFinishExactZero(budget Budget, op string) (Decimal, Conditions, error) {
+	if budget.MaxWork != 0 || budget.MaxDigits != 0 {
+		m := newEvaluationMeter(budget)
+		if s := m.resultDigits(1); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		if s := m.phase(1, 0); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+	}
+	return zeroDecimal(0), 0, nil
+}
+
+// ballFinishExactOne publishes exact 1E0 under ctx (honoring precision 0,
+// guards, traps, and budget).
+func ballFinishExactOne(ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
+	if ctx.precision == 0 && budget.MaxWork == 0 && budget.MaxDigits == 0 {
+		return One(), 0, nil
+	}
+	m := newEvaluationMeter(budget)
+	if ctx.precision == 0 {
+		if s := m.resultDigits(1); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		if s := m.phase(1, 0); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		return One(), 0, nil
+	}
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
+	}
+	r := [2]uint64{1, 0}
+	out, verdict := roundContext(r[:1], divExactClass, 0, etiny, 0, false, &ctx)
+	return ballPublishVerdict(&m, out, verdict, false, ctx, op)
+}
+
+// ballFinishExactInt64 publishes exact integer k at exponent 0 under ctx.
+func ballFinishExactInt64(k int64, ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
+	neg := k < 0
+	var mag uint64
+	if neg {
+		mag = uint64(-k)
+	} else {
+		mag = uint64(k)
+	}
+	m := newEvaluationMeter(budget)
+	var r [3]uint64
+	n := inlineToLimbs18(r[:], uint128{lo: mag})
+	if ctx.precision == 0 {
+		res, err := ballPublish18(&m, r[:n], 0, neg, op)
+		return res, 0, err
+	}
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
+	}
+	r[n] = 0
+	out, verdict := roundContext(r[:n], divExactClass, 0, etiny, 0, neg, &ctx)
+	return ballPublishVerdict(&m, out, verdict, neg, ctx, op)
+}
+
+// ballFinishNearOne settles a value strictly in (1, 1 + 10^(-p-4)) (above=true)
+// or (1 - 10^(-p-4), 1) (above=false), with sign neg, through roundContext.
+func ballFinishNearOne(above, neg bool, ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
+	m := newEvaluationMeter(budget)
+	p := uint64(ctx.precision)
+	if s := m.resultDigits(p); s.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+	n18 := int((p + decimalLimbDigits - 1) / decimalLimbDigits)
+	var stack [divStackLimbs]uint64
+	var buf []uint64
+	if n18+1 <= len(stack) {
+		buf = stack[:n18+1]
+		if s := m.phase(p+4, 0); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+	} else {
+		ticket, s := m.admitObject(uint64(n18+1) * 8)
+		if s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		defer m.release(ticket)
+		buf = make([]uint64, n18+1)
+	}
+
+	var tPrime int64
+	var class divHalf
+	if above {
+		// 1 + eps: prefix is 10^(p-1) at exponent -(p-1), class = HalfBelow.
+		clear(buf)
+		pos := p - 1
+		buf[pos/decimalLimbDigits] = pow10Words[pos%decimalLimbDigits]
+		tPrime = -int64(p - 1)
+		class = divBelow
+	} else {
+		// 1 - eps: prefix is 10^p - 1 (p nines) at exponent -p, class = HalfAbove.
+		for i := range n18 - 1 {
+			buf[i] = decimalLimbBase - 1
+		}
+		topDigs := int(1 + (p-1)%decimalLimbDigits)
+		buf[n18-1] = pow10Words[topDigs] - 1
+		buf[n18] = 0
+		tPrime = -int64(p)
+		class = divAbove
+	}
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - int64(p-1)
+	}
+	out, verdict := roundContext(buf[:n18], class, tPrime, etiny, tPrime, neg, &ctx)
+	return ballPublishVerdict(&m, out, verdict, neg, ctx, op)
+}
+
+// canUseTinyOddShortcut reports whether x satisfies both IsTinyOdd and the
+// digit-separation condition ensuring |f(x) - x| < 2*|x|^3 cannot cross any
+// grid or half-grid point that |x| does not already sit on.
+func canUseTinyOddShortcut(x Decimal, adj int64, precision uint32) bool {
+	if !ball.IsTinyOdd(adj, precision) {
+		return false
+	}
+	return int64(x.exponent()) >= 3*adj+5
+}
+
+// ballFinishTinyOdd settles an odd function f(x) = x ± eps where
+// |f(x) - x| < 2*|x|^3 << 10^(min(x.exponent(), adj - p + 1) - 1), with
+// |f(x)| > |x| when above=true and |f(x)| < |x| when above=false.
+func ballFinishTinyOdd(x Decimal, above bool, ctx Context, budget Budget, op string) (Decimal, Conditions, error) {
+	m := newEvaluationMeter(budget)
+	p := uint64(ctx.precision)
+	neg := x.negative()
+	adj := decimalAdjusted(x)
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - int64(p-1)
+		if adj < etiny-1 {
+			return ballFinishTinyUnderflow(&m, neg, ctx, op)
+		}
+	}
+	t := adj - int64(p) + 1
+	if ctx.guarded() && t < etiny {
+		t = etiny
+	}
+	// Load |x|'s base-10^18 limbs into a mutable buffer with room for p digits + carry.
+	var srcLen int
+	if x.slow == nil {
+		srcLen = 3
+	} else {
+		srcLen = len(x.slowLimbs())
+	}
+	n18 := max(srcLen, int((p+decimalLimbDigits-1)/decimalLimbDigits))
+	var stack [divStackLimbs]uint64
+	var buf []uint64
+	if n18+2 <= len(stack) {
+		buf = stack[:n18+2]
+		if s := m.phase(uint64(n18)+8, 0); s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+	} else {
+		ticket, s := m.admitObject(uint64(n18+2) * 8)
+		if s.code != 0 {
+			return Decimal{}, 0, evaluationFailure(op, s)
+		}
+		defer m.release(ticket)
+		buf = make([]uint64, n18+2)
+	}
+
+	var cur []uint64
+	if x.slow == nil {
+		n := inlineToLimbs18(buf, x.words)
+		cur = buf[:n]
+	} else {
+		ls := x.slowLimbs()
+		copy(buf, ls)
+		cur = buf[:len(ls)]
+	}
+
+	e := int64(x.exponent())
+	var q []uint64
+	var fracClass divHalf
+	var tPrime int64
+	if e >= t {
+		// Exact integer multiple of 10^t: shift left by (e - t) digits.
+		shift := uint64(e - t)
+		q = shiftLeftLimbs18(buf, cur, shift)
+		fracClass = divExactClass
+		tPrime = t
+	} else {
+		// Drop (t - e) digits from cur.
+		drop := uint64(t - e)
+		q, fracClass = dropDigits(cur, divExactClass, drop)
+		tPrime = t
+	}
+
+	// Perturb (q, fracClass) by infinitesimal +eps (above) or -eps (!above).
+	var class divHalf
+	if above {
+		switch fracClass {
+		case divExactClass, divBelow:
+			class = divBelow
+		default: // divHalfClass, divAbove
+			class = divAbove
+		}
+	} else {
+		switch fracClass {
+		case divExactClass:
+			// |x| == q * 10^tPrime exactly, so |x| - eps lies just below q * 10^tPrime.
+			if limbsIsPow10(q, p-1) && (!ctx.guarded() || tPrime > etiny) {
+				// Exact power of 10: drops one decade to (10^p - 1) * 10^(tPrime - 1).
+				nP := int((p + decimalLimbDigits - 1) / decimalLimbDigits)
+				for i := range nP - 1 {
+					buf[i] = decimalLimbBase - 1
+				}
+				topDigs := int(1 + (p-1)%decimalLimbDigits)
+				buf[nP-1] = pow10Words[topDigs] - 1
+				buf[nP] = 0
+				q = buf[:nP]
+				tPrime--
+			} else {
+				q = decrementLimbs18(q)
+			}
+			class = divAbove
+		case divBelow, divHalfClass:
+			class = divBelow
+		default: // divAbove
+			class = divAbove
+		}
+	}
+	if len(q) < cap(q) {
+		q[:len(q)+1][len(q)] = 0
+	}
+	out, verdict := roundContext(q, class, tPrime, etiny, tPrime, neg, &ctx)
+	return ballPublishVerdict(&m, out, verdict, neg, ctx, op)
+}
+
+// shiftLeftLimbs18 multiplies cur (stored in dst[:len(cur)]) by 10^shift in
+// place and returns the trimmed result slice. dst must have room for the
+// shifted result plus a spare zero carry limb.
+func shiftLeftLimbs18(dst, cur []uint64, shift uint64) []uint64 {
+	if shift == 0 || len(cur) == 0 {
+		dst[len(cur)] = 0
+		return cur
+	}
+	whole := int(shift / decimalLimbDigits)
+	part := int(shift % decimalLimbDigits)
+	n := len(cur)
+	if part == 0 {
+		for i := n - 1; i >= 0; i-- {
+			dst[i+whole] = cur[i]
+		}
+		for i := range whole {
+			dst[i] = 0
+		}
+		dst[n+whole] = 0
+		return trimLimbs(dst[:n+whole])
+	}
+	mul := pow10Words[part]
+	div := pow10Words[decimalLimbDigits-part]
+	top := cur[n-1] / div
+	for i := n - 1; i >= 1; i-- {
+		dst[i+whole] = (cur[i]%div)*mul + cur[i-1]/div
+	}
+	dst[whole] = (cur[0] % div) * mul
+	for i := range whole {
+		dst[i] = 0
+	}
+	outLen := n + whole
+	if top != 0 {
+		dst[outLen] = top
+		outLen++
+	}
+	dst[outLen] = 0
+	return trimLimbs(dst[:outLen])
+}
+
+// limbsIsPow10 reports whether base-10^18 limbs q equal 10^k exactly.
+func limbsIsPow10(q []uint64, k uint64) bool {
+	q = trimLimbs(q)
+	if len(q) == 0 {
+		return false
+	}
+	whole := int(k / decimalLimbDigits)
+	part := int(k % decimalLimbDigits)
+	if len(q) != whole+1 || q[whole] != pow10Words[part] {
+		return false
+	}
+	for i := range whole {
+		if q[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// decrementLimbs18 decrements positive base-10^18 limbs q by 1 in place.
+func decrementLimbs18(q []uint64) []uint64 {
+	for i := range q {
+		if q[i] > 0 {
+			q[i]--
 			break
 		}
-		p = ev.round(pb, ev.mul(qb, p, z2, W, up), W, up)
-		term = ev.divSmall(tb, p, 2*j+1, W, up)
-		sum = ev.add(nb, sum, term, W, up)
-		sb, nb = nb, sb
-		if term.isZero() || term.top() <= sum.top()-int64(W) {
-			break
-		}
+		q[i] = decimalLimbBase - 1
 	}
-	if up {
-		sum = ev.add(nb, sum, term, W, up)
-	}
-	return sum
+	return trimLimbs(q)
 }
 
-// lnInput is the scale-free logarithm reduction of x = C·10^e10 > 0:
-// x = t·2^j·10^k with t·2^j = C·10^tExp in [1/√10, √10), j ∈ {−1, 0, 1}
-// placing t in [0.632, 1.582), and the number of zero limbs that t − 1 has
-// below its point, so its significant limbs load exactly without expanding
-// any exponent gap.
-type lnInput struct {
-	v      coefficientView
-	digits uint64
-	tExp   int64
-	k      int64
-	j      int64
-	zeros  int // leading zero limbs of |t − 1|
-	unit   bool
+// compareMagOne compares |x| with 1, charging any multi-limb scan to meter.
+func compareMagOne(x Decimal, meter *evaluationMeter) (int, evaluationStatus) {
+	if x.isZero() {
+		return -1, evaluationStatus{}
+	}
+	if x.slow == nil {
+		d := inlineDigits(x.words)
+		adj := int64(x.exponent()) + int64(d) - 1
+		if adj < 0 {
+			return -1, evaluationStatus{}
+		}
+		if adj > 0 {
+			return 1, evaluationStatus{}
+		}
+		if meter.budget.MaxWork != 0 {
+			if s := meter.phase(d, 0); s.code != 0 {
+				return 0, s
+			}
+		}
+		if x.words == pow10Wide[d-1] {
+			return 0, evaluationStatus{}
+		}
+		return 1, evaluationStatus{}
+	}
+	ls := x.slowLimbs()
+	d := limbsDigits(ls)
+	adj := int64(x.exponent()) + int64(d) - 1
+	if adj < 0 {
+		return -1, evaluationStatus{}
+	}
+	if adj > 0 {
+		return 1, evaluationStatus{}
+	}
+	if s := meter.phase(d, 0); s.code != 0 {
+		return 0, s
+	}
+	if limbsIsPow10(ls, d-1) {
+		return 0, evaluationStatus{}
+	}
+	return 1, evaluationStatus{}
 }
 
-// newLnInput reduces x = C·10^e10 > 0, charging its digit scan.
-func (ev *evaluator) newLnInput(v coefficientView, digits uint64, e10 int64) lnInput {
-	in := lnInput{v: v, digits: digits, k: e10 + int64(digits) - 1, tExp: -int64(digits) + 1}
-	lead := evalLead9(&in.v, digits)
-	below := lead >= 316_227_767 // t ≥ √10: use t/10 in [0.316, 1)
-	if below {
-		in.k++
-		in.tExp--
-	}
-	switch {
-	case !below && lead > 141_421_356:
-		in.j = 1 // t in (1.414, 3.163): halve
-	case below && lead < 707_106_781:
-		in.j = -1 // t in [0.316, 0.708): double
-	}
-	// Count the leading zero digits of |t−1| after the point: zeros after a
-	// leading 1, or nines below one. Stop at the first other digit.
-	var run uint64
-	if below || lead < 200_000_000 {
-		want := uint32(0)
-		first := digits - 1 // position below the leading 1
-		if below {
-			want, first = 9, digits
+// isPowerOf10 reports whether positive x equals 10^k exactly, charging any
+// digit scan against meter.
+func isPowerOf10(x Decimal, meter *evaluationMeter) (k int64, unit bool, status evaluationStatus) {
+	if x.slow == nil {
+		d := inlineDigits(x.words)
+		if meter.budget.MaxWork != 0 {
+			if s := meter.phase(d, 0); s.code != 0 {
+				return 0, false, s
+			}
 		}
-		if !ev.charge(first + 1) { // one step per digit visited
-			return in
+		if x.words == pow10Wide[d-1] {
+			return int64(x.exponent()) + int64(d) - 1, true, evaluationStatus{}
 		}
-		for pos := first; pos > 0 && quantizeDigit(&in.v, pos-1) == want; pos-- {
-			run++
-		}
-		in.unit = !below && run == digits-1
+		return 0, false, evaluationStatus{}
 	}
-	in.zeros = int(run / 9)
-	return in
+	ls := x.slowLimbs()
+	d := limbsDigits(ls)
+	top := ls[len(ls)-1]
+	topDigs := limbDigits(top)
+	lead := top / pow10Words[topDigs-1]
+	if lead != 1 {
+		return 0, false, evaluationStatus{}
+	}
+	if s := meter.phase(d, 0); s.code != 0 {
+		return 0, false, s
+	}
+	if limbsIsPow10(ls, d-1) {
+		return int64(x.exponent()) + int64(d) - 1, true, evaluationStatus{}
+	}
+	return 0, false, evaluationStatus{}
 }
 
-// evalLead9 is C's leading nine digits, zero padded.
-func evalLead9(v *coefficientView, digits uint64) uint64 {
-	var lead uint64
-	for i := range uint64(9) {
-		lead *= 10
-		if i < digits {
-			lead += uint64(quantizeDigit(v, digits-1-i))
-		}
+// nearOneDelta extracts exact delta = x - 1 when positive slow Decimal x is
+// very close to 1 (|x - 1| < 10^-12), avoiding catastrophic cancellation in
+// binary conversion. It charges the scan of the leading 0/9 run to meter.
+func nearOneDelta(x Decimal, meter *evaluationMeter) (delta Decimal, ok bool, status evaluationStatus) {
+	if x.slow == nil || x.negative() || x.isZero() {
+		return Decimal{}, false, evaluationStatus{}
 	}
-	return lead
+	ls := x.slowLimbs()
+	d := limbsDigits(ls)
+	adj := int64(x.exponent()) + int64(d) - 1
+	if adj != 0 && adj != -1 {
+		return Decimal{}, false, evaluationStatus{}
+	}
+	top := ls[len(ls)-1]
+	topDigs := limbDigits(top)
+	lead := top / pow10Words[topDigs-1]
+
+	if adj == 0 {
+		if lead != 1 {
+			return Decimal{}, false, evaluationStatus{}
+		}
+		// Charge digit scan matching TestEvaluationLongScanExhaustsUnits.
+		if s := meter.phase(d, 0); s.code != 0 {
+			return Decimal{}, false, s
+		}
+		remTop := top - pow10Words[topDigs-1]
+		if remTop != 0 {
+			// Leading zeros after '1' are fewer than topDigs (< 18).
+			if topDigs-limbDigits(remTop) < 12 {
+				return Decimal{}, false, evaluationStatus{}
+			}
+			// Build delta with modified top limb.
+			n := len(ls)
+			if s := meter.phase(uint64(n), 0); s.code != 0 {
+				return Decimal{}, false, s
+			}
+			out := make([]uint64, n)
+			copy(out, ls[:n-1])
+			out[n-1] = remTop
+			return publishOwned(trimLimbs(out), x.exponent(), false), true, evaluationStatus{}
+		}
+		// Top limb became 0; find highest nonzero limb below it!
+		hi := len(ls) - 2
+		for hi >= 0 && ls[hi] == 0 {
+			hi--
+		}
+		if hi < 0 {
+			// Exact 1 (already handled by caller, return ok=false).
+			return Decimal{}, false, evaluationStatus{}
+		}
+		kept := ls[:hi+1]
+		if limbsDigits(kept) <= 38 {
+			return publishInlineArithmetic(kept, x.exponent(), false), true, evaluationStatus{}
+		}
+		out := make([]uint64, len(kept))
+		copy(out, kept)
+		return publishOwned(out, x.exponent(), false), true, evaluationStatus{}
+	}
+
+	// adj == -1: check for 0.999999999999... (1 - x small positive, delta negative).
+	if lead != 9 {
+		return Decimal{}, false, evaluationStatus{}
+	}
+	if s := meter.phase(d, 0); s.code != 0 {
+		return Decimal{}, false, s
+	}
+	allNinesTop := pow10Words[topDigs] - 1
+	if top != allNinesTop {
+		diffTop := allNinesTop - top
+		if topDigs-limbDigits(diffTop) < 12 {
+			return Decimal{}, false, evaluationStatus{}
+		}
+		// Compute 10^d - C directly into out[:len(ls)].
+		out := make([]uint64, len(ls))
+		complementLimbs18(out, ls, allNinesTop)
+		trimmed := trimLimbs(out)
+		if limbsDigits(trimmed) <= 38 {
+			return publishInlineArithmetic(trimmed, x.exponent(), true), true, evaluationStatus{}
+		}
+		return publishOwned(trimmed, x.exponent(), true), true, evaluationStatus{}
+	}
+	// Top limb is all 9s; skip all full-9 limbs below it!
+	hi := len(ls) - 2
+	for hi >= 0 && ls[hi] == decimalLimbBase-1 {
+		hi--
+	}
+	if hi < 0 {
+		// All limbs are 9s: 10^d - (10^d - 1) = 1!
+		return inlineDecimal(uint128{lo: 1}, x.exponent(), true), true, evaluationStatus{}
+	}
+	kept := ls[:hi+1]
+	var stack [4]uint64
+	var out []uint64
+	if len(kept) <= len(stack) {
+		out = stack[:len(kept)]
+	} else {
+		out = make([]uint64, len(kept))
+	}
+	complementLimbs18(out, kept, decimalLimbBase-1)
+	trimmed := trimLimbs(out)
+	if limbsDigits(trimmed) <= 38 {
+		return publishInlineArithmetic(trimmed, x.exponent(), true), true, evaluationStatus{}
+	}
+	cp := make([]uint64, len(trimmed))
+	copy(cp, trimmed)
+	return publishOwned(cp, x.exponent(), true), true, evaluationStatus{}
 }
 
-// lnEnclose encloses ln x = ln t + j·ln 2 + k·ln 10 at L limbs. With
-// d = t−1 and z = d/(2+d), ln t = 2·atanh(z) and |z| < 0.226 (the atanh
-// tail needs only z² ≤ 1/2); z is increasing in d.
-func (ev *evaluator) lnEnclose(st *evalStage, lo, hi []uint32, in *lnInput, L int) (evalNum, evalNum) {
-	mark := st.scope()
-	defer st.restore(mark)
-	tl, th, dl, dh, nl, nh, ql, qh, sb := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	al, ah := st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}, evalNum{}
-	}
-	var alo, ahi evalNum
-	if !in.unit {
-		Lt := L + in.zeros + 1
-		var one, two [3]uint32
-		minus := evalSmall(one[:], 1, true)
-		tlo := ev.load(tl, &in.v, in.digits, in.tExp, false, Lt, false)
-		thi := ev.load(th, &in.v, in.digits, in.tExp, false, Lt, true)
-		switch in.j {
-		case 1:
-			tlo, thi = ev.divSmall(tl, tlo, 2, Lt, false), ev.divSmall(th, thi, 2, Lt, true)
-		case -1:
-			tlo, thi = ev.add(dl, tlo, tlo, Lt, false), ev.add(dh, thi, thi, Lt, true)
-			tlo, thi = ev.round(tl, tlo, Lt, false), ev.round(th, thi, Lt, true)
+// complementLimbs18 writes (10^(18*(n-1)+topDigs) - src[:n]) into dst[:n],
+// where topAllNines is 10^topDigs - 1.
+func complementLimbs18(dst, src []uint64, topAllNines uint64) {
+	n := len(src)
+	carry := uint64(1)
+	for i := range n - 1 {
+		v := (decimalLimbBase - 1 - src[i]) + carry
+		if v >= decimalLimbBase {
+			dst[i] = v - decimalLimbBase
+			carry = 1
+		} else {
+			dst[i] = v
+			carry = 0
 		}
-		dlo := ev.add(dl, tlo, minus, L+1, false)
-		dhi := ev.add(dh, thi, minus, L+1, true)
-		twoN := evalSmall(two[:], 2, false)
-		// z(dlo) from below: a larger denominator when dlo ≥ 0.
-		den := ev.add(nl, twoN, dlo, L+1, !dlo.neg)
-		zlo := ev.div(ql, sb, dlo, den, L, false)
-		den = ev.add(nh, twoN, dhi, L+1, dhi.neg)
-		zhi := ev.div(qh, sb, dhi, den, L, true)
-		alo = ev.atanhDirected(st, al, zlo, L, false)
-		ahi = ev.atanhDirected(st, ah, zhi, L, true)
-		alo = ev.add(tl, alo, alo, L, false)
-		ahi = ev.add(th, ahi, ahi, L, true)
 	}
-	if in.j != 0 {
-		// j·ln 2 lies in [j·c0, j·c1] for j = 1 and [j·c1, j·c0] for j = −1.
-		c0, c1 := ev.ln2(st, dl, L+1, false), ev.ln2(st, dh, L+1, true)
-		if in.j < 0 {
-			c0, c1 = c1.negate(), c0.negate()
-		}
-		alo = ev.add(nl, alo, c0, L+1, false)
-		ahi = ev.add(nh, ahi, c1, L+1, true)
-		alo, ahi = ev.round(tl, alo, L+1, false), ev.round(th, ahi, L+1, true)
-	}
-	if in.k == 0 {
-		return ev.round(lo, alo, L, false), ev.round(hi, ahi, L, true)
-	}
-	var kb [3]uint32
-	K := evalSmall(kb[:], uint64(max(in.k, -in.k)), false)
-	Lc := L + len(K.m)
-	c0 := ev.ln10(st, dl, Lc, false)
-	c1 := ev.ln10(st, dh, Lc, true)
-	klo, khi := ev.mul(nl, K, c0, Lc+3, false), ev.mul(nh, K, c1, Lc+3, true)
-	if in.k < 0 {
-		klo, khi = ev.mul(nl, K, c1, Lc+3, true).negate(), ev.mul(nh, K, c0, Lc+3, false).negate()
-	}
-	return ev.add(lo, alo, klo, L, false), ev.add(hi, ahi, khi, L, true)
+	dst[n-1] = (topAllNines - src[n-1]) + carry
 }
 
-// log10Enclose encloses log10 x = k + ln t / ln 10 at L limbs.
-func (ev *evaluator) log10Enclose(st *evalStage, lo, hi []uint32, in *lnInput, L int) (evalNum, evalNum) {
-	mark := st.scope()
-	defer st.restore(mark)
-	ll, lh, cl, ch, ql, qh, sb := st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev), st.buf(ev)
-	if !ev.ok() {
-		return evalNum{}, evalNum{}
+// ballPublish18 admits and publishes base-10^18 limbs under meter.
+func ballPublish18(meter *evaluationMeter, r []uint64, exponent int64, neg bool, op string) (Decimal, error) {
+	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
+		return Decimal{}, newError(op, ErrExponentRange)
 	}
-	t := *in
-	t.k = 0
-	llo, lhi := ev.lnEnclose(st, ll, lh, &t, L)
-	c0 := ev.ln10(st, cl, L+1, false)
-	c1 := ev.ln10(st, ch, L+1, true)
-	// A nonnegative numerator is smallest over the larger ln 10.
-	den := c1
-	if llo.neg {
-		den = c0
+	r = trimLimbs(r)
+	n := max(limbsDigits(r), 1)
+	if s := meter.resultDigits(n); s.code != 0 {
+		return Decimal{}, evaluationFailure(op, s)
 	}
-	qlo := ev.div(ql, sb, llo, den, L, false)
-	den = c0
-	if lhi.neg {
-		den = c1
+	var tally tariff.Tally
+	heap := publishBytes(&tally, n, uint64(len(r)))
+	if tally.Overflow {
+		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
-	qhi := ev.div(qh, sb, lhi, den, L, true)
-	var kb [3]uint32
-	K := evalSmall(kb[:], uint64(max(in.k, -in.k)), in.k < 0)
-	return ev.add(lo, qlo, K, L, false), ev.add(hi, qhi, K, L, true)
-}
-
-// evalCmp compares signed endpoints; the caller charges the scan.
-func evalCmp(a, b evalNum) int {
-	sa, sb := evalSign(a), evalSign(b)
-	if sa != sb {
-		if sa < sb {
-			return -1
+	if heap != 0 && meter.budget.MaxAllocBytes != 0 {
+		next, carry := bits.Add64(meter.allocBytes, heap, 0)
+		if carry != 0 || next > meter.budget.MaxAllocBytes {
+			return Decimal{}, evaluationFailure(op, meter.allocRefusal())
 		}
-		return 1
+		meter.allocBytes = next
 	}
-	c := cmpMag(a, b)
-	if sa < 0 {
-		return -c
+	if s := meter.phase(n, heap); s.code != 0 {
+		return Decimal{}, evaluationFailure(op, s)
 	}
-	return c
+	if heap != 0 {
+		if s := meter.physical(uint64(len(r))*8 + slowHolderBytes); s.code != 0 {
+			return Decimal{}, evaluationFailure(op, s)
+		}
+	}
+	if len(r) == 0 {
+		return zeroDecimal(int32(exponent)), nil
+	}
+	if n <= 38 {
+		return publishInlineArithmetic(r, int32(exponent), neg), nil
+	}
+	return publishScratch(r, int32(exponent), neg), nil
 }
 
-func evalSign(x evalNum) int {
-	switch {
-	case x.isZero():
+// ballPublishVerdict converts a roundContext outcome and verdict into the
+// final public (Decimal, Conditions, error) triple.
+func ballPublishVerdict(meter *evaluationMeter, out divOutcome, verdict contextVerdict, neg bool, ctx Context, op string) (Decimal, Conditions, error) {
+	switch verdict {
+	case contextOverflows:
+		return ballFinishOverflow(meter, neg, ctx, op)
+	case contextRefusesExact:
+		return contextExactRefusal(op)
+	case contextBroken:
+		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	res, err := ballPublish18(meter, out.r, out.exponent, neg, op)
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return contextOutcome(res, out.events, ctx.traps, op)
+}
+
+func opBaseName(op string) string {
+	for i := len(op) - 1; i >= 0; i-- {
+		if op[i] == '.' {
+			return op[i+1:]
+		}
+	}
+	return op
+}
+
+func intSqrt(n int) int {
+	if n <= 0 {
 		return 0
-	case x.neg:
-		return -1
-	default:
-		return 1
 	}
+	x := 1 << ((bits.Len(uint(n)) + 1) / 2)
+	for {
+		y := (x + n/x) / 2
+		if y >= x {
+			return x
+		}
+		x = y
+	}
+}
+
+// ballStageWords estimates the peak Workspace uint64 word capacity needed for
+// one Tier-2 certification stage at precBits for op, sized to avoid repeated
+// doubling reallocations while keeping per-call memory tight.
+func ballStageWords(precBits int, op string) int {
+	wp := precBits/64 + 4
+	if precBits <= 192 {
+		return min(448, wp*40)
+	}
+	var balls int
+	switch opBaseName(op) {
+	case "Exp", "Sinh", "Cosh", "Tanh":
+		s := min(40, max(4, intSqrt(precBits/2)))
+		n := precBits/(s+4) + 8
+		balls = 2*n + s + 28
+	case "Sin", "Cos", "Tan":
+		s := min(40, max(4, intSqrt(precBits/2)))
+		n := precBits/(2*s+8) + 6
+		balls = 4*n + 3*s + 40
+	case "Ln", "Log10", "PowDecimal":
+		if precBits < 1536 {
+			r := min(8, max(4, precBits/100+4))
+			n := (precBits+64)/(2*r-3) + 4
+			balls = 2*n + 6*r + 16
+		} else {
+			balls = 128
+		}
+	case "Acos", "Atan2", "Asinh", "Acosh":
+		h := min(7, max(2, bits.Len(uint(precBits))-6))
+		n := (precBits+64)/(2*h+2) + 8
+		balls = 2*n + 12*h + 48
+	default: // Atan, Asin, Atanh
+		h := min(7, max(2, bits.Len(uint(precBits))-6))
+		n := (precBits+64)/(2*h+3) + 6
+		balls = 2*n + 10*h + 36
+	}
+	if precBits > 4096 {
+		// Ensure room for Chudnovsky pi binary-splitting scratch (~16 * wp)
+		// alongside the caller's working balls.
+		balls = max(balls, 96)
+	}
+	if balls > math.MaxInt/wp {
+		return math.MaxInt / 8
+	}
+	return balls * wp
+}
+
+// ballCacheReserveBytes returns a conservative byte allowance for Workspace
+// constant caches (pi, ln2, ln10) populated when precBits exceeds the 4096-bit
+// precomputed tables.
+func ballCacheReserveBytes(precBits int) uint64 {
+	if precBits <= 4000 {
+		return 0
+	}
+	words := uint64((precBits+192)/64 + 4)
+	return words * 8 * 3
+}
+
+// ballApproxAdj returns floor(bitPos * log10(2)) within +-1 for |bitPos| <= 2^62.
+func ballApproxAdj(bitPos int64) int64 {
+	const log10Of2Q64 uint64 = 0x4d104d427de7fbcc
+	if bitPos >= 0 {
+		hi, _ := bits.Mul64(uint64(bitPos), log10Of2Q64)
+		return int64(hi)
+	}
+	hi, lo := bits.Mul64(uint64(-bitPos), log10Of2Q64)
+	adj := -int64(hi)
+	if lo != 0 {
+		adj--
+	}
+	return adj
+}
+
+// ballCertify executes the Tier-2 arbitrary-precision certification loop.
+// Working precision starts at max(initPrec, 4*p + 96) bits and doubles until
+// BallRoundDecimal certifies the rounding prefix (no iteration cap).
+// If ws is non-nil (from Session.ballWS), its scratch and cached constants are
+// reused across calls; otherwise a local Workspace is allocated lazily after
+// initial budget admission.
+func ballCertify(
+	ws *ball.Workspace,
+	ctx Context,
+	budget Budget,
+	op string,
+	initPrec int,
+	rangeNeg bool,
+	eval func(ws *ball.Workspace, precBits int) (ball.Ball, ballRange),
+) (Decimal, Conditions, error) {
+	meter := newEvaluationMeter(budget)
+	if s := meter.resultDigits(uint64(ctx.precision)); s.code != 0 && !ctx.guarded() {
+		return Decimal{}, 0, evaluationFailure(op, s)
+	}
+
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
+	}
+
+	// Choose starting precision: 4*p + 96 covers p decimal digits (~3.32*p bits)
+	// plus generous guard margin so stage 1 certifies >99.9999% of inputs.
+	p64 := uint64(ctx.precision)
+	if p64 > uint64(math.MaxInt/8) {
+		if budget.MaxWork != 0 {
+			return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+		}
+		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	precBits := max(128, int(p64)*4+96)
+	if initPrec > precBits {
+		precBits = initPrec
+	}
+	precBits = (precBits + 63) &^ 63
+
+	if precBits <= 0 || precBits > math.MaxInt/64 {
+		return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+	}
+	initWords := ballStageWords(precBits, op)
+
+	budgeted := budget.MaxWork != 0 || budget.MaxAllocBytes != 0
+	var wsTicket evaluationAllocation
+	hasWSTicket := false
+	if ws == nil {
+		if budgeted {
+			wsBytes := ball.WorkspaceAllocBytes(initWords)
+			ticket, s := meter.admitObject(wsBytes)
+			if s.code != 0 {
+				return Decimal{}, 0, evaluationFailure(op, s)
+			}
+			wsTicket, hasWSTicket = ticket, true
+			if cacheBytes := ballCacheReserveBytes(precBits); cacheBytes > 0 {
+				ct, cs := meter.admitObject(cacheBytes)
+				if cs.code != 0 {
+					return Decimal{}, 0, evaluationFailure(op, cs)
+				}
+				meter.release(ct)
+			}
+		}
+		ws = ball.NewWorkspace(initWords)
+	} else {
+		ws.ChargeFunc = nil
+		ws.MaxSteps = 0
+	}
+	defer func() {
+		if hasWSTicket {
+			meter.release(wsTicket)
+		}
+		ws.MaxSteps = 0
+	}()
+
+	var liveTicket evaluationAllocation
+	hasTicket := false
+	defer func() {
+		if hasTicket {
+			meter.release(liveTicket)
+		}
+	}()
+
+	for {
+		if precBits <= 0 || precBits > math.MaxInt/64 {
+			return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+		}
+		needWords := ballStageWords(precBits, op)
+		if needWords > ws.ScratchLen() {
+			if budgeted {
+				bytes, ok := arithmeticMul(uint64(needWords), 8)
+				if ok {
+					bytes, ok = arithmeticAdd(bytes, ballCacheReserveBytes(precBits))
+				}
+				if !ok {
+					if budget.MaxWork != 0 {
+						return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+					}
+					return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+				}
+				ticket, s := meter.admitObject(bytes)
+				if s.code != 0 {
+					return Decimal{}, 0, evaluationFailure(op, s)
+				}
+				if hasTicket {
+					meter.release(liveTicket)
+				}
+				liveTicket, hasTicket = ticket, true
+			}
+			ws.Prealloc(needWords)
+		}
+		if budgeted {
+			if cacheBytes := ballCacheReserveBytes(precBits); cacheBytes > 0 && needWords > initWords {
+				ct, cs := meter.admitObject(cacheBytes)
+				if cs.code != 0 {
+					return Decimal{}, 0, evaluationFailure(op, cs)
+				}
+				meter.release(ct)
+			}
+			if radixWords := limbs.FromWords64ArenaLimbs((precBits+128)/64 + 4); radixWords > 0 {
+				if rb, ok := arithmeticMul(uint64(radixWords), 8); ok {
+					rt, rs := meter.admitObject(rb)
+					if rs.code != 0 {
+						return Decimal{}, 0, evaluationFailure(op, rs)
+					}
+					meter.release(rt)
+				}
+			}
+			wordsPerBall := (precBits+128)/64 + 4
+			if s := meter.phase(uint64(wordsPerBall), 0); s.code != 0 {
+				return Decimal{}, 0, evaluationFailure(op, s)
+			}
+		}
+
+		ws.Reset()
+		if budget.MaxWork != 0 {
+			if meter.remaining == 0 {
+				return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+			}
+			ws.MaxSteps = meter.remaining
+		} else {
+			ws.MaxSteps = 0
+		}
+
+		b, rng := eval(ws, precBits)
+		if ws.Aborted() {
+			if budget.MaxWork != 0 {
+				return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+			}
+			return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+		}
+		if budget.MaxWork != 0 && ws.Steps > 0 {
+			if s := meter.phase(ws.Steps, 0); s.code != 0 {
+				return Decimal{}, 0, evaluationFailure(op, s)
+			}
+		}
+
+		switch rng {
+		case ballRangeHuge:
+			if ctx.guarded() {
+				return ballFinishOverflow(&meter, rangeNeg, ctx, op)
+			}
+			return contextFailure(op, ErrExponentRange)
+		case ballRangeTiny:
+			if ctx.guarded() {
+				return ballFinishTinyUnderflow(&meter, rangeNeg, ctx, op)
+			}
+			return contextFailure(op, ErrExponentRange)
+		case ballRangeWide:
+			precBits *= 2
+			continue
+		case ballRangeNearOneAbove:
+			return ballFinishNearOne(true, rangeNeg, ctx, budget, op)
+		case ballRangeNearOneBelow:
+			return ballFinishNearOne(false, rangeNeg, ctx, budget, op)
+		}
+
+		if b.IsWide() {
+			precBits *= 2
+			continue
+		}
+
+		// O(1) certified out-of-range check before decimal scaling so extreme
+		// results (e.g. exp(5e9) or (-2)^4294967297) settle without Pow10.
+		if topBit, bNeg, ok := ballCertifiedTopBit(b); ok {
+			approxAdj := ballApproxAdj(topBit)
+			if ctx.guarded() {
+				if approxAdj > int64(ctx.emax)+3 {
+					return ballFinishOverflow(&meter, bNeg, ctx, op)
+				}
+				if approxAdj < etiny-3 {
+					return ballFinishTinyUnderflow(&meter, bNeg, ctx, op)
+				}
+			} else {
+				approxExp10 := approxAdj - int64(ctx.precision) + 1
+				if approxExp10 > math.MaxInt32+3 || approxExp10 < math.MinInt32-3 {
+					return contextFailure(op, ErrExponentRange)
+				}
+			}
+		}
+
+		ws.Steps = 0
+		if budget.MaxWork != 0 {
+			if meter.remaining == 0 {
+				return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+			}
+			ws.MaxSteps = meter.remaining
+		}
+		limbs18, exp10, hc, neg, decided := ball.BallRoundDecimal(ws, b, ctx.precision, etiny, ctx.guarded())
+		if ws.Aborted() {
+			if budget.MaxWork != 0 {
+				return Decimal{}, 0, evaluationFailure(op, meter.unitRefusal())
+			}
+			return Decimal{}, 0, newError(op, ErrInsufficientStorage)
+		}
+		if budget.MaxWork != 0 && ws.Steps > 0 {
+			if s := meter.phase(ws.Steps, 0); s.code != 0 {
+				return Decimal{}, 0, evaluationFailure(op, s)
+			}
+		}
+		if decided {
+			if cap(limbs18) == 0 {
+				var z [1]uint64
+				limbs18 = z[:0]
+			}
+			out, verdict := roundContext(limbs18, divHalf(hc), exp10, etiny, exp10, neg, &ctx)
+			return ballPublishVerdict(&meter, out, verdict, neg, ctx, op)
+		}
+		precBits *= 2
+	}
+}
+
+// ballMagLowerSigned reports whether Tier-2 Ball b has a certified nonzero sign
+// (interval excludes 0) and returns an estimate of floor(log2(|b|)).
+func ballCertifiedTopBit(b ball.Ball) (topBit int64, neg bool, ok bool) {
+	if b.IsWide() || b.IsZero() {
+		return 0, false, false
+	}
+	pb := b.PrecisionBits()
+	if pb == 0 {
+		return 0, false, false
+	}
+	midTop := b.Exp + int64(pb) // 2^(midTop-1) <= |mid| < 2^midTop
+	if b.RadMant != 0 {
+		radTop := b.RadExp + int64(bits.Len32(b.RadMant))
+		// Require rad < |mid| / 4 so sign and magnitude are tightly certified.
+		if radTop >= midTop-2 {
+			return 0, false, false
+		}
+	}
+	return midTop - 1, b.Negative, true
+}
+
+// ballAdmitExtraBits checks that a range-reduction precision of extraBits
+// beyond precBits is admissible under budget before allocating scratch.
+func ballAdmitExtraBits(meter *evaluationMeter, extraBits int64, op string) error {
+	if extraBits <= 0 {
+		return nil
+	}
+	if extraBits > int64(math.MaxInt/64) {
+		if meter.budget.MaxWork != 0 {
+			return evaluationFailure(op, meter.unitRefusal())
+		}
+		return newError(op, ErrInsufficientStorage)
+	}
+	if meter.budget.MaxWork == 0 && meter.budget.MaxAllocBytes == 0 {
+		return nil
+	}
+	words := uint64((extraBits+63)/64 + 8)
+	bytes, ok := arithmeticMul(words, 128*8)
+	if ok {
+		bytes, ok = arithmeticAdd(bytes, 16<<10)
+	}
+	if !ok {
+		if meter.budget.MaxWork != 0 {
+			return evaluationFailure(op, meter.unitRefusal())
+		}
+		return newError(op, ErrInsufficientStorage)
+	}
+	ticket, s := meter.admitObject(bytes)
+	if s.code != 0 {
+		return evaluationFailure(op, s)
+	}
+	meter.release(ticket)
+	return nil
+}
+
+// ballTrigExtraBits returns the extra binary bits needed to preserve all
+// fractional bits of a large trig argument |x| >= 1 before pi/2 reduction.
+func ballTrigExtraBits(adj int64) int64 {
+	if adj <= 0 {
+		return 0
+	}
+	// ceil(adj * log2(10)) + 96
+	if adj > 1<<30 {
+		return (1 << 30) * 4
+	}
+	return adj*3322/1000 + 128
 }

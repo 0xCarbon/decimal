@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package tariff
+
+import (
+	"math"
+	"math/bits"
+	"testing"
+)
+
+func TestTallyAndCheckedOps(t *testing.T) {
+	t.Parallel()
+	var tl Tally
+	if got := tl.Add(10, 20, 30); got != 60 || tl.Overflow {
+		t.Fatalf("Add(10,20,30) = (%d, %v), want (60, false)", got, tl.Overflow)
+	}
+	if got := tl.Mul(7, 9); got != 63 || tl.Overflow {
+		t.Fatalf("Mul(7,9) = (%d, %v), want (63, false)", got, tl.Overflow)
+	}
+	tl.Add(math.MaxUint64, 1)
+	if !tl.Overflow {
+		t.Fatal("expected Overflow on MaxUint64 + 1")
+	}
+
+	var tl2 Tally
+	tl2.Mul(1<<40, 1<<30)
+	if !tl2.Overflow {
+		t.Fatal("expected Overflow on (1<<40)*(1<<30)")
+	}
+
+	if v, ok := CheckedAdd(100, 23); !ok || v != 123 {
+		t.Fatalf("CheckedAdd(100,23) = (%d,%v)", v, ok)
+	}
+	if _, ok := CheckedAdd(math.MaxUint64, 1); ok {
+		t.Fatal("CheckedAdd(MaxUint64, 1) succeeded")
+	}
+}
+
+func TestAllocBoundAndRoundPage(t *testing.T) {
+	t.Parallel()
+	var tl Tally
+	if got := AllocBound(&tl, 0); got != 0 || tl.Overflow {
+		t.Fatalf("AllocBound(0) = (%d, %v)", got, tl.Overflow)
+	}
+	for _, n := range []uint64{1, 8, 16, 24, 32, 64, 128, 1024, 4096, SmallAllocMax} {
+		got := AllocBound(&tl, n)
+		if got < n || got%SmallAlignBytes != 0 || tl.Overflow {
+			t.Fatalf("AllocBound(%d) = %d (overflow=%v)", n, got, tl.Overflow)
+		}
+	}
+	for _, n := range []uint64{SmallAllocMax + 1, 40000, 65536, 1 << 20} {
+		got := AllocBound(&tl, n)
+		if got < n || got%PageSize != 0 || tl.Overflow {
+			t.Fatalf("large AllocBound(%d) = %d (overflow=%v)", n, got, tl.Overflow)
+		}
+	}
+	var ov Tally
+	AllocBound(&ov, math.MaxUint64)
+	if !ov.Overflow {
+		t.Fatal("expected overflow for AllocBound(MaxUint64)")
+	}
+
+	if p, ok := RoundPage(0); !ok || p != 0 {
+		t.Fatalf("RoundPage(0) = (%d,%v)", p, ok)
+	}
+	if p, ok := RoundPage(1); !ok || p != PageSize {
+		t.Fatalf("RoundPage(1) = (%d,%v)", p, ok)
+	}
+	if p, ok := RoundPage(PageSize); !ok || p != PageSize {
+		t.Fatalf("RoundPage(PageSize) = (%d,%v)", p, ok)
+	}
+	if _, ok := RoundPage(math.MaxUint64); ok {
+		t.Fatal("RoundPage(MaxUint64) succeeded")
+	}
+}
+
+func TestTargetsAndLimits(t *testing.T) {
+	t.Parallel()
+	rt := RuntimeTarget()
+	if rt.WordBits != uint64(bits.UintSize) {
+		t.Fatalf("RuntimeTarget().WordBits = %d, want %d", rt.WordBits, bits.UintSize)
+	}
+	if rt.MaxObjectBytes == 0 || rt.MaxAddressBytes == 0 || rt.MaxInt == 0 {
+		t.Fatalf("RuntimeTarget() has zero ceiling: %+v", rt)
+	}
+	if DisplayLimit() == 0 || DisplayLimit() > uint64(math.MaxInt) {
+		t.Fatalf("DisplayLimit() = %d out of range", DisplayLimit())
+	}
+
+	if obj, addr, ok := PortableLimits(32); !ok || obj == 0 || addr == 0 {
+		t.Fatal("PortableLimits(32) failed")
+	}
+	if obj, addr, ok := PortableLimits(64); !ok || obj == 0 || addr == 0 {
+		t.Fatal("PortableLimits(64) failed")
+	}
+	if _, _, ok := PortableLimits(16); ok {
+		t.Fatal("PortableLimits(16) unexpectedly succeeded")
+	}
+	if _, _, ok := PortableLimits(128); ok {
+		t.Fatal("PortableLimits(128) unexpectedly succeeded")
+	}
+
+	if zero := TargetFor(0); zero != (Target{}) {
+		t.Fatalf("TargetFor(0) = %+v, want zero Target", zero)
+	}
+	if t64 := TargetFor(64); t64.WordBits != 64 || t64.MaxObjectBytes == 0 || t64.MaxAddressBytes == 0 {
+		t.Fatalf("TargetFor(64) = %+v", t64)
+	}
+	if t32 := TargetFor(32); t32.WordBits != 32 || t32.MaxObjectBytes == 0 || t32.MaxAddressBytes == 0 {
+		t.Fatalf("TargetFor(32) = %+v", t32)
+	}
+}

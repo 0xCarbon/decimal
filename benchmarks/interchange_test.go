@@ -97,7 +97,7 @@ func interchangeRows(tb testing.TB, path string) []oracleRow {
 	}
 	twosOut := func(i int) ([]byte, error) {
 		if path == "api" {
-			return values[i].AppendTwosComplement(scratch[:0], 16, binary.BigEndian)
+			return decimal.AppendTwosComplement(scratch[:0], values[i], 16, binary.BigEndian)
 		}
 		return consumerToLane(values[i], scratch)
 	}

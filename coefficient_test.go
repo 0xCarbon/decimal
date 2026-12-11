@@ -56,6 +56,7 @@ func coefficientOracle(t *testing.T, d Decimal) *big.Int {
 // full Int128 range converts both ways exactly, keeps the exponent, and a
 // coefficient outside [−2^127, 2^127−1] reports ok=false.
 func TestInt128CoefficientLanes(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 1))
 	cases := []uint128{{0, 0}, {1, 0}, {math.MaxUint64, math.MaxUint64}, {0, 1 << 63}, {math.MaxUint64, 1<<63 - 1}, {math.MaxUint64, 0}}
 	for range 2000 {
@@ -69,13 +70,13 @@ func TestInt128CoefficientLanes(t *testing.T) {
 		if got := coefficientOracle(t, d); got.Cmp(want) != 0 || d.Exponent() != -7 {
 			t.Fatalf("NewInt128(%d,%d) = %v, want %s", hi, lo, d, want)
 		}
-		gh, gl, ok := d.CoefficientInt128()
+		gh, gl, ok := CoefficientInt128(d)
 		if !ok || gh != hi || gl != lo {
 			t.Fatalf("CoefficientInt128 of %v = (%d,%d,%t), want (%d,%d)", d, gh, gl, ok, hi, lo)
 		}
 	}
 	for _, text := range []string{"170141183460469231731687303715884105728", "-170141183460469231731687303715884105729", "1" + strings.Repeat("0", 60)} {
-		if hi, lo, ok := MustParse(text).CoefficientInt128(); ok || hi != 0 || lo != 0 {
+		if hi, lo, ok := CoefficientInt128(MustParse(text)); ok || hi != 0 || lo != 0 {
 			t.Fatalf("%s: (%d,%d,%t), want not-fit", text, hi, lo, ok)
 		}
 	}
@@ -109,6 +110,7 @@ func nativeLittle() bool {
 // −1, 0, padded encodings and random values against math/big; the exact
 // bounds report ErrIntegerRange with dst unchanged.
 func TestTwosComplementLanes(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 2))
 	for width := 1; width <= 32; width++ {
 		limit := new(big.Int).Lsh(big.NewInt(1), uint(8*width-1))
@@ -132,7 +134,7 @@ func TestTwosComplementLanes(t *testing.T) {
 					t.Fatalf("w=%d %s decode %x: (%v, %v), want %s", width, o.name, enc, d, err, v)
 				}
 				prefix := []byte{0xAA}
-				out, err := d.AppendTwosComplement(prefix, width, o.order)
+				out, err := AppendTwosComplement(prefix, d, width, o.order)
 				if err != nil || string(out[:1]) != "\xaa" || string(out[1:]) != string(enc) {
 					t.Fatalf("w=%d %s encode %s: (%x, %v), want %x", width, o.name, v, out, err, enc)
 				}
@@ -140,7 +142,7 @@ func TestTwosComplementLanes(t *testing.T) {
 			for _, v := range []*big.Int{limit, new(big.Int).Sub(new(big.Int).Neg(limit), big.NewInt(1))} {
 				d := MustParse(v.String())
 				dst := []byte{1, 2}
-				out, err := d.AppendTwosComplement(dst, width, o.order)
+				out, err := AppendTwosComplement(dst, d, width, o.order)
 				var oe *Error
 				if !errors.Is(err, ErrIntegerRange) || !errors.As(err, &oe) || oe.Op != "AppendTwosComplement" || len(out) != 2 || out[0] != 1 {
 					t.Fatalf("w=%d %s: %s should not fit: (%x, %v)", width, o.name, v, out, err)
@@ -179,6 +181,7 @@ func (userOrder) String() string           { return "user" }
 // ByteOrder (never called), width < 1, a width beyond the address window,
 // and empty input, each with its exact carrier and dst unchanged.
 func TestCoefficientLaneRefusals(t *testing.T) {
+	t.Parallel()
 	check := func(err error, op string, code ErrorCode, condition Conditions) {
 		t.Helper()
 		var oe *Error
@@ -201,7 +204,7 @@ func TestCoefficientLaneRefusals(t *testing.T) {
 		{4, userOrder{binary.BigEndian}, ErrInvalidOperation, InvalidOperation},
 		{math.MaxInt, binary.BigEndian, ErrInsufficientStorage, InsufficientStorage},
 	} {
-		out, err := One().AppendTwosComplement(dst, tc.width, tc.order)
+		out, err := AppendTwosComplement(dst, One(), tc.width, tc.order)
 		check(err, "AppendTwosComplement", tc.code, tc.cond)
 		if len(out) != 1 || out[0] != 9 {
 			t.Fatalf("dst changed on refusal: %x", out)
@@ -210,7 +213,7 @@ func TestCoefficientLaneRefusals(t *testing.T) {
 	// On 64-bit targets a width whose bit count overflows is beyond every
 	// address window; on 32-bit targets MaxInt/8+1 bytes is addressable.
 	if strconv.IntSize == 64 {
-		out, err := One().AppendTwosComplement(dst, math.MaxInt/8+1, binary.LittleEndian)
+		out, err := AppendTwosComplement(dst, One(), math.MaxInt/8+1, binary.LittleEndian)
 		check(err, "AppendTwosComplement", ErrInsufficientStorage, InsufficientStorage)
 		if len(out) != 1 {
 			t.Fatalf("dst changed on refusal: %x", out)
@@ -229,6 +232,7 @@ func TestCoefficientLaneRefusals(t *testing.T) {
 // DECIMAL(9,2), INT64 DECIMAL(18,4) and FIXED_LEN_BYTE_ARRAY(16)
 // DECIMAL(38,s) at ±(10^38−1), each followed by the precision check.
 func TestParquetDecimalVectors(t *testing.T) {
+	t.Parallel()
 	if d := New(int64(int32(-123456789)), -2); d.String() != "-1234567.89" || d.CoefficientDigits() > 9 {
 		t.Fatalf("INT32 DECIMAL(9,2): %v", d)
 	}
@@ -250,6 +254,7 @@ func TestParquetDecimalVectors(t *testing.T) {
 // and *Decimal.Compose, plus Compose's refusals, atomicity, non-aliasing,
 // budget boundaries and Decompose into a buffer with len > 0.
 func TestComposeDecomposeConvention(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"1.10", "0.00", "-0", "-12345678901234567890123456789012345678E-38", "340282366920938463463374607431768211457E-5", "-" + strings.Repeat("7", 90) + "E+11"} {
 		d := MustParse(text)
 		form, negative, coefficient, exponent := SQLDecimal{d}.Decompose(make([]byte, 3, 64))
@@ -284,9 +289,10 @@ func TestComposeDecomposeConvention(t *testing.T) {
 	if err := nilDecimal.Compose(0, false, []byte{1}, 0); !errors.Is(err, ErrInvalidOperation) {
 		t.Fatalf("nil receiver: %v", err)
 	}
-	// Budget envelope of a padded 3-byte magnitude: n=24 bits.
-	u, w, _ := binaryEnvelope(24)
-	coefficient := []byte{0, 0, 7}
+	// Budget envelope of a 20-byte slow-path magnitude: n=160 bits.
+	u, w, _ := binaryEnvelope(160)
+	coefficient := make([]byte, 20)
+	coefficient[0] = 0x7f
 	for _, tc := range []struct {
 		budget Budget
 		ok     bool
@@ -296,14 +302,15 @@ func TestComposeDecomposeConvention(t *testing.T) {
 		{Budget{MaxWork: w - 1}, false},
 		{Budget{MaxWork: w}, true},
 	} {
-		d := original
-		err := d.ComposeWithBudget(0, false, coefficient, 0, tc.budget)
-		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, ErrInsufficientStorage) || !d.Equal(original)) {
-			t.Fatalf("ComposeWithBudget %+v: (%v, %v)", tc.budget, d, err)
+		d, err := BudgetContext(tc.budget).Compose(0, false, coefficient, 0)
+		if tc.ok != (err == nil) || !tc.ok && (!errors.Is(err, ErrInsufficientStorage) || !d.IsZero()) {
+			t.Fatalf("Context.Compose %+v: (%v, %v)", tc.budget, d, err)
 		}
-		_, err = NewTwosComplementWithBudget([]byte{0xFF, 0xFF, 0x85}, binary.BigEndian, 0, tc.budget)
+		signed := append([]byte(nil), coefficient...)
+		signed[0] = 0x80
+		_, err = BudgetContext(tc.budget).NewTwosComplement(signed, binary.BigEndian, 0)
 		if tc.ok != (err == nil) {
-			t.Fatalf("NewTwosComplementWithBudget %+v: %v", tc.budget, err)
+			t.Fatalf("Context.NewTwosComplement %+v: %v", tc.budget, err)
 		}
 	}
 }
@@ -360,6 +367,7 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 // SQLDecimal adapter binds through the decompose convention, and Scan from
 // a foreign decompose-only value reaches *Decimal.Compose exactly.
 func TestDatabaseSQLDecimalBinding(t *testing.T) {
+	t.Parallel()
 	var seen []any
 	sql.Register("decimal-fake-coefficient", fakeDecimalDriver{seen: &seen})
 	db, err := sql.Open("decimal-fake-coefficient", "")
@@ -393,11 +401,11 @@ func TestCoefficientLanesDoNotAllocate(t *testing.T) {
 	buf := make([]byte, 0, 32)
 	for name, f := range map[string]func(){
 		"NewInt128":         func() { _ = NewInt128(-5, 7, -2) },
-		"CoefficientInt128": func() { _, _, _ = d.CoefficientInt128() },
+		"CoefficientInt128": func() { _, _, _ = CoefficientInt128(d) },
 		"decode16":          func() { _, _ = NewTwosComplement(enc, binary.LittleEndian, -2) },
 		"decode32-padded":   func() { _, _ = NewTwosComplement(paddedTwosComplement32, binary.BigEndian, -2) },
-		"encode16":          func() { coefficientSink, _ = d.AppendTwosComplement(buf[:0], 16, binary.BigEndian) },
-		"encode32":          func() { coefficientSink, _ = d.AppendTwosComplement(buf[:0], 32, binary.LittleEndian) },
+		"encode16":          func() { coefficientSink, _ = AppendTwosComplement(buf[:0], d, 16, binary.BigEndian) },
+		"encode32":          func() { coefficientSink, _ = AppendTwosComplement(buf[:0], d, 32, binary.LittleEndian) },
 		"decompose":         func() { _, _, coefficientSink, _ = SQLDecimal{d}.Decompose(buf[:0]) },
 	} {
 		if allocs := testing.AllocsPerRun(50, f); allocs != 0 {
@@ -414,6 +422,7 @@ var paddedTwosComplement32 = append(make([]byte, 30), 0x00, 0x6E)
 // byte orders. The unbudgeted call skips planning and stripping; an unlimited
 // budget takes the planned path, which strips padding first.
 func TestTwosComplementInlinePathMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 3))
 	planned := Budget{MaxInputDigits: math.MaxUint64, MaxDigits: math.MaxUint64, MaxWork: math.MaxUint64}
 	var stripped, wide int
@@ -482,6 +491,7 @@ func TestTwosComplementInlinePathMatchesGeneral(t *testing.T) {
 // bound would refuse fitting values with ErrIntegerRange; beyond uint64 it
 // yields no bound and the exact check decides.
 func TestTwosComplementDigitBoundOverflow(t *testing.T) {
+	t.Parallel()
 	// On 64-bit targets MaxInt/40138 ≈ 2.3e14 bytes: 8w·30103 overflows
 	// uint64 there, so the bound must be absent, never wrapped small.
 	huge := math.MaxInt / 40138
@@ -505,6 +515,7 @@ func TestTwosComplementDigitBoundOverflow(t *testing.T) {
 // TestLimbsToBytesMatchesBigInt pins the slow-band binary conversion used by
 // AppendTwosComplement and Decompose against math/big.
 func TestLimbsToBytesMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(49, 4))
 	for range 2000 {
 		var b strings.Builder
@@ -657,6 +668,7 @@ func TestAppendMagnitudeMatchesBigInt(t *testing.T) {
 // selects: every byte width across the inline boundary, padded magnitudes,
 // both signs and the extreme exponents.
 func TestComposeInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x53514c, 1))
 	planned := Budget{MaxInputDigits: math.MaxUint64, MaxDigits: math.MaxUint64, MaxWork: math.MaxUint64}
 	original := MustParse("12345678901234567890123456789012345678901234567890.00")
@@ -682,10 +694,11 @@ func TestComposeInlineMatchesGeneral(t *testing.T) {
 			if err := got.Compose(0, negative, coefficient, exponent); err != nil {
 				t.Fatal(err)
 			}
-			if err := shared.ComposeWithBudget(0, negative, coefficient, exponent, Budget{}); err != nil {
+			var err error
+			if shared, err = BudgetContext(Budget{}).Compose(0, negative, coefficient, exponent); err != nil {
 				t.Fatal(err)
 			}
-			if err := general.ComposeWithBudget(0, negative, coefficient, exponent, planned); err != nil {
+			if general, err = BudgetContext(planned).Compose(0, negative, coefficient, exponent); err != nil {
 				t.Fatal(err)
 			}
 			for _, d := range []Decimal{got, shared} {
@@ -728,6 +741,7 @@ func TestComposeInlineMatchesGeneral(t *testing.T) {
 // byte orders, coefficients on each side of the width's range and at the
 // 64- and 128-bit boundaries, the range refusal and an untouched prefix.
 func TestAppendTwosComplementInlineMatchesBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x7477, 5))
 	one := big.NewInt(1)
 	inlineLimit := new(big.Int).Lsh(one, 128)
@@ -760,7 +774,7 @@ func TestAppendTwosComplementInlineMatchesBigInt(t *testing.T) {
 			}
 			want, ok := twosOracle(v, width)
 			for _, order := range []binary.ByteOrder{binary.BigEndian, binary.LittleEndian} {
-				out, err := d.withExponent(-3).AppendTwosComplement([]byte{0xA5, 0x5A}, width, order)
+				out, err := AppendTwosComplement([]byte{0xA5, 0x5A}, d.withExponent(-3), width, order)
 				if !ok {
 					var detail *Error
 					if !errors.Is(err, ErrIntegerRange) || !errors.As(err, &detail) || detail.Op != "AppendTwosComplement" || !bytes.Equal(out, []byte{0xA5, 0x5A}) {
@@ -799,24 +813,24 @@ func TestInlineConversionsDoNotAllocate(t *testing.T) {
 	for name, f := range map[string]func(){
 		"FromRat(integer)":         func() { _, _ = FromRat(whole) },
 		"FromRat(money)":           func() { _, _ = FromRat(money) },
-		"FromRatToExponent(1/3)":   func() { _, _, _ = FromRatToExponent(third, -2, TiesToEven) },
+		"FromRatToExponent(1/3)":   func() { _, _, _ = (Context{rounding: TiesToEven}).FromRatToExponent(third, -2) },
 		"FromBigInt":               func() { _, _ = FromBigInt(integer) },
 		"BigInt(reused)":           func() { _, _ = New(42, 0).BigInt(z) },
 		"Rat(reused)":              func() { _, _ = d.Rat(zr) },
 		"Float64":                  func() { _, _ = d.Float64() },
-		"CompareFloat64":           func() { _, _ = d.CompareFloat64(12345.67) },
+		"CompareFloat64":           func() { _, _ = CompareFloat64(d, 12345.67) },
 		"FromFloat64(integer)":     func() { _, _ = FromFloat64(100) },
-		"FromFloat64ToExponent":    func() { _, _, _ = FromFloat64ToExponent(12345.678, -2, TiesToEven) },
-		"ParseToExponent":          func() { _, _, _ = ParseToExponent("12345.678", -2, TiesToEven) },
-		"ParseWithContext":         func() { _, _, _ = ParseWithContext("12345.678", Decimal128Context()) },
-		"AppendTwosComplement(16)": func() { _, _ = d.AppendTwosComplement(dst[:0], 16, binary.LittleEndian) },
-		"AppendScientific":         func() { _, _ = d.AppendScientific(dst[:0], 3, DisplayOptions{}) },
+		"FromFloat64ToExponent":    func() { _, _, _ = (Context{rounding: TiesToEven}).FromFloat64ToExponent(12345.678, -2) },
+		"ParseToExponent":          func() { _, _, _ = ParseToExponent((Context{rounding: TiesToEven}), "12345.678", -2) },
+		"ParseContext":             func() { _, _, _ = ParseContext(Decimal128(), "12345.678") },
+		"AppendTwosComplement(16)": func() { _, _ = AppendTwosComplement(dst[:0], d, 16, binary.LittleEndian) },
+		"AppendScientific":         func() { _, _ = ExactContext().AppendScientific(dst[:0], d, uint32(3)) },
 	} {
 		if n := testing.AllocsPerRun(100, f); n != 0 {
 			t.Errorf("%s: %v allocations", name, n)
 		}
 	}
-	if n := testing.AllocsPerRun(100, func() { _, _ = d.Scientific(3) }); n != 1 {
+	if n := testing.AllocsPerRun(100, func() { _, _ = d.Scientific(3, TiesToEven) }); n != 1 {
 		t.Errorf("Scientific: %v allocations, want the returned string only", n)
 	}
 }
@@ -828,6 +842,7 @@ func TestInlineConversionsDoNotAllocate(t *testing.T) {
 // the stack and on the heap, over random values and the carries at word,
 // limb and power-of-ten boundaries.
 func TestBinaryInterchangeKernelsMatchBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x62696e, 9))
 	one := big.NewInt(1)
 	var ingress, negative, stack, heap int
@@ -917,13 +932,14 @@ func TestBinaryInterchangeKernelsMatchBigInt(t *testing.T) {
 // against 64-bit arithmetic up to the largest count a 32-bit target can
 // hold, where the product 30·count would wrap an int.
 func TestLimbWordsDoesNotWrap(t *testing.T) {
+	t.Parallel()
 	counts := []int{0, 1, 2, 31, 32, 33, 63, 64, 65, 68, 69, 71_582_788, 71_582_789, 71_582_790, math.MaxInt32 / 4}
 	rng := rand.New(rand.NewPCG(0x77, 2))
 	for range 2000 {
 		counts = append(counts, rng.IntN(math.MaxInt32/4))
 	}
 	for _, count := range counts {
-		if want := (uint64(count)*30 + 63) / 64; uint64(limbWords(count)) != want || limbWords(count) < 0 {
+		if want := (uint64(count)*60 + 63) / 64; uint64(limbWords(count)) != want || limbWords(count) < 0 {
 			t.Fatalf("limbWords(%d) = %d, want %d", count, limbWords(count), want)
 		}
 	}
@@ -933,6 +949,7 @@ func TestLimbWordsDoesNotWrap(t *testing.T) {
 // and two-word paths to appendMagnitudeSlow and math/big across every minimal
 // byte width (0..16), both growing and reusing caller-owned capacity.
 func TestAppendMagnitudeFastPathsMatchSlow(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(20261207, 5))
 	var zeroHit, oneWordHit, twoWordHit, slowHit int
 	var byWidth [17]int
@@ -1004,6 +1021,148 @@ func TestAppendMagnitudeFastPathsMatchSlow(t *testing.T) {
 	for w, n := range byWidth {
 		if n == 0 {
 			t.Fatalf("vacuous appendMagnitude coverage for width %d bytes", w)
+		}
+	}
+}
+
+func TestCoefficientEndian128AllWidths(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(49, 99))
+	refBE := func(b []byte) uint128 {
+		var hi, lo uint64
+		for _, v := range b {
+			hi = hi<<8 | lo>>56
+			lo = lo<<8 | uint64(v)
+		}
+		return uint128{lo: lo, hi: hi}
+	}
+	refLE := func(b []byte) uint128 {
+		var hi, lo uint64
+		for i := len(b) - 1; i >= 0; i-- {
+			hi = hi<<8 | lo>>56
+			lo = lo<<8 | uint64(b[i])
+		}
+		return uint128{lo: lo, hi: hi}
+	}
+	if got := bigEndian128(nil); got != (uint128{}) {
+		t.Fatalf("bigEndian128(nil) = %v, want 0", got)
+	}
+	if got := littleEndian128(nil); got != (uint128{}) {
+		t.Fatalf("littleEndian128(nil) = %v, want 0", got)
+	}
+	for width := 1; width <= 16; width++ {
+		for trial := range 200 {
+			buf := make([]byte, width)
+			switch trial {
+			case 0:
+				// all zeros
+			case 1:
+				for i := range buf {
+					buf[i] = 0xFF
+				}
+			case 2:
+				for i := range buf {
+					buf[i] = byte(i + 1)
+				}
+			default:
+				for i := range buf {
+					buf[i] = byte(rng.Uint32())
+				}
+			}
+			wantBE := refBE(buf)
+			if got := bigEndian128(buf); got != wantBE {
+				t.Fatalf("width=%d bigEndian128(%x) = %+v, want %+v", width, buf, got, wantBE)
+			}
+			wantLE := refLE(buf)
+			if got := littleEndian128(buf); got != wantLE {
+				t.Fatalf("width=%d littleEndian128(%x) = %+v, want %+v", width, buf, got, wantLE)
+			}
+			if width <= 8 {
+				dst := make([]byte, width)
+				putBigEndianShort(dst, wantBE.lo)
+				if !bytes.Equal(dst, buf) {
+					t.Fatalf("width=%d putBigEndianShort(%x) = %x, want %x", width, wantBE.lo, dst, buf)
+				}
+			}
+		}
+	}
+}
+
+// TestSQLDecimalDecomposeComposeAllWidths exercises every byte width 0..24
+// through SQLDecimal.Decompose (nil, undersized, and reusing buffers) and
+// (*Decimal).Compose (onto both zero and populated slow receivers), pinning
+// results against math/big.
+func TestSQLDecimalDecomposeComposeAllWidths(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(49, 202))
+	slowSeed := MustParse(strings.Repeat("9", 50) + "E-7")
+	if slowSeed.slow == nil {
+		t.Fatal("slowSeed must be slow-band")
+	}
+	for width := 0; width <= 24; width++ {
+		for trial := range 20 {
+			raw := make([]byte, width)
+			switch trial {
+			case 0:
+				// all zeros (tests leading-zero / zero handling)
+			case 1:
+				for i := range raw {
+					raw[i] = 0xFF
+				}
+			case 2:
+				if width > 0 {
+					raw[0] = 0x80
+				}
+			default:
+				for i := range raw {
+					raw[i] = byte(rng.Uint32())
+				}
+				if width > 0 && raw[0] == 0 {
+					raw[0] = byte(1 + rng.IntN(255))
+				}
+			}
+			neg := trial%2 == 1
+			exp := int32(trial*7 - 40)
+			wantMag := new(big.Int).SetBytes(raw)
+			wantMin := wantMag.Bytes()
+			wantNeg := neg && wantMag.Sign() != 0
+
+			// Compose onto a fresh receiver and onto a populated slow receiver.
+			var dFresh Decimal
+			if err := dFresh.Compose(0, neg, raw, exp); err != nil {
+				t.Fatalf("width=%d Compose(fresh, %x): %v", width, raw, err)
+			}
+			dOver := slowSeed
+			if err := dOver.Compose(0, neg, raw, exp); err != nil {
+				t.Fatalf("width=%d Compose(slow, %x): %v", width, raw, err)
+			}
+			for _, d := range []Decimal{dFresh, dOver} {
+				if d.Exponent() != exp || (d.Sign() < 0) != wantNeg {
+					t.Fatalf("width=%d Compose(%x, neg=%t, exp=%d) -> %v", width, raw, neg, exp, d)
+				}
+				if got := new(big.Int).Abs(coefficientOracle(t, d)); got.Cmp(wantMag) != 0 {
+					t.Fatalf("width=%d Compose(%x) coeff=%s, want %s", width, raw, got, wantMag)
+				}
+				if len(wantMin) <= 16 && d.slow != nil {
+					t.Fatalf("width=%d Compose(%x) stayed slow-band", width, raw)
+				}
+			}
+
+			// Decompose with nil, undersized, and oversized buffers.
+			sd := SQLDecimal{Decimal: dFresh}
+			bufs := [][]byte{nil, make([]byte, 0, max(0, len(wantMin)-1)), make([]byte, 2, len(wantMin)+4)}
+			for bi, buf := range bufs {
+				form, gotNeg, coeff, gotExp := sd.Decompose(buf)
+				if form != 0 || gotNeg != wantNeg || gotExp != exp || !bytes.Equal(coeff, wantMin) {
+					t.Fatalf("width=%d buf#%d Decompose = (%d,%t,%x,%d), want (0,%t,%x,%d)", width, bi, form, gotNeg, coeff, gotExp, wantNeg, wantMin, exp)
+				}
+				if bi == 0 && len(wantMin) > 0 && cap(coeff) != len(wantMin) {
+					t.Fatalf("width=%d Decompose(nil) cap=%d, want %d", width, cap(coeff), len(wantMin))
+				}
+				if bi == 2 && len(wantMin) > 0 && &coeff[0] != &buf[0] {
+					t.Fatalf("width=%d Decompose(fit) did not reuse buf", width)
+				}
+			}
 		}
 	}
 }

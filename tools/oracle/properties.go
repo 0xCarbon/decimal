@@ -31,14 +31,18 @@ type lawOps struct {
 }
 
 var libraryOps = lawOps{
-	add:      decimal.Decimal.Add,
-	mul:      decimal.Decimal.Mul,
-	addCtx:   decimal.Decimal.AddWithContext,
+	add: decimal.Decimal.Add,
+	mul: decimal.Decimal.Mul,
+	addCtx: func(x, y decimal.Decimal, c decimal.Context) (decimal.Decimal, decimal.Conditions, error) {
+		return c.Add(x, y)
+	},
 	quantize: decimal.Decimal.Quantize,
-	toPrec:   decimal.Decimal.RoundToPrecision,
-	reduce:   decimal.Decimal.Reduce,
-	compare:  decimal.Decimal.Compare,
-	text:     decimal.Decimal.String,
+	toPrec: func(x decimal.Decimal, p uint32, m decimal.RoundingMode) (decimal.Decimal, decimal.Conditions, error) {
+		return ctx(int(p), m).RoundToPrecision(x)
+	},
+	reduce:  decimal.Decimal.Reduce,
+	compare: decimal.Decimal.Compare,
+	text:    decimal.Decimal.String,
 }
 
 // law is one property: it checks one generated case and describes a

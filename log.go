@@ -2,80 +2,87 @@
 
 package decimal
 
+import "github.com/0xCarbon/decimal/core/ball"
+
 const (
-	lnRemedy    = "non-terminating logarithm: supply a finite-precision context (LnWithContext)"
-	log10Remedy = "non-terminating logarithm: supply a finite-precision context (Log10WithContext)"
+	lnRemedy    = "non-terminating logarithm: supply a finite-precision context (Context.Ln)"
+	log10Remedy = "non-terminating logarithm: supply a finite-precision context (Context.Log10)"
 )
 
-// Ln returns the natural logarithm of d exactly: Ln(1) is 0. Every other
-// positive d has an irrational logarithm and returns a *Error with
-// Condition Inexact and a remedy naming LnWithContext. A negative d returns
-// ErrInvalidOperation and zero returns ErrDivisionByZero, since the finite
-// value space has no infinite pole.
-func (d Decimal) Ln() (Decimal, error) {
-	result, _, err := d.ln(Context{}, Budget{}, false, "Ln")
-	return result, err
+// Ln rounds ln d once to c's precision in c's mode, with guards and traps.
+// Ln(1) is exactly 0E0; every other positive input is inexact, so ExactContext
+// and Exact mode refuse it. Negative d returns ErrInvalidOperation and zero
+// returns ErrDivisionByZero.
+func (c Context) Ln(d Decimal) (Decimal, Conditions, error) {
+	return d.ln(c, nil, false, "Context.Ln")
 }
 
-// LnWithContext rounds ln d once to the context precision in the context's
-// mode, with guards and traps. Ln(1) is exactly 0E0; every other result is
-// inexact, so the Exact mode refuses it. Context{} behaves as Ln.
-func (d Decimal) LnWithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.ln(ctx, ctx.Budget(), false, "LnWithContext")
+// Log10 rounds log10 d once to c's precision in c's mode, with guards and
+// traps. For a power of ten 10^k it is the exact integer k at exponent 0 (or
+// rounded to c's precision); every other positive d is inexact. Negative d
+// returns ErrInvalidOperation and zero returns ErrDivisionByZero.
+func (c Context) Log10(d Decimal) (Decimal, Conditions, error) {
+	return d.ln(c, nil, true, "Context.Log10")
 }
 
-// Log10 returns the base-ten logarithm of d exactly. For a power of ten
-// 10^k it is the integer k at exponent 0; every other positive d has an
-// irrational logarithm and returns a *Error with Condition Inexact
-// and a remedy naming Log10WithContext. A negative d returns
-// ErrInvalidOperation and zero returns ErrDivisionByZero.
-func (d Decimal) Log10() (Decimal, error) {
-	result, _, err := d.ln(Context{}, Budget{}, true, "Log10")
-	return result, err
-}
-
-// Log10WithContext rounds log10 d once to the context precision in the
-// context's mode, with guards and traps. The exact integer of a power of
-// ten keeps exponent 0 when it fits the precision and otherwise loses only
-// zeros (Rounded) or rounds as any other value.
-func (d Decimal) Log10WithContext(ctx Context) (Decimal, Conditions, error) {
-	return d.ln(ctx, ctx.Budget(), true, "Log10WithContext")
-}
-
-func (d Decimal) ln(ctx Context, budget Budget, ten bool, op string) (Decimal, Conditions, error) {
-	ev := newEvaluator(budget)
-	return ev.ln(d, ctx, ten, op)
-}
-
-func (ev *evaluator) ln(x Decimal, ctx Context, ten bool, op string) (Decimal, Conditions, error) {
+func (d Decimal) ln(ctx Context, ws *ball.Workspace, ten bool, op string) (Decimal, Conditions, error) {
 	switch {
-	case x.isZero():
+	case d.isZero():
 		return contextFailure(op, ErrDivisionByZero)
-	case x.negative():
+	case d.negative():
 		return contextFailure(op, ErrInvalidOperation)
 	}
-	pr := evalProblem{kind: evalLn}
-	if ten {
-		pr.kind = evalLog10
+
+	budget := ctx.Budget()
+	meter := newEvaluationMeter(budget)
+	k, unit, status := isPowerOf10(d, &meter)
+	if status.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, status)
 	}
-	v := coefficientViewOf(x)
-	digits, _ := arithmeticDigits(&v)
-	pr.ln = ev.newLnInput(v, digits, int64(x.exponent()))
-	if !ev.ok() {
-		return ev.failure(op)
-	}
-	if pr.ln.unit {
-		// x = 10^k: ln 1 = 0 and log10 x = k, exact at exponent 0.
-		k := pr.ln.k
+	if unit {
 		if k == 0 {
-			return ev.finishZero(op)
+			return ballFinishExactZero(budget, op)
 		}
 		if ten {
-			var buf [4]uint32
-			n := evalSmall(buf[:], uint64(max(k, -k)), false)
-			return ev.finishExact(buf[:len(n.m):len(buf)], 0, 0, k < 0, &ctx, op)
+			return ballFinishExactInt64(k, ctx, budget, op)
 		}
+		// Ln(10^k) = k * ln(10) is irrational for k != 0.
+		if ctx.precision == 0 {
+			return Decimal{}, 0, conditionError(op, Inexact, lnRemedy)
+		}
+		if ctx.rounding == Exact {
+			return contextExactRefusal(op)
+		}
+		p := ctx.precision
+		if p <= 16 {
+			b := ball.Ball128FromInt64(k).Mul(ball.Ln10_128())
+			if lo, hi, e10, neg, _, dir, ok := b.RoundToDecimalInline(p, ctx.rounding); ok {
+				if res, cond, err, done := ballFinishInline(lo, hi, e10, neg, dir, 64, ctx, op); done {
+					return res, cond, err
+				}
+			}
+		} else if p <= 34 {
+			b := ball.Ball256FromInt64(k).Mul(ball.Ln10_256())
+			if lo, hi, e10, neg, _, dir, ok := b.RoundToDecimalInline(p, ctx.rounding); ok {
+				if res, cond, err, done := ballFinishInline(lo, hi, e10, neg, dir, 128, ctx, op); done {
+					return res, cond, err
+				}
+			}
+		}
+		return ballCertify(ws, ctx, budget, op, 0, k < 0, func(w *ball.Workspace, precBits int) (ball.Ball, ballRange) {
+			ln10 := ball.Ln10(w, precBits+48)
+			var uk uint64
+			if k < 0 {
+				uk = uint64(-k)
+			} else {
+				uk = uint64(k)
+			}
+			res := ball.MulUint64(w, ln10, uk, precBits)
+			res.Negative = k < 0
+			return res, ballRangeOK
+		})
 	}
+
 	if ctx.precision == 0 {
 		remedy := lnRemedy
 		if ten {
@@ -86,5 +93,70 @@ func (ev *evaluator) ln(x Decimal, ctx Context, ten bool, op string) (Decimal, C
 	if ctx.rounding == Exact {
 		return contextExactRefusal(op)
 	}
-	return ev.certify(&pr, &ctx, op)
+
+	// Tier-1 zero-alloc fast path for inline operands at p <= 34.
+	if d.slow == nil {
+		p := ctx.precision
+		if p <= 16 {
+			x128 := ball.FromDecimalInline128(d.words.lo, d.words.hi, d.exponent(), false)
+			var b ball.Ball128
+			if ten {
+				b = x128.Log10()
+			} else {
+				b = x128.Ln()
+			}
+			if lo, hi, e10, neg, _, dir, ok := b.RoundToDecimalInline(p, ctx.rounding); ok {
+				if res, cond, err, done := ballFinishInline(lo, hi, e10, neg, dir, 64, ctx, op); done {
+					return res, cond, err
+				}
+			}
+		} else if p <= 34 {
+			x256 := ball.FromDecimalInline256(d.words.lo, d.words.hi, d.exponent(), false)
+			var b ball.Ball256
+			if ten {
+				b = x256.Log10()
+			} else {
+				b = x256.Ln()
+			}
+			if lo, hi, e10, neg, _, dir, ok := b.RoundToDecimalInline(p, ctx.rounding); ok {
+				if res, cond, err, done := ballFinishInline(lo, hi, e10, neg, dir, 128, ctx, op); done {
+					return res, cond, err
+				}
+			}
+		}
+	}
+
+	// For slow operands very close to 1 (|x - 1| < 10^-12), extract exact
+	// delta = x - 1 directly in decimal to avoid cancellation.
+	delta, nearOne, status := nearOneDelta(d, &meter)
+	if status.code != 0 {
+		return Decimal{}, 0, evaluationFailure(op, status)
+	}
+	if nearOne {
+		// ln(1 + delta) = 2 * atanh(delta / (2 + delta)); no cancellation!
+		remBudget := budget
+		if budget.MaxWork != 0 {
+			remBudget.MaxWork = meter.remaining
+		}
+		return ballCertify(ws, ctx, remBudget, op, 0, delta.negative(), func(w *ball.Workspace, precBits int) (ball.Ball, ballRange) {
+			workP := precBits + 48
+			db := decimalToBall(w, delta, workP)
+			two := ball.FromUint64(w, 2, false)
+			z := ball.Div(w, db, ball.Add(w, two, db, workP), workP)
+			lnVal := ball.Atanh(w, z, workP).ScalePow2(1)
+			if ten {
+				return ball.Div(w, lnVal, ball.Ln10(w, workP), precBits), ballRangeOK
+			}
+			return ball.Round(w, lnVal, precBits), ballRangeOK
+		})
+	}
+
+	// Tier-2 arbitrary-precision certification.
+	return ballCertify(ws, ctx, budget, op, 0, false, func(w *ball.Workspace, precBits int) (ball.Ball, ballRange) {
+		x := decimalToBall(w, d, precBits+64)
+		if ten {
+			return ball.Log10(w, x, precBits), ballRangeOK
+		}
+		return ball.Ln(w, x, precBits), ballRangeOK
+	})
 }

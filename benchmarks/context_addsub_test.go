@@ -8,62 +8,27 @@ import (
 	"testing"
 
 	decimal "github.com/0xCarbon/decimal"
+	"github.com/0xCarbon/decimal/benchmarks/workloads"
 )
 
 var contextAddSink decimal.Decimal
 
-// contextAddOracle rounds the exact sum x+y to p digits with TiesToEven
-// using only math/big integers, and returns the coefficient digits, the
-// exponent and the conditions (Inexact, Rounded and the direction)
-// that AddWithContext must report.
 func contextAddOracle(x, y *big.Int, ex, ey int64, p int) (string, int64, decimal.Conditions) {
-	e := min(ex, ey)
-	ten := big.NewInt(10)
-	exact := new(big.Int).Add(
-		new(big.Int).Mul(x, new(big.Int).Exp(ten, big.NewInt(ex-e), nil)),
-		new(big.Int).Mul(y, new(big.Int).Exp(ten, big.NewInt(ey-e), nil)))
-	negative := exact.Sign() < 0
-	exact.Abs(exact)
-	text := exact.String()
-	if len(text) <= p {
-		return text, e, 0
-	}
-	cut := len(text) - p
-	quotient, remainder := new(big.Int).QuoRem(exact, new(big.Int).Exp(ten, big.NewInt(int64(cut)), nil), new(big.Int))
-	half := new(big.Int).Mul(remainder, big.NewInt(2)).Cmp(new(big.Int).Exp(ten, big.NewInt(int64(cut)), nil))
-	conditions := decimal.Rounded
-	up := half > 0 || half == 0 && quotient.Bit(0) == 1
-	if remainder.Sign() != 0 {
-		conditions |= decimal.Inexact
-		if up != negative {
-			conditions |= decimal.Increased
-		} else {
-			conditions |= decimal.Decreased
-		}
-	}
-	if up {
-		quotient.Add(quotient, big.NewInt(1))
-	}
-	e += int64(cut)
-	if digits := quotient.String(); len(digits) > p {
-		quotient.Quo(quotient, ten)
-		e++
-	}
-	return quotient.String(), e, conditions
+	return workloads.ContextAddOracle(x, y, ex, ey, p)
 }
 
 // BenchmarkContextAddGap measures context Add at p=34 as the exponent gap
-// between the operands grows, through AddWithContext with a context budget
-// under a generous work cap and through AddWithContext: a remote nonzero
+// between the operands grows, through Context.Add with a context budget
+// under a generous work cap and without a budget: a remote nonzero
 // operand (1E+g + −7.25, a borrow into the sticky digit), a zero far below
 // the rounding position (1.5 + 0E−g) and a zero far above it
 // (1E+g + 0). Every result is first checked against a math/big oracle.
 func BenchmarkContextAddGap(b *testing.B) {
-	ctx, err := decimal.NewContext(34, decimal.TiesToEven, nil, 0)
+	ctx, err := decimal.NewContext(decimal.ContextConfig{Precision: 34, Rounding: decimal.TiesToEven})
 	if err != nil {
 		b.Fatal(err)
 	}
-	budget := decimal.Budget{MaxWork: 1 << 40}
+	ctxBudget := ctx.WithBudget(decimal.Budget{MaxWork: 1 << 40})
 	type fixture struct {
 		name   string
 		x, y   decimal.Decimal
@@ -84,18 +49,18 @@ func BenchmarkContextAddGap(b *testing.B) {
 					b.Fatalf("%s %s g=%d: %v e%d %v %v; math/big %v e%d %v", form, f.name, gap, got, got.Exponent(), gotConditions, err, want, exponent, conditions)
 				}
 			}
-			got, gotConditions, err := f.x.AddWithContext(f.y, ctx.WithBudget(budget))
+			got, gotConditions, err := ctxBudget.Add(f.x, f.y)
 			check(got, gotConditions, err, "budget")
-			got, gotConditions, err = f.x.AddWithContext(f.y, ctx)
+			got, gotConditions, err = ctx.Add(f.x, f.y)
 			check(got, gotConditions, err, "nobudget")
 			b.Run("budget/"+f.name+"/g"+g, func(b *testing.B) {
 				for b.Loop() {
-					contextAddSink, _, _ = f.x.AddWithContext(f.y, ctx.WithBudget(budget))
+					contextAddSink, _, _ = ctxBudget.Add(f.x, f.y)
 				}
 			})
 			b.Run("nobudget/"+f.name+"/g"+g, func(b *testing.B) {
 				for b.Loop() {
-					contextAddSink, _, _ = f.x.AddWithContext(f.y, ctx)
+					contextAddSink, _, _ = ctx.Add(f.x, f.y)
 				}
 			})
 		}
@@ -105,12 +70,11 @@ func BenchmarkContextAddGap(b *testing.B) {
 // BenchmarkContextAddNear measures context Add at Decimal128 where no
 // far-operand reduction can fire: near 37- and
 // 33-digit operands whose sum rounds, and an exact fit (12.5 + 0.0000001),
-// through AddWithContext with a context budget under a generous work cap
-// and through
-// AddWithContext. Every result is first checked against a math/big oracle.
+// through Context.Add with a context budget under a generous work cap
+// and without a budget. Every result is first checked against a math/big oracle.
 func BenchmarkContextAddNear(b *testing.B) {
-	ctx := decimal.Decimal128Context()
-	budget := decimal.Budget{MaxWork: 1 << 40}
+	ctx := decimal.Decimal128()
+	ctxBudget := ctx.WithBudget(decimal.Budget{MaxWork: 1 << 40})
 	coefficient := func(s string) *big.Int {
 		v, ok := new(big.Int).SetString(s, 10)
 		if !ok {
@@ -133,9 +97,9 @@ func BenchmarkContextAddNear(b *testing.B) {
 		want := decimal.MustParse(digits + "E" + strconv.FormatInt(exponent, 10))
 		for form, run := range map[string]func() (decimal.Decimal, decimal.Conditions, error){
 			"budget": func() (decimal.Decimal, decimal.Conditions, error) {
-				return x.AddWithContext(y, ctx.WithBudget(budget))
+				return ctxBudget.Add(x, y)
 			},
-			"nobudget": func() (decimal.Decimal, decimal.Conditions, error) { return x.AddWithContext(y, ctx) },
+			"nobudget": func() (decimal.Decimal, decimal.Conditions, error) { return ctx.Add(x, y) },
 		} {
 			got, gotConditions, err := run()
 			if err != nil || !got.Equal(want) || got.Exponent() != want.Exponent() || gotConditions != conditions {
@@ -144,12 +108,12 @@ func BenchmarkContextAddNear(b *testing.B) {
 		}
 		b.Run("budget/"+f.name, func(b *testing.B) {
 			for b.Loop() {
-				contextAddSink, _, _ = x.AddWithContext(y, ctx.WithBudget(budget))
+				contextAddSink, _, _ = ctxBudget.Add(x, y)
 			}
 		})
 		b.Run("nobudget/"+f.name, func(b *testing.B) {
 			for b.Loop() {
-				contextAddSink, _, _ = x.AddWithContext(y, ctx)
+				contextAddSink, _, _ = ctx.Add(x, y)
 			}
 		})
 	}

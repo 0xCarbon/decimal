@@ -34,8 +34,6 @@ const (
 	classAdopted   = "adopted"
 	classExclusion = "intentional-exclusion"
 	classRederived = "divergence-re-derived"
-	classBeta      = "corpus-beta"
-	classDefect    = "defect"
 )
 
 // corpusManifest is schema 2 of testdata/dectest/manifest.json.

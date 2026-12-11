@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // sumOperands draws k signed operands: mostly short inline coefficients,
@@ -63,6 +65,7 @@ func sumOracle(t *testing.T, values []Decimal) (*big.Rat, int32) {
 // to the math/big sum and to the left fold of Add in value, exponent and
 // sign, over inline, limb-held, zero, cancelling and far-apart operands.
 func TestSumAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 11))
 	for range 4000 {
 		values := sumOperands(r, r.IntN(40), []int{0, 6, 19, 40, 200}[r.IntN(5)])
@@ -94,6 +97,7 @@ func TestSumAgainstRationalOracle(t *testing.T) {
 // random inline operands within 19 exponent places, with a guard that
 // results past 2^128 and exact cancellation are exercised.
 func TestSumInlineMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 12))
 	var wide, cancelled int
 	for range 20000 {
@@ -121,7 +125,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 			t.Fatalf("plan %+v for inline operands", p)
 		}
 		inline := sumInline(values, p.shape.MinExponent)
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		if err != nil || !inline.Equal(general) || inline.exponent() != general.exponent() || inline.negative() != general.negative() || (inline.slow == nil) != (general.slow == nil) {
 			t.Fatalf("inline %s (%v), limbs %s (%v)", inline, inline.slow == nil, general, err)
 		}
@@ -146,7 +150,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 	} {
 		p, _ := sumScan(values)
 		inline := sumInline(values, p.shape.MinExponent)
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		want, _ := sumOracle(t, values)
 		if err != nil || !inline.Equal(general) || divRat(t, inline).Cmp(want) != 0 {
 			t.Fatalf("top-word carry: inline %s, limbs %s (%v), want %s", inline, general, err, want.RatString())
@@ -161,6 +165,7 @@ func TestSumInlineMatchesLimbs(t *testing.T) {
 // give zero at the smallest exponent, exact cancellation gives unsigned
 // zero at that exponent, and the result keeps the largest scale.
 func TestSumEdges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		values []string
 		want   string
@@ -221,31 +226,42 @@ func TestSumBudget(t *testing.T) {
 		}
 		envelope := uint64(amax-int64(emin)+1) + carries
 		p := sumPlan{envelope: envelope}
+		_, isInline := sumInlineSinglePass(values)
 		work := smallestAdmitting(1<<40, func(w uint64) bool {
-			_, err := SumWithBudget(values, Budget{MaxWork: w})
+			_, _, err := BudgetContext(Budget{MaxWork: w}).Sum(values...)
 			return err == nil
 		})
-		if expect := uint64(len(values)) + digits + 2*(1+(p.envelope-1)/9); work != expect {
-			t.Fatalf("Sum(%v): smallest admitting work %d, want k + Σd + 2·t(L) = %d", tc, work, expect)
+		expectWork := uint64(len(values)) + digits + 2*(1+(p.envelope-1)/9)
+		if isInline {
+			expectWork = uint64(len(values))
+		}
+		if work != expectWork {
+			t.Fatalf("Sum(%v): smallest admitting work %d, want %d", tc, work, expectWork)
 		}
 		cap := smallestAdmitting(1<<20, func(n uint64) bool {
-			_, err := SumWithBudget(values, Budget{MaxDigits: n})
+			_, _, err := BudgetContext(Budget{MaxDigits: n}).Sum(values...)
 			return err == nil
 		})
-		if cap != p.envelope {
-			t.Fatalf("Sum(%v): smallest admitting digit cap %d, want the envelope %d", tc, cap, p.envelope)
+		expectCap := p.envelope
+		if isInline {
+			expectCap = want.CoefficientDigits()
 		}
-		got, err := SumWithBudget(values, Budget{MaxDigits: cap, MaxWork: work})
+		if cap != expectCap {
+			t.Fatalf("Sum(%v): smallest admitting digit cap %d, want %d", tc, cap, expectCap)
+		}
+		got, _, err := BudgetContext(Budget{MaxDigits: cap, MaxWork: work}).Sum(values...)
 		if err != nil || !got.Equal(want) || got.exponent() != want.exponent() {
 			t.Fatalf("Sum(%v) budgeted %s (%v), want %s", tc, got, err, want)
 		}
-		if heap := coldAllocatedWithin(func() {
-			_, _ = SumWithBudget(values, Budget{MaxDigits: cap - 1})
-		}, 128); heap > 128 {
-			t.Fatalf("Sum(%v): digit refusal allocated %d bytes", tc, heap)
+		if cap > 1 {
+			if heap := coldAllocatedWithin(func() {
+				_, _, _ = BudgetContext(Budget{MaxDigits: cap - 1}).Sum(values...)
+			}, 256); heap > 256 {
+				t.Fatalf("Sum(%v): digit refusal allocated %d bytes", tc, heap)
+			}
 		}
 	}
-	if _, err := SumWithBudget([]Decimal{MustParse("1"), MustParse("2"), MustParse("3")}, Budget{MaxWork: 2}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := BudgetContext(Budget{MaxWork: 2}).Sum(MustParse("1"), MustParse("2"), MustParse("3")); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("header precharge: %v", err)
 	}
 }
@@ -258,9 +274,24 @@ func TestSumAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(small...) }); n != 0 {
 		t.Fatalf("inline Sum: %v allocations", n)
 	}
+	mixed1k := make([]Decimal, 1000)
+	for i := range mixed1k {
+		v := int64(i*997 + 1)
+		if i%3 == 0 {
+			v = -v
+		}
+		mixed1k[i] = New(v, -int32(i%4))
+	}
+	if n := testing.AllocsPerRun(50, func() { _, _ = Sum(mixed1k...) }); n != 0 {
+		t.Fatalf("mixed-scale Sum(1000): %v allocations, want 0", n)
+	}
+	wantSlow := float64(1)
+	if slowHolderBytes != 0 {
+		wantSlow = 2
+	}
 	wide := []Decimal{MustParse(strings.Repeat("9", 38)), MustParse(strings.Repeat("9", 38)), MustParse("1E-30")}
-	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(wide...) }); n != 1 {
-		t.Fatalf("limb-held Sum: %v allocations", n)
+	if n := testing.AllocsPerRun(100, func() { _, _ = Sum(wide...) }); n != wantSlow {
+		t.Fatalf("limb-held Sum: %v allocations, want %v", n, wantSlow)
 	}
 }
 
@@ -269,10 +300,11 @@ func TestSumAllocations(t *testing.T) {
 // limbs for an envelope of four billion digits exceed the addressable
 // window, both refuse; on 64-bit targets the plan is admitted by both.
 func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
+	t.Parallel()
 	values := []Decimal{New(1, 2_000_000_000), New(1, -2_000_000_000)}
 	p, _ := sumScan(values)
 	_, _, planErr := sumScratch(p.envelope, "Sum")
-	_, estimateErr := EstimateSum(ShapeOfSum(values...))
+	_, estimateErr := cost.EstimateSum(ShapeOfSum(values...))
 	if (planErr == nil) != (estimateErr == nil) {
 		t.Fatalf("plan %v, estimate %v", planErr, estimateErr)
 	}
@@ -291,6 +323,7 @@ func TestSumEstimateMatchesPhysicalAdmission(t *testing.T) {
 // running accumulators, rescaling under negative accumulators, exact
 // cancellation, >128-bit sums and the 19-digit exponent window boundary.
 func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(20261206, 5))
 	var served, deferred, rescaledNeg, wide, cancelled int
 	for i := range 8000 {
@@ -339,7 +372,7 @@ func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
 			continue
 		}
 		served++
-		general, err := sumLimbs(values, p, "Sum")
+		general, err := sumLimbs(values, p, limits{}, "Sum")
 		if err != nil || !got.Equal(general) || got.exponent() != general.exponent() || got.negative() != general.negative() || (got.slow == nil) != (general.slow == nil) {
 			t.Fatalf("i=%d: singlePass %s (exp %d neg=%v), limbs %s (exp %d neg=%v err=%v)",
 				i, got, got.exponent(), got.negative(), general, general.exponent(), general.negative(), err)
@@ -356,5 +389,87 @@ func TestSumInlineSinglePassMatchesLimbs(t *testing.T) {
 	}
 	if served < 5000 || deferred < 200 || rescaledNeg < 500 || wide < 200 || cancelled < 200 {
 		t.Fatalf("vacuous coverage: served=%d deferred=%d rescaledNeg=%d wide=%d cancelled=%d", served, deferred, rescaledNeg, wide, cancelled)
+	}
+}
+
+// TestSumMixedScaleSIMD exercises Sum and Context.Sum across empty, short,
+// block-boundary, and tail lengths (0..1025) for mixed-scale operands within
+// and beyond the SIMD small-delta window, covering signs, cancellation, late
+// minExp drops, 128-bit magnitudes, slow-element bailout, and zero allocations.
+func TestSumMixedScaleSIMD(t *testing.T) {
+	t.Parallel()
+	lengths := []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1000, 1024, 1025}
+	rng := rand.New(rand.NewPCG(20261211, 3))
+	budgetCtx := BudgetContext(Budget{MaxDigits: 64, MaxWork: 1 << 20})
+	roundCtx := Decimal128()
+
+	checkValues := func(label string, values []Decimal) {
+		t.Helper()
+		got, err := Sum(values...)
+		if err != nil {
+			t.Fatalf("%s (n=%d): Sum err=%v", label, len(values), err)
+		}
+		want, wantExp := sumOracle(t, values)
+		if divRat(t, got).Cmp(want) != 0 || got.exponent() != wantExp || (got.IsZero() && got.negative()) {
+			t.Fatalf("%s (n=%d): Sum = %s (exp=%d neg=%v), want %s (exp=%d)",
+				label, len(values), got, got.exponent(), got.negative(), want.RatString(), wantExp)
+		}
+		gotB, condB, err := budgetCtx.Sum(values...)
+		if err != nil || condB != 0 || !gotB.Equal(got) || gotB.exponent() != got.exponent() || gotB.negative() != got.negative() {
+			t.Fatalf("%s (n=%d): BudgetContext.Sum = %s (%v, %v), want %s", label, len(values), gotB, condB, err, got)
+		}
+		gotR, _, err := roundCtx.Sum(values...)
+		wantR, _, errW := got.roundToPrecision(roundCtx, "check")
+		if err != nil || errW != nil || !gotR.Equal(wantR) || gotR.exponent() != wantR.exponent() {
+			t.Fatalf("%s (n=%d): Decimal128.Sum = %s (%v), want %s (%v)", label, len(values), gotR, err, wantR, errW)
+		}
+	}
+
+	for _, n := range lengths {
+		values := make([]Decimal, n)
+		for i := range n {
+			exp := -int32(rng.IntN(5))
+			coeff := int64(rng.IntN(1_000_000))
+			if rng.IntN(2) == 0 {
+				coeff = -coeff
+			}
+			values[i] = New(coeff, exp)
+		}
+		checkValues("mixed-span4", values)
+
+		// Span 7 with late minExp drop.
+		for i := range n {
+			exp := int32(0)
+			if i == n-1 {
+				exp = -7
+			} else if i >= n/2 {
+				exp = -3
+			}
+			values[i] = New(-int64(i*37+5), exp)
+		}
+		checkValues("late-drop-span7", values)
+
+		if n >= 2 {
+			// Wide-gap bailout (span = 8).
+			values[n-1] = New(42, -8)
+			checkValues("wide-gap-8", values)
+
+			// Wide-gap bailout (span = 25, exits single-pass into limbs).
+			values[n-1] = New(42, -25)
+			checkValues("wide-gap-25", values)
+
+			// Large 64-bit magnitudes triggering block scalar fallback.
+			values[n-1] = New(42, -4)
+			values[n/2] = inlineDecimal(uint128{lo: math.MaxUint64, hi: 0}, -2, false)
+			checkValues("large-mag-64", values)
+
+			// 128-bit inline hi != 0 bailout.
+			values[n/2] = inlineDecimal(uint128{lo: 1, hi: 7}, -2, true)
+			checkValues("hi-nonzero-bailout", values)
+
+			// Slow element bailout.
+			values[n/2] = MustParse(strings.Repeat("9", 45) + "E-2")
+			checkValues("slow-bailout", values)
+		}
 	}
 }

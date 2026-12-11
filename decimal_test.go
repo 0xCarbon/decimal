@@ -30,12 +30,12 @@ import (
 // read-only limb cursor and never depend on this decimal string.
 func (d Decimal) coefficientDigits() string {
 	if d.slow != nil {
-		limbs := d.slow.limbs
-		out := strconv.AppendUint(nil, uint64(limbs[len(limbs)-1]), 10)
+		limbs := d.slowLimbs()
+		out := strconv.AppendUint(nil, limbs[len(limbs)-1], 10)
 		for i := len(limbs) - 1; i > 0; i-- {
-			var block [9]byte
+			var block [18]byte
 			n := limbs[i-1]
-			for j := 8; j >= 0; j-- {
+			for j := 17; j >= 0; j-- {
 				block[j] = byte(n%10) + '0'
 				n /= 10
 			}
@@ -46,21 +46,13 @@ func (d Decimal) coefficientDigits() string {
 	if d.words.hi == 0 {
 		return strconv.FormatUint(d.words.lo, 10)
 	}
-	var chunks [5]uint32
-	n := 0
-	hi, lo := d.words.hi, d.words.lo
-	for hi != 0 || lo != 0 {
-		qhi, rem := bits.Div64(0, hi, 1_000_000_000)
-		qlo, digit := bits.Div64(rem, lo, 1_000_000_000)
-		chunks[n] = uint32(digit)
-		n++
-		hi, lo = qhi, qlo
-	}
-	out := strconv.AppendUint(nil, uint64(chunks[n-1]), 10)
+	var chunks [3]uint64
+	n := wordLimbs(&chunks, d.words.hi, d.words.lo)
+	out := strconv.AppendUint(nil, chunks[n-1], 10)
 	for i := n - 1; i > 0; i-- {
-		var block [9]byte
+		var block [18]byte
 		v := chunks[i-1]
-		for j := 8; j >= 0; j-- {
+		for j := 17; j >= 0; j-- {
 			block[j] = byte(v%10) + '0'
 			v /= 10
 		}
@@ -70,6 +62,7 @@ func (d Decimal) coefficientDigits() string {
 }
 
 func TestNewPreservesCohortAndUnsignedZero(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		input    int64
@@ -102,6 +95,7 @@ func TestNewPreservesCohortAndUnsignedZero(t *testing.T) {
 }
 
 func TestInlineCoefficientDigitsAgainstBigInt(t *testing.T) {
+	t.Parallel()
 	values := []uint128{{0, 0}, {math.MaxUint64, 0}, {0, 1}, {math.MaxUint64, math.MaxUint64}}
 	for _, words := range values {
 		d := inlineDecimal(words, 0, false)
@@ -115,6 +109,7 @@ func TestInlineCoefficientDigitsAgainstBigInt(t *testing.T) {
 }
 
 func TestParseAcceptedLiberalForms(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ input, canonical string }{
 		{"+5", "5"},
 		{".5", "0.5"},
@@ -129,7 +124,7 @@ func TestParseAcceptedLiberalForms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", tc.input, err)
 		}
-		text, err := got.Text(0)
+		text, err := got.Text()
 		if err != nil || text != tc.canonical {
 			t.Fatalf("Parse(%q).Text(0) = %q, %v; want %q", tc.input, text, err, tc.canonical)
 		}
@@ -137,6 +132,7 @@ func TestParseAcceptedLiberalForms(t *testing.T) {
 }
 
 func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ input, canonical string }{
 		{"-0", "0"}, {"-0.00", "0.00"}, {"-0E+9", "0E+9"},
 	} {
@@ -144,7 +140,7 @@ func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", tc.input, err)
 		}
-		text, err := got.Text(0)
+		text, err := got.Text()
 		if err != nil || text != tc.canonical || got.negative() {
 			t.Fatalf("Parse(%q) = %q, negative %v, error %v; want %q unsigned", tc.input, text, got.negative(), err, tc.canonical)
 		}
@@ -152,16 +148,17 @@ func TestParsedNegativeZeroEmitsUnsigned(t *testing.T) {
 }
 
 func TestParseAndParseWithZeroBudgetEquivalent(t *testing.T) {
+	t.Parallel()
 	inputs := []string{"", "1.2300", "+5", "-0.00", "1E+2147483648", "NaN", "1e999999999", "1234567890123456789012345678901234567890"}
 	for _, input := range inputs {
 		plain, plainErr := Parse(input)
-		budgeted, _, budgetErr := ParseWithContext(input, Context{})
+		budgeted, _, budgetErr := ParseContext(Context{}, input)
 		if (plainErr == nil) != (budgetErr == nil) {
 			t.Fatalf("%q: Parse error %v, zero-budget error %v", input, plainErr, budgetErr)
 		}
 		if plainErr != nil {
 			var left, right *Error
-			if !errors.As(plainErr, &left) || !errors.As(budgetErr, &right) || left.Condition != right.Condition || left.Input != right.Input || left.Op != "Parse" || right.Op != "ParseWithContext" {
+			if !errors.As(plainErr, &left) || !errors.As(budgetErr, &right) || left.Condition != right.Condition || left.Input != right.Input || left.Op != "Parse" || right.Op != "ParseContext" {
 				t.Fatalf("%q: mismatched Error pair: %v / %v", input, plainErr, budgetErr)
 			}
 			for _, code := range []ErrorCode{ErrConversionSyntax, ErrExponentRange, ErrInsufficientStorage} {
@@ -178,6 +175,7 @@ func TestParseAndParseWithZeroBudgetEquivalent(t *testing.T) {
 }
 
 func TestCanonicalRoundTripCohortProperty(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20260923))
 	values := []Decimal{Zero(), New(0, -20), New(0, 20), MustParse("1.2300"), MustParse("1234567890123456789012345678901234567890.00")}
 	for range 500 {
@@ -188,7 +186,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 		values = append(values, New(coefficient, int32(rng.Intn(41)-20)))
 	}
 	for _, original := range values {
-		text, err := original.Text(0)
+		text, err := original.Text()
 		if err != nil {
 			t.Fatalf("Text(%+v): %v", original, err)
 		}
@@ -196,7 +194,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(Text(%+v)=%q): %v", original, text, err)
 		}
-		again, err := parsed.Text(0)
+		again, err := parsed.Text()
 		if err != nil || again != text || parsed.negative() != original.negative() || parsed.exponent() != original.exponent() || parsed.coefficientDigits() != original.coefficientDigits() {
 			t.Fatalf("round-trip changed cohort: %q -> %q; before %+v, after %+v, error %v", text, again, original, parsed, err)
 		}
@@ -204,6 +202,7 @@ func TestCanonicalRoundTripCohortProperty(t *testing.T) {
 }
 
 func TestSortFuncCompareNumericOrder(t *testing.T) {
+	t.Parallel()
 	values := []Decimal{MustParse("1.00"), MustParse("-1.5"), MustParse("2"), MustParse("0.00"), MustParse("-2.0")}
 	slices.SortFunc(values, Decimal.Compare)
 	want := []string{"-2.0", "-1.5", "0.00", "1.00", "2"}
@@ -244,6 +243,7 @@ func TestParseLargeValidExponentBounded(t *testing.T) {
 }
 
 func TestParseLexicalExponentBeyondInt32CanonicalText(t *testing.T) {
+	t.Parallel()
 	value, err := Parse("1.2E+2147483648")
 	if err != nil || value.coefficientDigits() != "12" || value.exponent() != math.MaxInt32 {
 		t.Fatalf("adjusted exponent: value %+v, error %v", value, err)
@@ -257,6 +257,7 @@ func TestParseLexicalExponentBeyondInt32CanonicalText(t *testing.T) {
 }
 
 func TestParseFullInt32ExponentDomain(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		literal  string
 		exponent int32
@@ -274,6 +275,7 @@ func TestParseFullInt32ExponentDomain(t *testing.T) {
 }
 
 func TestComparisonMethodSet(t *testing.T) {
+	t.Parallel()
 	// Reflect an actual value: TypeFor[Decimal] triggers Go 1.27.1 linker crashes for a comparable variant of the type.
 	var value Decimal
 	typ := reflect.TypeOf(value)
@@ -287,6 +289,7 @@ func TestComparisonMethodSet(t *testing.T) {
 }
 
 func TestSharedDecimalConcurrentUse(t *testing.T) {
+	t.Parallel()
 	const literal = "1234567890123456789012345678901234567890.00"
 	const cohort = "1234567890123456789012345678901234567890.000"
 	const wantReduced = "1.23456789012345678901234567890123456789E+39"
@@ -316,7 +319,7 @@ func TestSharedDecimalConcurrentUse(t *testing.T) {
 					return
 				}
 				copyOfShared := shared
-				text, err := copyOfShared.Text(0)
+				text, err := copyOfShared.Text()
 				if err != nil || text != literal || copyOfShared.String() != literal {
 					t.Errorf("worker %d iteration %d: shared text %q, error %v", worker, j, text, err)
 					return
@@ -344,17 +347,17 @@ func TestSharedDecimalConcurrentUse(t *testing.T) {
 
 // TestPublishersCanonicalAndUnaliased pins the publishers: trailing
 // zero limbs are trimmed; zero and every value below 2^128 publish inline
-// (canonical band); a scratch coefficient of at most slowSmallLimbs limbs
-// lives in its holder's own array and a longer one in an exact copy, and
-// neither retains the caller's scratch; an owned slice is kept as is.
+// (canonical band); a scratch coefficient is copied into an exact unaliased
+// noscan backing slice; an owned slice is kept as is without copying.
 func TestPublishersCanonicalAndUnaliased(t *testing.T) {
-	limbsOf := func(n *big.Int) []uint32 {
-		var out []uint32
-		base := big.NewInt(1_000_000_000)
+	t.Parallel()
+	limbsOf := func(n *big.Int) []uint64 {
+		var out []uint64
+		base := new(big.Int).SetUint64(decimalLimbBase)
 		for n = new(big.Int).Set(n); n.Sign() != 0; {
 			var r big.Int
 			n.QuoRem(n, base, &r)
-			out = append(out, uint32(r.Uint64()))
+			out = append(out, r.Uint64())
 		}
 		return out
 	}
@@ -369,9 +372,9 @@ func TestPublishersCanonicalAndUnaliased(t *testing.T) {
 	} {
 		want := n.String()
 		limbs := limbsOf(n)
-		for publisher, publish := range map[string]func([]uint32) Decimal{
-			"scratch": func(l []uint32) Decimal { return publishScratch(l, -3, true) },
-			"owned":   func(l []uint32) Decimal { return publishOwned(l, -3, true) },
+		for publisher, publish := range map[string]func([]uint64) Decimal{
+			"scratch": func(l []uint64) Decimal { return publishScratch(l, -3, true) },
+			"owned":   func(l []uint64) Decimal { return publishOwned(l, -3, true) },
 		} {
 			scratch := append(slices.Clone(limbs), 0, 0) // untrimmed
 			d := publish(scratch)
@@ -384,19 +387,16 @@ func TestPublishersCanonicalAndUnaliased(t *testing.T) {
 			if d.slow == nil {
 				continue
 			}
-			if len(d.slow.limbs) != len(limbs) {
-				t.Fatalf("%s %s: %d limbs, want %d trimmed", publisher, want, len(d.slow.limbs), len(limbs))
+			gotLimbs := d.slowLimbs()
+			if len(gotLimbs) != len(limbs) {
+				t.Fatalf("%s %s: %d limbs, want %d trimmed", publisher, want, len(gotLimbs), len(limbs))
 			}
-			fused := &d.slow.limbs[0] == &d.slow.small[0]
 			if publisher == "scratch" {
-				if fused != (len(limbs) <= slowSmallLimbs) {
-					t.Fatalf("scratch %s: fused=%t for %d limbs", want, fused, len(limbs))
-				}
 				clear(scratch)
 				if d.coefficientDigits() != want {
 					t.Fatalf("scratch %s: the holder aliases the caller's scratch", want)
 				}
-			} else if &d.slow.limbs[0] != &scratch[0] {
+			} else if &gotLimbs[0] != &scratch[0] {
 				t.Fatalf("owned %s: the holder copied an owned slice", want)
 			}
 		}
@@ -408,18 +408,19 @@ func TestPublishersCanonicalAndUnaliased(t *testing.T) {
 // holder give identical text, accessors, Equal, Compare, hash, arithmetic
 // results and emitted conditions, over random values across 0..2^128.
 func TestBandInvisibleObservers(t *testing.T) {
+	t.Parallel()
 	seed := maphash.MakeSeed()
-	ctx := Decimal64Context()
+	ctx := Decimal64()
 	observe := func(d, other Decimal) string {
 		var b strings.Builder
 		w := func(v ...any) { b.WriteString(fmt.Sprintln(v...)) }
-		text, err := d.Text(0)
+		text, err := d.Text()
 		w(d.String(), text, err, d.Exponent(), d.Sign(), d.IsZero(), d.CoefficientDigits())
-		w(d.CoefficientInt128())
+		w(CoefficientInt128(d))
 		w(d.Float64())
 		w(d.Int64())
 		w(d.Reduce().String(), d.Abs().String(), d.Neg().String())
-		w(d.Scientific(0))
+		w(d.Scientific(0, TiesToEven))
 		w(d.Engineering())
 		w(d.Equal(other), d.Compare(other), other.Compare(d))
 		var h maphash.Hash
@@ -430,16 +431,16 @@ func TestBandInvisibleObservers(t *testing.T) {
 		w(sum.String(), err)
 		product, err := d.Mul(other)
 		w(product.String(), err)
-		rounded, conditions, err := d.AddWithContext(other, ctx)
+		rounded, conditions, err := ctx.Add(d, other)
 		w(rounded.String(), conditions, err)
-		rounded, conditions, err = d.MulWithContext(other, ctx)
+		rounded, conditions, err = ctx.Mul(d, other)
 		w(rounded.String(), conditions, err)
 		rounded, conditions, err = d.Quantize(d.exponent()+3, TiesToEven)
 		w(rounded.String(), conditions, err)
 		if !other.IsZero() {
-			rounded, conditions, err = d.DivToExponent(other, d.exponent(), TiesToEven)
+			rounded, conditions, err = (Context{rounding: TiesToEven}).DivToExponent(d, other, d.exponent())
 			w(rounded.String(), conditions, err)
-			rounded, conditions, err = d.DivWithContext(other, ctx)
+			rounded, conditions, err = ctx.Div(d, other)
 			w(rounded.String(), conditions, err)
 		}
 		return b.String()
@@ -473,6 +474,7 @@ func TestBandInvisibleObservers(t *testing.T) {
 // stay exact against math/big, raise no condition, and every result is
 // published in the canonical band for its magnitude.
 func TestNoInlineWidthWall(t *testing.T) {
+	t.Parallel()
 	two128 := new(big.Int).Lsh(big.NewInt(1), 128)
 	r := rand.New(rand.NewSource(128))
 	digits := func() string {
@@ -536,8 +538,9 @@ func TestNoInlineWidthWall(t *testing.T) {
 // interchange and JSON, keeps its coefficient and exponent. Expected
 // states are hand-derived.
 func TestCohortStatesSurviveConstructionAndBands(t *testing.T) {
+	t.Parallel()
 	x := MustParse("1.4700")
-	if hi, lo, ok := x.CoefficientInt128(); !ok || hi != 0 || lo != 14700 || x.Exponent() != -4 || x.CoefficientDigits() != 5 || x.String() != "1.4700" {
+	if hi, lo, ok := CoefficientInt128(x); !ok || hi != 0 || lo != 14700 || x.Exponent() != -4 || x.CoefficientDigits() != 5 || x.String() != "1.4700" {
 		t.Fatalf("1.4700 = (%d,%d,%v) e%d digits %d text %s; want 14700 e-4, 5 digits", hi, lo, ok, x.Exponent(), x.CoefficientDigits(), x)
 	}
 	one1, one2 := MustParse("1.0"), MustParse("1.00")
@@ -586,6 +589,7 @@ func TestCohortStatesSurviveConstructionAndBands(t *testing.T) {
 // bytes) and needs at most four integer registers, so two operands fit
 // amd64's nine argument registers. It stays non-comparable.
 func TestDecimalLayoutIsRegisterAssignable(t *testing.T) {
+	t.Parallel()
 	// Reflect an actual value: TypeFor[Decimal] triggers Go 1.27.1 linker crashes for a comparable variant of the type.
 	var value Decimal
 	typ := reflect.TypeOf(value)
@@ -639,6 +643,7 @@ func TestDecimalLayoutIsRegisterAssignable(t *testing.T) {
 // locals=0x0), and Second must never load its second Decimal from the stack,
 // which happens when two values need more than nine integer registers.
 func TestDecimalCrossesCallsInRegisters(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "js" || runtime.GOARCH == "wasm" {
 		t.Skip("the compiler subprocess runs on native targets")
 	}
@@ -704,15 +709,12 @@ func TestDecimalCrossesCallsInRegisters(t *testing.T) {
 	}
 }
 
-// ValidRepresentationForTest exposes the representation invariant to the
-// external public-API fuzz suite. It exists only in the test build.
-func ValidRepresentationForTest(d Decimal) bool { return d.validRepresentation() }
-
 // TestDecimalPackedMetadataPreservesFullExponentSign pins metadata packing
 // against hand-derived full-int32 exponent and sign vectors, for both storage
 // bands and zero. Every constructor and pure update must preserve the cohort,
 // unsigned zero, reserved bits and immutable input.
 func TestDecimalPackedMetadataPreservesFullExponentSign(t *testing.T) {
+	t.Parallel()
 	for _, e := range []int32{math.MinInt32, math.MinInt32 + 1, -123456789, -1, 0, 1, math.MaxInt32 - 1, math.MaxInt32} {
 		for _, coefficient := range []string{"0", "1", "18446744073709551616", "340282366920938463463374607431768211455", "340282366920938463463374607431768211456", "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999"} {
 			for _, negative := range []bool{false, true} {
@@ -760,55 +762,134 @@ func TestDecimalPackedMetadataPreservesFullExponentSign(t *testing.T) {
 }
 
 // TestDecimalRepresentationRejectsInvalidBands checks the representation
-// validity predicate against independently derived base-10^9 threshold limbs.
+// validity predicate against independently derived base-10^18 threshold limbs.
 // These deliberately invalid carriers are test fixtures, never published values.
 func TestDecimalRepresentationRejectsInvalidBands(t *testing.T) {
+	t.Parallel()
+	valid2_128 := makeSlowDecimal([]uint64{374_607_431_768_211_456, 282_366_920_938_463_463, 340}, -1, true)
+	invalidWithWords := valid2_128
+	invalidWithWords.words = uint128{lo: 1}
 	for _, d := range []Decimal{
-		{words: uint128{lo: 1}, slow: &slowCoefficient{limbs: []uint32{768211456, 374607431, 938463463, 282366920, 340}}},
-		{slow: &slowCoefficient{limbs: []uint32{768211455, 374607431, 938463463, 282366920, 340}}},
-		{slow: &slowCoefficient{limbs: []uint32{1}}},
-		{slow: &slowCoefficient{}},
-		{slow: &slowCoefficient{limbs: []uint32{0, 0, 0, 0, 0, 0}}},
-		{slow: &slowCoefficient{limbs: []uint32{1000000000, 0, 0, 0, 340}}},
+		invalidWithWords,
+		makeSlowDecimal([]uint64{374_607_431_768_211_455, 282_366_920_938_463_463, 340}, 0, false),
+		makeSlowDecimal([]uint64{1}, 0, false),
+		makeSlowDecimal([]uint64{0, 0, 0, 0}, 0, false),
+		makeSlowDecimal([]uint64{decimalLimbBase, 0, 340}, 0, false),
 	} {
 		if d.validRepresentation() {
 			t.Fatalf("accepted invalid carrier: %#v", d)
 		}
 	}
-	for _, d := range []Decimal{Zero(), slowDecimal(&slowCoefficient{limbs: []uint32{768211456, 374607431, 938463463, 282366920, 340}}, -1, true), slowDecimal(&slowCoefficient{limbs: []uint32{0, 0, 0, 0, 0, 1}}, math.MinInt32, false)} {
+	for _, d := range []Decimal{Zero(), valid2_128, makeSlowDecimal([]uint64{0, 0, 0, 1}, math.MinInt32, false)} {
 		if !d.validRepresentation() {
 			t.Fatalf("refused valid carrier: %#v", d)
 		}
 	}
 }
 
+// TestDecimalLayout verifies the single-alloc noscan layout invariants:
+// sizeof(Decimal) == 32, PtrBytes == 8 (pointer field at offset 0, followed
+// exclusively by pointer-free fields), sizeof(SumShape) == 32, and 1 alloc for
+// >81-digit slow values under the default (!purego) build.
+func TestDecimalLayout(t *testing.T) {
+	dt := reflect.TypeFor[Decimal]()
+	if bits.UintSize == 64 {
+		if dt.Size() != 32 {
+			t.Fatalf("sizeof(Decimal) = %d, want 32", dt.Size())
+		}
+		slowField, ok := dt.FieldByName("slow")
+		if !ok || slowField.Offset != 0 || slowField.Type.Size() != 8 {
+			t.Fatalf("Decimal.slow field = %+v, want offset 0 size 8", slowField)
+		}
+		wordsField, ok := dt.FieldByName("words")
+		if !ok || wordsField.Offset != 8 || wordsField.Type.Size() != 16 {
+			t.Fatalf("Decimal.words field = %+v, want offset 8 size 16", wordsField)
+		}
+		metaField, ok := dt.FieldByName("meta")
+		if !ok || metaField.Offset != 24 || metaField.Type.Size() != 8 {
+			t.Fatalf("Decimal.meta field = %+v, want offset 24 size 8", metaField)
+		}
+		// All fields after slow (offset 8..31) are pointer-free, so GC PtrBytes == 8.
+		st := reflect.TypeFor[SumShape]()
+		if st.Size() != 32 {
+			t.Fatalf("sizeof(SumShape) = %d, want 32", st.Size())
+		}
+	} else {
+		want := uintptr(24) + uintptr(dt.Align())
+		if dt.Size() != want {
+			t.Fatalf("sizeof(Decimal) = %d, want %d", dt.Size(), want)
+		}
+		slowField, ok := dt.FieldByName("slow")
+		if !ok || slowField.Offset != 0 || slowField.Type.Size() != 4 {
+			t.Fatalf("Decimal.slow field = %+v, want offset 0 size 4", slowField)
+		}
+	}
+	if slowHolderBytes == 0 {
+		// Default !purego build: every >81-digit slow value allocates exactly 1 noscan slice.
+		a := MustParse(strings.Repeat("9", 54))
+		b := MustParse(strings.Repeat("8", 54))
+		if allocs := testing.AllocsPerRun(50, func() {
+			d, err := a.Mul(b)
+			if err != nil || d.slow == nil {
+				t.Fatal(err)
+			}
+		}); allocs != 1 {
+			t.Fatalf("mul/54x54 allocs = %v, want 1", allocs)
+		}
+		digits128 := strings.Repeat("12345678", 16)
+		if allocs := testing.AllocsPerRun(50, func() {
+			d, err := Parse(digits128)
+			if err != nil || d.slow == nil {
+				t.Fatal(err)
+			}
+		}); allocs != 1 {
+			t.Fatalf("parse/digits128 allocs = %v, want 1", allocs)
+		}
+		ctx100, err := NewContext(ContextConfig{Precision: 100, Rounding: TiesToEven})
+		if err != nil {
+			t.Fatal(err)
+		}
+		one := New(1, 0)
+		three := New(3, 0)
+		if allocs := testing.AllocsPerRun(50, func() {
+			d, _, err := ctx100.Div(one, three)
+			if err != nil || d.slow == nil {
+				t.Fatal(err)
+			}
+		}); allocs != 1 {
+			t.Fatalf("Div/p100 allocs = %v, want 1", allocs)
+		}
+	}
+}
+
 // validRepresentation checks the packed metadata and exact storage
 // band without reconstructing a coefficient or allocating. The threshold
-// is 2^128 expressed in little-endian base-10^9 limbs.
+// is 2^128 expressed in little-endian base-10^18 limbs.
 func (d Decimal) validRepresentation() bool {
-	if d.meta&^(decimalSignBit|signExponent(1<<32-1)) != 0 {
+	validMask := decimalSignBit | decimalReducedBit | signExponent(decimalSlowLenMax<<decimalSlowLenShift) | decimalExponentMask
+	if d.meta&^validMask != 0 {
 		return false
 	}
 	if d.slow == nil {
-		return !d.isZero() || !d.negative()
+		return d.meta.slowLen() == 0 && (!d.isZero() || !d.negative())
 	}
 	if d.words.lo|d.words.hi != 0 {
 		return false
 	}
-	limbs := d.slow.limbs
-	if len(limbs) < 5 || limbs[len(limbs)-1] == 0 {
+	limbs := d.slowLimbs()
+	if len(limbs) < 3 || limbs[len(limbs)-1] == 0 {
 		return false
 	}
 	for _, limb := range limbs {
-		if uint64(limb) >= decimalLimbBase {
+		if limb >= decimalLimbBase {
 			return false
 		}
 	}
-	if len(limbs) > 5 {
+	if len(limbs) > 3 {
 		return true
 	}
-	threshold := [...]uint32{768211456, 374607431, 938463463, 282366920, 340}
-	for i := 4; i >= 0; i-- {
+	threshold := [...]uint64{374_607_431_768_211_456, 282_366_920_938_463_463, 340}
+	for i := 2; i >= 0; i-- {
 		if limbs[i] != threshold[i] {
 			return limbs[i] > threshold[i]
 		}

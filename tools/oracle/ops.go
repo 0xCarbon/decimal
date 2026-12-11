@@ -138,7 +138,7 @@ func digitsOf(r *big.Rat) int {
 
 var ops = []opSpec{
 	{
-		name: "FMAWithContext", digitTarget: true,
+		name: "Context.FMA", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p, x, y := g.precision(), g.decimal(-12, 12), g.decimal(-12, 12)
 			product := mul(ratOf(x), ratOf(y))
@@ -154,7 +154,7 @@ var ops = []opSpec{
 			return input{x: x, y: y, z: g.decimal(-12, 12), p: p}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).FMAWithContext(parse(in.y), parse(in.z), ctx(in.p, m)))
+			return dec(ctx(in.p, m).FMA(parse(in.x), parse(in.y), parse(in.z)))
 		},
 		ref: func(in input, m mode) expect {
 			sum := new(big.Rat).Add(mul(ratOf(in.x), ratOf(in.y)), ratOf(in.z))
@@ -162,7 +162,7 @@ var ops = []opSpec{
 		},
 	},
 	{
-		name: "AddWithContext", digitTarget: true,
+		name: "Context.Add", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p, y := g.precision(), g.decimal(-12, 12)
 			if !tie {
@@ -172,14 +172,14 @@ var ops = []opSpec{
 			return input{x: ratText(new(big.Rat).Sub(t, ratOf(y))), y: y, p: p, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).AddWithContext(parse(in.y), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Add(parse(in.x), parse(in.y)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(new(big.Rat).Add(ratOf(in.x), ratOf(in.y)), in.p, m), in.p, min(expOf(in.x), expOf(in.y)))
 		},
 	},
 	{
-		name: "SubWithContext", digitTarget: true,
+		name: "Context.Sub", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p, y := g.precision(), g.decimal(-12, 12)
 			if !tie {
@@ -189,14 +189,14 @@ var ops = []opSpec{
 			return input{x: ratText(new(big.Rat).Add(t, ratOf(y))), y: y, p: p, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).SubWithContext(parse(in.y), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Sub(parse(in.x), parse(in.y)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(new(big.Rat).Sub(ratOf(in.x), ratOf(in.y)), in.p, m), in.p, min(expOf(in.x), expOf(in.y)))
 		},
 	},
 	{
-		name: "MulWithContext", digitTarget: true,
+		name: "Context.Mul", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p := g.precision()
 			if !tie {
@@ -207,14 +207,14 @@ var ops = []opSpec{
 			return input{x: ratText(new(big.Rat).Quo(t, ratOf(y))), y: y, p: p, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).MulWithContext(parse(in.y), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Mul(parse(in.x), parse(in.y)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(mul(ratOf(in.x), ratOf(in.y)), in.p, m), in.p, expOf(in.x)+expOf(in.y))
 		},
 	},
 	{
-		name: "DivWithContext", digitTarget: true,
+		name: "Context.Div", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p, y := g.precision(), g.nonzero(-12, 12)
 			if !tie {
@@ -224,14 +224,14 @@ var ops = []opSpec{
 			return input{x: ratText(mul(t, ratOf(y))), y: y, p: p, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).DivWithContext(parse(in.y), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Div(parse(in.x), parse(in.y)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(new(big.Rat).Quo(ratOf(in.x), ratOf(in.y)), in.p, m), in.p, expOf(in.x)-expOf(in.y))
 		},
 	},
 	{
-		name: "DivToExponent",
+		name: "Context.DivToExponent",
 		gen: func(g *gen, tie bool) input {
 			k, y := g.target(), g.nonzero(-12, 12)
 			if !tie {
@@ -240,14 +240,14 @@ var ops = []opSpec{
 			return input{x: ratText(mul(ratOf(g.tieAt(k)), ratOf(y))), y: y, k: k, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).DivToExponent(parse(in.y), int32(in.k), m))
+			return dec(ctx(0, m).DivToExponent(parse(in.x), parse(in.y), int32(in.k)))
 		},
 		ref: func(in input, m mode) expect {
 			return expAtFrom(roundToExponent(new(big.Rat).Quo(ratOf(in.x), ratOf(in.y)), in.k, m), in.k, expOf(in.x)-expOf(in.y))
 		},
 	},
 	{
-		name: "PowWithContext", digitTarget: true,
+		name: "Context.Pow", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			if !tie {
 				n := -3 + g.rng.IntN(9)
@@ -265,7 +265,7 @@ var ops = []opSpec{
 			return input{x: x, n: n, p: g.nearHalfDigits(v), tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).PowWithContext(int32(in.n), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Pow(parse(in.x), int32(in.n)))
 		},
 		ref: func(in input, m mode) expect {
 			b := ratOf(in.x)
@@ -282,7 +282,7 @@ var ops = []opSpec{
 		},
 	},
 	{
-		name: "SqrtWithContext", digitTarget: true,
+		name: "Context.Sqrt", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p := g.precision()
 			if !tie {
@@ -306,14 +306,14 @@ var ops = []opSpec{
 			return input{x: ratText(v), p: p, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).SqrtWithContext(ctx(in.p, m)))
+			return dec(ctx(in.p, m).Sqrt(parse(in.x)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigits(roundSqrtToDigits(ratOf(in.x), in.p, m), in.p)
 		},
 	},
 	{
-		name: "Quantize",
+		name: "Decimal.Quantize",
 		gen:  genToExponent,
 		lib: func(in input, m decimal.RoundingMode) output {
 			return dec(parse(in.x).Quantize(int32(in.k), m))
@@ -323,29 +323,29 @@ var ops = []opSpec{
 		},
 	},
 	{
-		name: "QuantizeWithContext",
+		name: "Context.Quantize",
 		gen: func(g *gen, tie bool) input {
 			in := genToExponent(g, tie)
 			in.p = g.precision()
 			return in
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).QuantizeWithContext(int32(in.k), ctx(in.p, m)))
+			return dec(ctx(in.p, m).Quantize(parse(in.x), int32(in.k)))
 		},
 		ref: func(in input, m mode) expect {
 			return fitsOrInvalid(expAtFrom(roundToExponent(ratOf(in.x), in.k, m), in.k, expOf(in.x)), in.p)
 		},
 	},
 	{
-		name: "RoundToIntegral",
+		name: "Context.RoundToIntegral/exact-precision",
 		gen:  func(g *gen, tie bool) input { in := genToExponent(g, tie); in.k = 0; return retarget(g, in, tie) },
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).RoundToIntegral(m))
+			return dec(ctx(0, m).RoundToIntegral(parse(in.x)))
 		},
 		ref: func(in input, m mode) expect { return expAtFrom(roundToExponent(ratOf(in.x), 0, m), 0, expOf(in.x)) },
 	},
 	{
-		name: "RoundToIntegralWithContext",
+		name: "Context.RoundToIntegral",
 		gen: func(g *gen, tie bool) input {
 			in := genToExponent(g, tie)
 			in.k = 0
@@ -354,34 +354,24 @@ var ops = []opSpec{
 			return in
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).RoundToIntegralWithContext(ctx(in.p, m)))
+			return dec(ctx(in.p, m).RoundToIntegral(parse(in.x)))
 		},
 		ref: func(in input, m mode) expect {
 			return fitsOrInvalid(expAtFrom(roundToExponent(ratOf(in.x), 0, m), 0, expOf(in.x)), in.p)
 		},
 	},
 	{
-		name: "RoundToPrecision", digitTarget: true,
+		name: "Context.RoundToPrecision", digitTarget: true,
 		gen: genToDigits,
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).RoundToPrecision(uint32(in.p), m))
+			return dec(ctx(in.p, m).RoundToPrecision(parse(in.x)))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(ratOf(in.x), in.p, m), in.p, expOf(in.x))
 		},
 	},
 	{
-		name: "RoundToPrecisionWithContext", digitTarget: true,
-		gen: genToDigits,
-		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).RoundToPrecisionWithContext(ctx(in.p, m)))
-		},
-		ref: func(in input, m mode) expect {
-			return expDigitsIdeal(roundToDigits(ratOf(in.x), in.p, m), in.p, expOf(in.x))
-		},
-	},
-	{
-		name: "RoundToMultiple",
+		name: "Context.RoundToMultiple",
 		gen: func(g *gen, tie bool) input {
 			q := multiples[g.rng.IntN(len(multiples))]
 			if !tie {
@@ -397,7 +387,7 @@ var ops = []opSpec{
 			return input{x: ratText(v), y: q, tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(parse(in.x).RoundToMultiple(parse(in.y), m))
+			return dec(ctx(0, m).RoundToMultiple(parse(in.x), parse(in.y)))
 		},
 		ref: func(in input, m mode) expect {
 			q := ratOf(in.y)
@@ -408,7 +398,7 @@ var ops = []opSpec{
 		},
 	},
 	{
-		name: "FromRatToExponent",
+		name: "Context.FromRatToExponent",
 		gen: func(g *gen, tie bool) input {
 			k := g.target()
 			if tie {
@@ -417,14 +407,14 @@ var ops = []opSpec{
 			return input{r: g.rational(), k: k}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.FromRatToExponent(in.r, int32(in.k), m))
+			return dec(ctx(0, m).FromRatToExponent(in.r, int32(in.k)))
 		},
 		ref: func(in input, m mode) expect {
 			return expAtFrom(roundToExponent(in.r, in.k, m), in.k, ratSourceExponent(in.r))
 		},
 	},
 	{
-		name: "FromRatWithContext", digitTarget: true,
+		name: "Context.FromRat", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			p := g.precision()
 			if tie {
@@ -433,12 +423,12 @@ var ops = []opSpec{
 			return input{r: g.rational(), p: p}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.FromRatWithContext(in.r, ctx(in.p, m)))
+			return dec(ctx(in.p, m).FromRat(in.r))
 		},
 		ref: func(in input, m mode) expect { return expDigitsIdeal(roundToDigits(in.r, in.p, m), in.p, 0) },
 	},
 	{
-		name: "FromFloat64ToExponent",
+		name: "Context.FromFloat64ToExponent",
 		gen: func(g *gen, tie bool) input {
 			f := g.double(tie)
 			k := g.target()
@@ -449,7 +439,7 @@ var ops = []opSpec{
 			return input{f: f, k: k, tie: tie}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.FromFloat64ToExponent(in.f, int32(in.k), m))
+			return dec(ctx(0, m).FromFloat64ToExponent(in.f, int32(in.k)))
 		},
 		ref: func(in input, m mode) expect {
 			v := new(big.Rat).SetFloat64(in.f)
@@ -457,7 +447,7 @@ var ops = []opSpec{
 		},
 	},
 	{
-		name: "FromFloat64WithContext", digitTarget: true,
+		name: "Context.FromFloat64", digitTarget: true,
 		gen: func(g *gen, tie bool) input {
 			f := g.double(tie)
 			p := g.precision()
@@ -468,14 +458,14 @@ var ops = []opSpec{
 			return input{f: f, p: p, tie: tie}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.FromFloat64WithContext(in.f, ctx(in.p, m)))
+			return dec(ctx(in.p, m).FromFloat64(in.f))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(new(big.Rat).SetFloat64(in.f), in.p, m), in.p, 0)
 		},
 	},
 	{
-		name: "Float64Rounded",
+		name: "Context.Float64",
 		gen: func(g *gen, tie bool) input {
 			if !tie {
 				return input{x: g.sign() + g.digits(1+g.rng.IntN(30)) + "E" + strconv.Itoa(-40+g.rng.IntN(60))}
@@ -494,7 +484,7 @@ var ops = []opSpec{
 			return input{x: g.sign() + ratText(mid), tie: true}
 		},
 		lib: func(in input, m decimal.RoundingMode) output {
-			f, c, err := parse(in.x).Float64Rounded(m)
+			f, c, err := ctx(0, m).Float64(parse(in.x))
 			return output{f: f, conds: c, err: err}
 		},
 		ref: func(in input, m mode) expect {
@@ -506,17 +496,17 @@ var ops = []opSpec{
 		name: "ParseToExponent",
 		gen:  genToExponent,
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.ParseToExponent(in.x, int32(in.k), m))
+			return dec(decimal.ParseToExponent(ctx(0, m), in.x, int32(in.k)))
 		},
 		ref: func(in input, m mode) expect {
 			return expAtFrom(roundToExponent(ratOf(in.x), in.k, m), in.k, expOf(in.x))
 		},
 	},
 	{
-		name: "ParseWithContext", digitTarget: true,
+		name: "ParseContext", digitTarget: true,
 		gen: genToDigits,
 		lib: func(in input, m decimal.RoundingMode) output {
-			return dec(decimal.ParseWithContext(in.x, ctx(in.p, m)))
+			return dec(decimal.ParseContext(ctx(in.p, m), in.x))
 		},
 		ref: func(in input, m mode) expect {
 			return expDigitsIdeal(roundToDigits(ratOf(in.x), in.p, m), in.p, expOf(in.x))

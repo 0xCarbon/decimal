@@ -77,7 +77,7 @@ func contextArithmeticRows(tb testing.TB) []oracleRow {
 			return err
 		}
 	}
-	d64, d128 := decimal.Decimal64Context(), decimal.Decimal128Context()
+	d64, d128 := decimal.Decimal64(), decimal.Decimal128()
 	c16, c34 := build(16), build(34)
 	row := func(variant string, c corpus, precision int, multiply bool, op func(i int) (decimal.Decimal, decimal.Conditions, error)) oracleRow {
 		return oracleRow{
@@ -87,16 +87,16 @@ func contextArithmeticRows(tb testing.TB) []oracleRow {
 	}
 	return []oracleRow{
 		row("add-d64", c16, 16, false, func(i int) (decimal.Decimal, decimal.Conditions, error) {
-			return c16.x[i].AddWithContext(c16.y[i], d64)
+			return d64.Add(c16.x[i], c16.y[i])
 		}),
 		row("mul-d64", c16, 16, true, func(i int) (decimal.Decimal, decimal.Conditions, error) {
-			return c16.x[i].MulWithContext(c16.y[i], d64)
+			return d64.Mul(c16.x[i], c16.y[i])
 		}),
 		row("add-d128", c34, 34, false, func(i int) (decimal.Decimal, decimal.Conditions, error) {
-			return c34.x[i].AddWithContext(c34.y[i], d128)
+			return d128.Add(c34.x[i], c34.y[i])
 		}),
 		row("mul-d128", c34, 34, true, func(i int) (decimal.Decimal, decimal.Conditions, error) {
-			return c34.x[i].MulWithContext(c34.y[i], d128)
+			return d128.Mul(c34.x[i], c34.y[i])
 		}),
 	}
 }

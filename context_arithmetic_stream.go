@@ -5,6 +5,8 @@ package decimal
 import (
 	"math"
 	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
 )
 
 // contextPlan describes the exact ideal-exponent result without a result
@@ -22,18 +24,18 @@ type contextPlan struct {
 type shiftState struct {
 	whole uint64
 	mul   uint64
-	carry uint32
+	carry uint64
 }
 
 func newShiftState(shift uint64) shiftState {
 	var mul uint64
-	if rem := shift % 9; rem != 0 {
-		mul = uint64(decimalPowers[rem])
+	if rem := shift % decimalLimbDigits; rem != 0 {
+		mul = pow10Words[rem]
 	}
-	return shiftState{whole: shift / 9, mul: mul}
+	return shiftState{whole: shift / decimalLimbDigits, mul: mul}
 }
 
-func (s *shiftState) next(v *coefficientView, i uint64) uint32 {
+func (s *shiftState) next(v *coefficientView, i uint64) uint64 {
 	if i < s.whole {
 		return 0
 	}
@@ -44,12 +46,10 @@ func (s *shiftState) next(v *coefficientView, i uint64) uint32 {
 		}
 		return 0
 	}
-	var lo, nextCarry uint32
+	var lo, nextCarry uint64
 	if idx < uint64(v.count) {
-		p := uint64(v.limb(int(idx))) * s.mul
-		hi := p / decimalLimbBase
-		lo = uint32(p - hi*decimalLimbBase)
-		nextCarry = uint32(hi)
+		pHi, pLo := bits.Mul64(v.limb(int(idx)), s.mul)
+		nextCarry, lo = limbs.DivBase128(pHi, pLo)
 	}
 	res := lo + s.carry
 	s.carry = nextCarry
@@ -57,13 +57,13 @@ func (s *shiftState) next(v *coefficientView, i uint64) uint32 {
 }
 
 type contextGroupStream struct {
-	plan             *contextPlan
-	index            uint64
-	carryLo, carryHi uint64
-	sa, sb           shiftState
+	plan                       *contextPlan
+	index                      uint64
+	carryLo, carryMid, carryHi uint64
+	sa, sb                     shiftState
 }
 
-func (s *contextGroupStream) next() (uint32, bool) {
+func (s *contextGroupStream) next() (uint64, bool) {
 	p := s.plan
 	index := s.index
 	s.index++
@@ -72,8 +72,8 @@ func (s *contextGroupStream) next() (uint32, bool) {
 			s.sa = newShiftState(p.sa)
 			s.sb = newShiftState(p.sb)
 		}
-		ad := uint64(s.sa.next(&p.a, index))
-		bd := uint64(s.sb.next(&p.b, index))
+		ad := s.sa.next(&p.a, index)
+		bd := s.sb.next(&p.b, index)
 		if p.add {
 			sum := ad + bd + s.carryLo
 			if sum >= decimalLimbBase {
@@ -82,7 +82,7 @@ func (s *contextGroupStream) next() (uint32, bool) {
 			} else {
 				s.carryLo = 0
 			}
-			return uint32(sum), true
+			return sum, true
 		}
 		high, low := ad, bd
 		if !p.greaterA {
@@ -91,13 +91,13 @@ func (s *contextGroupStream) next() (uint32, bool) {
 		if high < low+s.carryLo {
 			borrow := s.carryLo
 			s.carryLo = 1
-			return uint32(high + decimalLimbBase - low - borrow), true
+			return high + decimalLimbBase - low - borrow, true
 		}
 		result := high - low - s.carryLo
 		s.carryLo = 0
-		return uint32(result), true
+		return result, true
 	}
-	lo, hi := s.carryLo, s.carryHi
+	t0, t1, t2 := s.carryLo, s.carryMid, s.carryHi
 	na, nb := uint64(p.a.count), uint64(p.b.count)
 	if index < na+nb-1 {
 		start := uint64(0)
@@ -106,24 +106,24 @@ func (s *contextGroupStream) next() (uint32, bool) {
 		}
 		end := min(index, na-1)
 		for i := start; i <= end; i++ {
-			product := uint64(p.a.limb(int(i))) * uint64(p.b.limb(int(index-i)))
+			pHi, pLo := bits.Mul64(p.a.limb(int(i)), p.b.limb(int(index-i)))
 			var carry uint64
-			lo, carry = bits.Add64(lo, product, 0)
-			hi, carry = bits.Add64(hi, 0, carry)
+			t0, carry = bits.Add64(t0, pLo, 0)
+			t1, carry = bits.Add64(t1, pHi, carry)
+			t2, carry = bits.Add64(t2, 0, carry)
 			if carry != 0 {
 				return 0, false
 			}
 		}
 	}
-	if hi == 0 {
-		// A constant division compiles to a multiply-high.
-		s.carryHi, s.carryLo = 0, lo/decimalLimbBase
-		return uint32(lo % decimalLimbBase), true
+	if t2 == 0 && t1 < decimalLimbBase {
+		q0, r := limbs.DivBase128(t1, t0)
+		s.carryHi, s.carryMid, s.carryLo = 0, 0, q0
+		return r, true
 	}
-	qhi, remainder := hi/decimalLimbBase, hi%decimalLimbBase
-	qlo, digit := bits.Div64(remainder, lo, decimalLimbBase)
-	s.carryHi, s.carryLo = qhi, qlo
-	return uint32(digit), true
+	q2, q1, q0, r := limbs.DivBase192(t2, t1, t0)
+	s.carryHi, s.carryMid, s.carryLo = q2, q1, q0
+	return r, true
 }
 
 func contextFailure(op string, code ErrorCode) (Decimal, Conditions, error) {
@@ -134,7 +134,6 @@ func contextExactRefusal(op string) (Decimal, Conditions, error) {
 	return Decimal{}, 0, conditionError(op, Inexact, "")
 }
 
-// contextFinalWork checks W=B+2N+1 only when the caller imposed a work cap.
 func contextFinalWork(base, n, limit uint64) bool {
 	if limit == 0 {
 		return true
@@ -143,8 +142,6 @@ func contextFinalWork(base, n, limit uint64) bool {
 	return admitted(limit, work, ok)
 }
 
-// contextFinalCharge is the context finisher tariff W = B + 2N + 1, shared
-// with the estimators.
 func contextFinalCharge(base, n uint64) (uint64, bool) {
 	twice, ok1 := arithmeticMul(n, 2)
 	increment, ok2 := arithmeticAdd(twice, 1)
@@ -188,7 +185,7 @@ func contextRoundUp(mode RoundingMode, negative bool, guard uint32, sticky bool,
 		}
 		return mode == TiesToEven && retainedLow%2 == 1
 	default:
-		return false // Context construction excludes unknown modes.
+		return false
 	}
 }
 
@@ -200,8 +197,6 @@ func contextOutcome(result Decimal, events Conditions, traps Conditions, op stri
 	return result, events, nil
 }
 
-// contextRun performs constant-space preflight before allocating one final
-// coefficient. B has already been checked against a positive work cap.
 func contextRun(p contextPlan, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	if p.zero {
 		return contextExactZero(&p, budget, op)
@@ -212,34 +207,172 @@ func contextRun(p contextPlan, ctx Context, budget limits, op string) (Decimal, 
 	return contextRunStream(p, ctx, budget, op)
 }
 
-// contextSumLimbs bounds the planned limbs of an exact sum or difference
-// that contextRunSum builds on the stack and rounds once, as
-// contextRunProduct does for a product. Longer spans stream, so that no
-// call holds more than its result.
-const contextSumLimbs = 128
+const contextSumLimbs = 64
 
-// contextRunSum is contextRun for a planned, admitted sum or difference
-// short enough for the stack: one pass of the Add/Sub kernel, then the
-// shared finisher rounds the exact result once.
+// contextMulTopStack caps stack scratch for Mulders' short-product at 4 KB
+// (512 uint64 limbs), ensuring zero heap allocations on the MulTop fast path.
+const contextMulTopStack = 512
+
+// contextRunMulTop computes Context.Mul for long operands (> contextProductLimbs)
+// using Mulders' short-product (core/limbs.MulTop) on the stack, certifying
+// the rounding class from the error bound 0 <= exact - approx <= maxErr <= 2.
+// Falls back (ok = false) to contextRunStream on near-boundary ambiguity or
+// when the required precision exceeds the stack budget.
+func contextRunMulTop(p *contextPlan, ctx *Context, budget limits, op string) (Decimal, Conditions, error, bool) {
+	as, bs := p.a.limbs(), p.b.limbs()
+	na, nb := len(as), len(bs)
+	prec := uint64(ctx.precision)
+	pLimbs := int(digitLimbs(prec))
+	k := pLimbs + 3
+	if k >= na+nb {
+		return Decimal{}, 0, nil, false
+	}
+	scratchNeed := limbs.MulTopScratch(na, nb, k)
+	totalNeed := (k + 1) + scratchNeed
+	if totalNeed > contextMulTopStack {
+		return Decimal{}, 0, nil, false
+	}
+	var stack [contextMulTopStack]uint64
+	dst := stack[: k : k+1]
+	work := stack[k+1 : totalNeed]
+	limbs.MulTop(dst, as, bs, work)
+	qLo := trimLimbs(dst)
+	if len(qLo) == 0 {
+		return Decimal{}, 0, nil, false
+	}
+	shiftLimbs := na + nb - k
+	shiftDigits, ok := arithmeticMul(uint64(shiftLimbs), decimalLimbDigits)
+	if !ok {
+		return Decimal{}, 0, nil, false
+	}
+	e, ok := contextExponentAdd(p.ideal, shiftDigits)
+	if !ok {
+		return Decimal{}, 0, nil, false
+	}
+	dLo := limbsDigits(qLo)
+	adjusted := e + int64(dLo) - 1
+	var etiny int64
+	t := adjusted - int64(prec) + 1
+	if ctx.guarded() {
+		if adjusted > int64(ctx.emax) {
+			if ctx.rounding == Exact {
+				res, cond, err := contextExactRefusal(op)
+				return res, cond, err, true
+			}
+			res, cond, err := contextOverflow(p.base, p.negative, *ctx, budget, op)
+			return res, cond, err, true
+		}
+		etiny = int64(ctx.emin) - int64(prec-1)
+		t = max(t, etiny)
+	}
+	if t <= e {
+		return Decimal{}, 0, nil, false
+	}
+	drop := uint64(t - e)
+	if drop < 3 || drop >= dLo {
+		return Decimal{}, 0, nil, false
+	}
+	class, certified := mulTopClassify(qLo, drop)
+	if !certified {
+		return Decimal{}, 0, nil, false
+	}
+	limbs.ShiftRightDigits(qLo, drop)
+	r := trimLimbs(qLo)
+	if len(r) < cap(r) {
+		r[:len(r)+1][len(r)] = 0
+	}
+	res, cond, err := finishContext(r, class, t, etiny, p.ideal, p.negative, ctx, p.base, budget, op)
+	return res, cond, err, true
+}
+
+// mulTopClassify certifies the rounding half-class of P / 10^t from q = floor(P / B^s) - err
+// where 0 <= err <= 2 (so P / B^s in [q, q + 3)), for drop >= 3 discarded digits.
+// Returns (class, true) iff every value in [q, q + 3) yields the exact same
+// quotient and strict half-class (divBelow or divAbove); otherwise returns (0, false).
+func mulTopClassify(q []uint64, drop uint64) (divHalf, bool) {
+	gPos := drop - 1
+	gLimb := int(gPos / decimalLimbDigits)
+	gOff := int(gPos % decimalLimbDigits)
+	qv := q[gLimb]
+	if gOff > 0 {
+		qv, _ = divPow10Word(qv, gOff)
+	}
+	guard := qv % 10
+	switch guard {
+	case 1, 2, 3:
+		return divBelow, true
+	case 6, 7, 8:
+		return divAbove, true
+	case 0, 5:
+		// Need strictly nonzero tail below gPos so value > exact (for 0) or > half (for 5).
+		sticky := false
+		for i := range gLimb {
+			if q[i] != 0 {
+				sticky = true
+				break
+			}
+		}
+		if !sticky && gOff > 0 {
+			_, rem := divPow10Word(q[gLimb], gOff)
+			sticky = rem != 0
+		}
+		if !sticky {
+			return 0, false
+		}
+		if guard == 0 {
+			return divBelow, true
+		}
+		return divAbove, true
+	default:
+		// guard == 4 or 9: need tail + 3 <= 10^gPos so q + 3 cannot cross the
+		// half (for 4) or integer (for 9) boundary.
+		safe := false
+		if gLimb == 0 {
+			_, rem := divPow10Word(q[0], gOff)
+			safe = rem+3 <= pow10Words[gOff&31]
+		} else {
+			if q[0] < decimalLimbBase-10 {
+				safe = true
+			} else {
+				for i := 1; i < gLimb; i++ {
+					if q[i] != decimalLimbBase-1 {
+						safe = true
+						break
+					}
+				}
+				if !safe && gOff > 0 {
+					_, rem := divPow10Word(q[gLimb], gOff)
+					safe = rem != pow10Words[gOff&31]-1
+				}
+			}
+		}
+		if !safe {
+			return 0, false
+		}
+		if guard == 4 {
+			return divBelow, true
+		}
+		return divAbove, true
+	}
+}
+
 func contextRunSum(p *contextPlan, ctx *Context, budget limits, op string) (Decimal, Conditions, error) {
-	var stack [contextSumLimbs + 1]uint32 // a spare limb for the rounding carry
+	var stack [contextSumLimbs + 1]uint64
 	fillAddSub(stack[:p.groups], &p.a, p.sa, &p.b, p.sb, p.add, p.greaterA)
 	r := trimLimbs(stack[:p.groups])
 	if len(r) == 0 {
 		return contextExactZero(p, budget, op)
 	}
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (int64(ctx.precision) - 1)
 	}
 	return finishContext(r, divExactClass, p.ideal, etiny, p.ideal, p.negative, ctx, p.base, budget, op)
 }
 
-// contextRunStream is contextRun over restartable streams: three passes
-// that hold nothing but the result.
 func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	stream := contextGroupStream{plan: &p}
-	var top uint32
+	var top uint64
 	var topIndex uint64
 	for i := uint64(0); i < p.groups; i++ {
 		limb, ok := stream.next()
@@ -251,12 +384,9 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 		}
 	}
 	if top == 0 {
-		// Opposite-sign cancellation and zero operands are normally caught in
-		// the path plan; this preserves the same exact-zero cohort if a stream
-		// exposes one without a coefficient allocation.
 		return contextExactZero(&p, budget, op)
 	}
-	length, valid := arithmeticMul(topIndex, 9)
+	length, valid := arithmeticMul(topIndex, decimalLimbDigits)
 	if valid {
 		length, valid = arithmeticAdd(length, uint64(limbDigits(top)))
 	}
@@ -269,18 +399,18 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 		cut = length - precision
 	}
 	var tiny bool
-	if ctx.guarded {
-		maxLength := int64(ctx.guards.Emax) - p.ideal + 1
+	if ctx.guarded() {
+		maxLength := int64(ctx.emax) - p.ideal + 1
 		if maxLength <= 0 || length > uint64(maxLength) {
 			if ctx.rounding == Exact {
 				return contextExactRefusal(op)
 			}
 			return contextOverflow(p.base, p.negative, ctx, budget, op)
 		}
-		minLength := int64(ctx.guards.Emin) - p.ideal + 1
+		minLength := int64(ctx.emin) - p.ideal + 1
 		tiny = minLength > 0 && length < uint64(minLength)
 		if tiny {
-			etiny := int64(ctx.guards.Emin) - int64(ctx.precision-1)
+			etiny := int64(ctx.emin) - int64(ctx.precision-1)
 			quantum := etiny - p.ideal
 			if quantum > 0 && uint64(quantum) > cut {
 				cut = uint64(quantum)
@@ -302,7 +432,7 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 			if !ok {
 				return contextFailure(op, ErrInsufficientStorage)
 			}
-			span := min(uint64(9), length-position)
+			span := min(uint64(decimalLimbDigits), length-position)
 			if position+span <= cut-1 {
 				if limb != 0 {
 					sticky = true
@@ -310,16 +440,16 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 				position += span
 				continue
 			}
-			if position > cut && span == 9 {
-				if limb != uint32(decimalLimbBase-1) {
+			if position > cut && span == decimalLimbDigits {
+				if limb != decimalLimbBase-1 {
 					allNines = false
 				}
-				position += 9
+				position += decimalLimbDigits
 				continue
 			}
 			for range span {
 				q := limb / 10
-				digit := limb - q*10
+				digit := uint32(limb - q*10)
 				limb = q
 				switch {
 				case position < cut-1:
@@ -346,9 +476,6 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 	if !valid {
 		return contextFailure(op, ErrExponentRange)
 	}
-	// A carry through all retained nines adds one digit. Only a result that
-	// would then exceed the precision shifts its exponent; a tiny result
-	// rounded at the Etiny quantum keeps Etiny and gains the digit instead.
 	n := retained
 	if carryTop {
 		if retained < precision {
@@ -368,8 +495,8 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 	if inexact {
 		events |= Inexact | roundingDirection(up, p.negative)
 	}
-	if ctx.guarded {
-		if !zero && (exponent > int64(ctx.guards.Emax) || n > uint64(int64(ctx.guards.Emax)-exponent+1)) {
+	if ctx.guarded() {
+		if !zero && (exponent > int64(ctx.emax) || n > uint64(int64(ctx.emax)-exponent+1)) {
 			return contextOverflow(p.base, p.negative, ctx, budget, op)
 		}
 		if tiny {
@@ -382,8 +509,11 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 	if exponent < math.MinInt32 || exponent > math.MaxInt32 {
 		return contextFailure(op, ErrExponentRange)
 	}
-	if !admitted(budget.MaxDigits, n, true) || !contextFinalWork(p.base, n, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, n, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(p.base, n, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	if zero {
 		return contextOutcome(zeroDecimal(int32(exponent)), events, ctx.traps, op)
@@ -393,47 +523,48 @@ func contextRunStream(p contextPlan, ctx Context, budget limits, op string) (Dec
 		return Decimal{}, 0, err
 	}
 	if n <= 38 {
-		var inline [5]uint32
+		var inline [3]uint64
 		out := inline[:count]
 		if !contextWrite(out, &p, length, cut, n, up, carryTop) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return contextOutcome(publishInlineArithmetic(out, int32(exponent), p.negative), events, ctx.traps, op)
 	}
-	if count <= slowSmallLimbs {
-		var scratch [slowSmallLimbs]uint32
+	if err := publishAllocCheck(budget, n, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
+	}
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
 		if !contextWrite(out, &p, length, cut, n, up, carryTop) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
 		return contextOutcome(publishScratch(out, int32(exponent), p.negative), events, ctx.traps, op)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	if !contextWrite(out, &p, length, cut, n, up, carryTop) {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
 	return contextOutcome(publishOwned(out, int32(exponent), p.negative), events, ctx.traps, op)
 }
 
-// contextExactZero publishes an exact zero at the ideal exponent. Only FMA's
-// int64 product exponent can put that ideal outside int32, where the zero is
-// not publishable.
 func contextExactZero(p *contextPlan, budget limits, op string) (Decimal, Conditions, error) {
 	if p.ideal < math.MinInt32 || p.ideal > math.MaxInt32 {
 		return contextFailure(op, ErrExponentRange)
 	}
-	if !admitted(budget.MaxDigits, 1, true) || !contextFinalWork(p.base, 1, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, 1, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(p.base, 1, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	return zeroDecimal(int32(p.ideal)), 0, nil
 }
 
-// contextWrite fills the n-digit rounded coefficient. A carry through all
-// nines is the power of ten with n digits.
-func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carryTop bool) bool {
+func contextWrite(out []uint64, p *contextPlan, length, cut, n uint64, up, carryTop bool) bool {
 	if carryTop {
 		place := n - 1
-		out[place/9] = decimalPowers[place%9]
+		out[place/decimalLimbDigits] = pow10Words[place%decimalLimbDigits]
 		return true
 	}
 	stream := contextGroupStream{plan: p}
@@ -447,8 +578,8 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 		}
 		return true
 	}
-	whole, part := cut/9, cut%9
-	totalGroups := min(p.groups, (length+8)/9)
+	whole, part := cut/decimalLimbDigits, int(cut%decimalLimbDigits)
+	totalGroups := min(p.groups, digitLimbs(length))
 	if part == 0 {
 		for i := range totalGroups {
 			limb, ok := stream.next()
@@ -460,8 +591,8 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 			}
 		}
 	} else {
-		scale := uint64(decimalPowers[9-part])
-		var prevHi uint32
+		scale := pow10Words[decimalLimbDigits-part]
+		var prevHi uint64
 		outIdx := 0
 		for i := range totalGroups {
 			limb, ok := stream.next()
@@ -471,9 +602,8 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 			if i < whole {
 				continue
 			}
-			prod := uint64(limb) * scale
-			hi := uint32(prod / decimalLimbBase)
-			lo := uint32(prod - uint64(hi)*decimalLimbBase)
+			pHi, pLo := bits.Mul64(limb, scale)
+			hi, lo := limbs.DivBase128(pHi, pLo)
 			if i > whole && outIdx < len(out) {
 				out[outIdx] = prevHi + lo
 				outIdx++
@@ -487,7 +617,7 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 	if up {
 		carry := true
 		for i := range out {
-			if out[i]++; uint64(out[i]) < decimalLimbBase {
+			if out[i]++; out[i] < decimalLimbBase {
 				carry = false
 				break
 			}
@@ -500,38 +630,43 @@ func contextWrite(out []uint32, p *contextPlan, length, cut, n uint64, up, carry
 
 func contextOverflow(base uint64, negative bool, ctx Context, budget limits, op string) (Decimal, Conditions, error) {
 	n := uint64(ctx.precision)
-	if !admitted(budget.MaxDigits, n, true) || !contextFinalWork(base, n, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+	if err := budget.checkDigits(op, n, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	if !contextFinalWork(base, n, budget.MaxWork) {
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
 	count, err := arithmeticLimbCount(n, op)
 	if err != nil {
 		return Decimal{}, 0, err
 	}
-	exponent := int32(int64(ctx.guards.Emax) - int64(ctx.precision) + 1)
-	// Bmax lies strictly toward zero from the exact overflowing value.
+	exponent := int32(int64(ctx.emax) - int64(ctx.precision) + 1)
 	events := Overflow | Inexact | Rounded | roundingDirection(false, negative)
-	fill := func(out []uint32) {
+	fill := func(out []uint64) {
 		for i := range out {
-			out[i] = uint32(decimalLimbBase - 1)
+			out[i] = decimalLimbBase - 1
 		}
-		width := 1 + (n-1)%9
-		if width < 9 {
-			out[len(out)-1] = decimalPowers[width] - 1
+		width := 1 + (n-1)%decimalLimbDigits
+		if width < decimalLimbDigits {
+			out[len(out)-1] = pow10Words[width] - 1
 		}
 	}
 	if n <= 38 {
-		var inline [5]uint32
+		var inline [3]uint64
 		out := inline[:count]
 		fill(out)
 		return contextOutcome(publishInlineArithmetic(out, exponent, negative), events, ctx.traps, op)
 	}
-	if count <= slowSmallLimbs {
-		var scratch [slowSmallLimbs]uint32
+	if err := publishAllocCheck(budget, n, uint64(count), op); err != nil {
+		return Decimal{}, 0, err
+	}
+	if count <= slowStackLimbs {
+		var scratch [slowStackLimbs]uint64
 		out := scratch[:count]
 		fill(out)
 		return contextOutcome(publishScratch(out, exponent, negative), events, ctx.traps, op)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	fill(out)
 	return contextOutcome(publishOwned(out, exponent, negative), events, ctx.traps, op)
 }

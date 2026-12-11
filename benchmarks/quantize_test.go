@@ -200,9 +200,10 @@ func quantizePortfolioRows(integral bool) []oracleRow {
 				break
 			}
 		}
+		modeCtx := decimal.MustNewContext(decimal.ContextConfig{Rounding: spec.mode})
 		call := func(i int) (decimal.Decimal, decimal.Conditions, error) {
 			if spec.integral {
-				return values[i].RoundToIntegral(spec.mode)
+				return modeCtx.RoundToIntegral(values[i])
 			}
 			return values[i].Quantize(spec.target, spec.mode)
 		}
@@ -271,6 +272,7 @@ func TestQuantizePortfolioOracle(t *testing.T) {
 // TestQuantizePortfolioExactRefusal checks the Exact entry points against
 // hand-derived inexact vectors and typed errors.
 func TestQuantizePortfolioExactRefusal(t *testing.T) {
+	exactModeCtx := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.Exact})
 	refusals := 0
 	for _, text := range []string{"0.01", "-0.01", "1.245", "-1.245", "2.5", "-2.5"} {
 		input := decimal.MustParse(text)
@@ -278,7 +280,7 @@ func TestQuantizePortfolioExactRefusal(t *testing.T) {
 			op := "Quantize"
 			target := int32(-2)
 			if integral {
-				op, target = "RoundToIntegral", 0
+				op, target = "Context.RoundToIntegral", 0
 			}
 			_, _, _, wantErr := quantizePortfolioOracle(text, target, decimal.Exact)
 			if wantErr == nil {
@@ -288,7 +290,7 @@ func TestQuantizePortfolioExactRefusal(t *testing.T) {
 			var events decimal.Conditions
 			var err error
 			if integral {
-				got, events, err = input.RoundToIntegral(decimal.Exact)
+				got, events, err = exactModeCtx.RoundToIntegral(input)
 			} else {
 				got, events, err = input.Quantize(target, decimal.Exact)
 			}

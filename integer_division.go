@@ -2,7 +2,11 @@
 
 package decimal
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/0xCarbon/decimal/core/limbs"
+)
 
 // Integer division: q = trunc(x/y) and n = nearestEven(x/y); Quo is q at
 // exponent 0, Rem is x − q·y and RemNear is x − n·y, both at exponent
@@ -13,15 +17,15 @@ import "math/bits"
 // exactly. It never rounds and has no precision limit. A zero divisor
 // returns ErrDivisionByZero, or ErrDivisionUndefined for 0/0.
 func (d Decimal) Quo(other Decimal) (Decimal, error) {
-	return d.intDivideBare(other, intDivQuo, limits{}, "Quo")
+	return d.intDivideBare(other, intDivQuo, "Quo")
 }
 
-// QuoWithContext is Quo under a context: a finite precision p refuses a
-// quotient of more than p digits with ErrDivisionImpossible, and exponent
-// guards refuse an out-of-range result with ErrInvalidOperation. The
-// integer result never depends on the rounding mode.
-func (d Decimal) QuoWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivQuo, ctx, ctx.arith, "QuoWithContext", nil)
+// Quo returns the truncated integer quotient trunc(a/b) under c: a finite
+// precision p refuses a quotient of more than p digits with
+// ErrDivisionImpossible, and exponent guards refuse an out-of-range result
+// with ErrInvalidOperation.
+func (c Context) Quo(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivQuo, c, c.limits(), "Context.Quo", nil)
 }
 
 // Rem returns the exact remainder x − q·y of the truncated quotient at
@@ -29,28 +33,28 @@ func (d Decimal) QuoWithContext(other Decimal, ctx Context) (Decimal, Conditions
 // remainder has the dividend's sign; zero is unsigned. The quotient is never
 // materialized, so a large exponent gap costs O(log gap).
 func (d Decimal) Rem(other Decimal) (Decimal, error) {
-	return d.intDivideBare(other, intDivRem, limits{}, "Rem")
+	return d.intDivideBare(other, intDivRem, "Rem")
 }
 
-// RemWithContext is Rem under a context: a finite precision refuses a
-// truncated quotient of more than p digits with ErrDivisionImpossible, even
-// when the remainder is zero; the remainder itself is never rounded.
-func (d Decimal) RemWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivRem, ctx, ctx.arith, "RemWithContext", nil)
+// Rem returns the exact remainder a − trunc(a/b)·b under c: a finite precision
+// refuses a truncated quotient of more than p digits with ErrDivisionImpossible,
+// even when the remainder is zero; the remainder itself is never rounded.
+func (c Context) Rem(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivRem, c, c.limits(), "Context.Rem", nil)
 }
 
 // RemNear returns the exact x − n·y for the nearest integer n to x/y, a tie
 // selecting the even n, at exponent min(ex, ey): 10 RemNear 6 is −2. A
 // nonzero result may have either sign; zero is unsigned.
 func (d Decimal) RemNear(other Decimal) (Decimal, error) {
-	return d.intDivideBare(other, intDivRemNear, limits{}, "RemNear")
+	return d.intDivideBare(other, intDivRemNear, "RemNear")
 }
 
-// RemNearWithContext is RemNear under a context. Its precision limits the
-// truncated quotient q, as for Rem; a nearest n of p+1 digits is not a
-// failure.
-func (d Decimal) RemNearWithContext(other Decimal, ctx Context) (Decimal, Conditions, error) {
-	return d.intDivide(other, intDivRemNear, ctx, ctx.arith, "RemNearWithContext", nil)
+// RemNear returns the exact a − nearestEven(a/b)·b under c. Its precision
+// limits the truncated quotient q, as for Rem; a nearest n of p+1 digits is
+// not a failure.
+func (c Context) RemNear(a, b Decimal) (Decimal, Conditions, error) {
+	return a.intDivide(b, intDivRemNear, c, c.limits(), "Context.RemNear", nil)
 }
 
 type intDivOp uint8
@@ -155,6 +159,7 @@ type intDivPlan struct {
 	c     uint64
 	nEnv  uint64
 	arena uint64
+	kp    divPlan
 	ok    bool
 }
 
@@ -186,17 +191,18 @@ func divideLimbsCharge(u, v uint64) (uint64, bool) {
 // μH = 2n′+1+D(n′+1, n′) and μS = n′²+3n′+D(2n′, n′), and the arena 7n′+4.
 // n′ = t(dy+1) bounds the limbs of 2·Cy.
 func (s intDivShape) modularCharge() (c, arena uint64, ok bool) {
-	np := digitLimbs(s.dy + 1)
+	np := tariffTiles(s.dy + 1)
 	dh, ok1 := divideLimbsCharge(np+1, np)
 	ds, ok2 := divideLimbsCharge(2*np, np)
 	muH, ok3 := checkedSum(2*np, 1, dh)
 	sq, ok4 := arithmeticMul(np, np)
 	muS, ok5 := checkedSum(sq, 3*np, ds)
-	horner, ok6 := arithmeticMul(digitLimbs(s.dx), muH)
+	horner, ok6 := arithmeticMul(tariffTiles(s.dx), muH)
 	perBit, ok7 := arithmeticAdd(muS, muH)
 	bitsTerm, ok8 := arithmeticMul(uint64(bits.Len64(uint64(s.k()))), perBit)
 	c, ok9 := checkedSum(horner, bitsTerm, muS, 8*np, 4)
-	return c, 7*np + 4, ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9
+	physNP := digitLimbs(s.dy + 1)
+	return c, 7*physNP + 4, ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9
 }
 
 // planIntDiv selects the path after classification and prices it.
@@ -229,26 +235,28 @@ func planIntDiv(op intDivOp, s intDivShape, qZero bool, q uint64, force intDivFo
 	}
 	kp, s0, ok := s.kernelPlan()
 	if op == intDivQuo {
-		return intDivPlan{path: intDivQuotient, c: kp.charge, nEnv: q, arena: s0, ok: ok}
+		return intDivPlan{path: intDivQuotient, c: kp.charge, nEnv: q, arena: s0, kp: kp, ok: ok}
 	}
-	n := digitLimbs(s.dy)
+	n := tariffTiles(s.dy)
+	physN := digitLimbs(s.dy)
 	if k < 0 {
 		j := uint64(-k)
 		c, okC := checkedSum(kp.charge, 3*j, 6*(n+1))
-		return intDivPlan{path: intDivSplit, c: c, nEnv: min(s.dx, s.dy+j), arena: s0 + n + 1, ok: ok && okC}
+		return intDivPlan{path: intDivSplit, c: c, nEnv: min(s.dx, s.dy+j), arena: s0 + physN + 1, kp: kp, ok: ok && okC}
 	}
 	cs, okS := arithmeticAdd(kp.charge, 6*(n+1))
 	okS = okS && ok
-	cm, am, okM := s.modularCharge()
-	switch force {
-	case intDivForceStream:
-		okM = false
-	case intDivForceModular:
+	var cm, am uint64
+	var okM bool
+	if force != intDivForceStream {
+		cm, am, okM = s.modularCharge()
+	}
+	if force == intDivForceModular {
 		okS = false
 	}
 	switch {
 	case okS && (!okM || cs <= cm):
-		return intDivPlan{path: intDivStream, c: cs, nEnv: s.dy, arena: s0 + n + 1, ok: true}
+		return intDivPlan{path: intDivStream, c: cs, nEnv: s.dy, arena: s0 + physN + 1, kp: kp, ok: true}
 	case okM:
 		return intDivPlan{path: intDivModular, c: cm, nEnv: s.dy, arena: am, ok: true}
 	}
@@ -264,8 +272,22 @@ func intDivWork(b, c, n uint64) (uint64, bool) {
 	return contextFinalCharge(bc, n)
 }
 
-func (d Decimal) intDivideBare(other Decimal, op intDivOp, budget limits, name string) (Decimal, error) {
-	result, _, err := d.intDivide(other, op, Context{}, budget, name, nil)
+func (d Decimal) intDivideBare(other Decimal, op intDivOp, name string) (Decimal, error) {
+	if other.isZero() {
+		return Decimal{}, divZero(d, name)
+	}
+	xZero := d.isZero()
+	if !xZero {
+		if d.slow == nil && other.slow == nil {
+			if result, ok := inlineIntDivideBare(d, other, op); ok {
+				return result, nil
+			}
+		}
+		if result, ok := fastWideIntDivide(d, other, op); ok {
+			return result, nil
+		}
+	}
+	result, _, err := d.intDivideGeneral(other, op, Context{}, limits{}, name, nil, xZero)
 	return result, err
 }
 
@@ -278,14 +300,25 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 		return Decimal{}, 0, divZero(d, name)
 	}
 	xZero := d.isZero()
-	if c == nil && d.slow == nil && other.slow == nil && !xZero {
-		// A budget is admitted by the bound of every inline call's charges,
-		// or else by the kernel's own charges for this one.
-		if result, events, ok := inlineIntDivide(d, other, op, &ctx); ok &&
-			(budget.admits(inlineResultDigits, inlineIntDivWork) || intDivInlineAdmitted(d, other, op, result, budget)) {
-			return contextOutcome(result, events, ctx.traps, name)
+	if c == nil && !xZero {
+		if d.slow == nil && other.slow == nil && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+			if result, events, ok := inlineIntDivide(d, other, op, &ctx); ok {
+				if budget.MaxDigits != 0 && result.CoefficientDigits() > budget.MaxDigits {
+					return Decimal{}, 0, budgetError(name, AxisDigits, budget.MaxDigits)
+				}
+				return contextOutcome(result, events, ctx.traps, name)
+			}
+		}
+		if budget == (limits{}) && ctx.precision == 0 && !ctx.guarded() {
+			if result, ok := fastWideIntDivide(d, other, op); ok {
+				return result, 0, nil
+			}
 		}
 	}
+	return d.intDivideGeneral(other, op, ctx, budget, name, c, xZero)
+}
+
+func (d Decimal) intDivideGeneral(other Decimal, op intDivOp, ctx Context, budget limits, name string, c *quoRemCount, xZero bool) (Decimal, Conditions, error) {
 	var s intDivShape
 	s.ex, s.ey = d.exponent(), other.exponent()
 	x, y := coefficientViewOf(d), coefficientViewOf(other)
@@ -293,8 +326,11 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	s.dy, _ = arithmeticDigits(&y)
 	// Stage 2: the classification precharge B, before reading a digit.
 	b, ok := intDivPrecharge(s.dx, s.dy, xZero)
-	if !ok || budget.MaxWork != 0 && b > budget.MaxWork {
+	if !ok {
 		return contextFailure(name, ErrInsufficientStorage)
+	}
+	if err := budget.checkWork(name, b, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	qZero, q := true, uint64(1)
 	if !xZero {
@@ -309,7 +345,7 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	if op == intDivQuo {
 		t = 0
 	}
-	if !intDivStoredRange(t, ctx) || ctx.guarded && op == intDivQuo && !qZero && int64(q)-1 > int64(ctx.guards.Emax) {
+	if !intDivStoredRange(t, ctx) || ctx.guarded() && op == intDivQuo && !qZero && int64(q)-1 > int64(ctx.emax) {
 		return contextFailure(name, ErrInvalidOperation)
 	}
 	// Stage 5: the path charge and the physical admission of the arena
@@ -321,28 +357,42 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 		plan = planIntDiv(op, s, qZero, q, c.forced())
 	}
 	bc, okBC := arithmeticAdd(b, plan.c)
-	if !plan.ok || !okBC || budget.MaxWork != 0 && bc > budget.MaxWork {
+	if !plan.ok || !okBC {
 		return contextFailure(name, ErrInsufficientStorage)
 	}
+	if err := budget.checkWork(name, bc, true); err != nil {
+		return Decimal{}, 0, err
+	}
 	if op == intDivQuo {
-		if w, ok := intDivWork(b, plan.c, plan.nEnv); !admitted(budget.MaxDigits, plan.nEnv, true) || !ok || !admitted(budget.MaxWork, w, true) {
-			return contextFailure(name, ErrInsufficientStorage)
+		if err := budget.checkDigits(name, plan.nEnv, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if budget.MaxWork != 0 {
+			w, ok := intDivWork(b, plan.c, plan.nEnv)
+			if err := budget.checkWork(name, w, ok); err != nil {
+				return Decimal{}, 0, err
+			}
 		}
 	}
 	if !divAdmitted(plan.arena, plan.nEnv) {
 		return contextFailure(name, ErrInsufficientStorage)
 	}
+	if plan.arena > divStackLimbs {
+		if err := budget.checkAlloc(name, plan.arena*8); err != nil {
+			return Decimal{}, 0, err
+		}
+	}
 	if c != nil {
 		c.taken = plan.path
 		c.arena = plan.arena
 	}
-	var stack [divStackLimbs]uint32
-	var arena []uint32
+	var stack [divStackLimbs]uint64
+	var arena []uint64
 	if plan.arena > 0 {
 		if plan.arena <= divStackLimbs {
 			arena = stack[:plan.arena]
 		} else {
-			arena = make([]uint32, plan.arena)
+			arena = make([]uint64, plan.arena)
 		}
 	}
 	var r intDivResult
@@ -354,27 +404,258 @@ func (d Decimal) intDivide(other Decimal, op intDivOp, ctx Context, budget limit
 	case intDivQuotientZeroNear:
 		r = quotientZeroNearResult(arena, &x, &y, s, d.negative(), c.pathCounter())
 	case intDivQuotient, intDivSplit, intDivStream:
-		r = kernelResult(arena, op, &x, &y, s, d.negative(), other.negative(), c.pathCounter())
+		r = kernelResult(arena, op, &x, &y, s, plan.kp, d.negative(), other.negative(), c.pathCounter())
 	case intDivModular:
 		r = modularResult(arena, op, &x, &y, s, d.negative(), c.pathCounter())
 	}
 	// Stage 6: a guarded remainder's adjusted exponent, once N is known.
-	if ctx.guarded && op != intDivQuo && !r.zero && t+int64(r.n)-1 > int64(ctx.guards.Emax) {
+	if ctx.guarded() && op != intDivQuo && !r.zero && t+int64(r.n)-1 > int64(ctx.emax) {
 		return contextFailure(name, ErrInvalidOperation)
 	}
 	// Stage 7: the remainders' final digit and work caps, before the result.
 	if op != intDivQuo {
-		if w, ok := intDivWork(b, plan.c, r.n); !admitted(budget.MaxDigits, r.n, true) || !ok || !admitted(budget.MaxWork, w, true) {
-			return contextFailure(name, ErrInsufficientStorage)
+		if err := budget.checkDigits(name, r.n, true); err != nil {
+			return Decimal{}, 0, err
+		}
+		if budget.MaxWork != 0 {
+			w, ok := intDivWork(b, plan.c, r.n)
+			if err := budget.checkWork(name, w, ok); err != nil {
+				return Decimal{}, 0, err
+			}
 		}
 	}
 	// Stage 8: publish; Subnormal alone, which a trap converts.
 	result := r.publish(d, &x, int32(t), c)
 	var events Conditions
-	if ctx.guarded && !r.zero && t+int64(r.n)-1 < int64(ctx.guards.Emin) {
+	if ctx.guarded() && !r.zero && t+int64(r.n)-1 < int64(ctx.emin) {
 		events = Subnormal
 	}
 	return contextOutcome(result, events, ctx.traps, name)
+}
+
+const (
+	fastIntDivSmallLimbs = 16
+	fastIntDivStackLimbs = 34
+)
+
+// fastWideIntDivide handles unbudgeted, unlimited, unguarded integer division
+// for nonzero operands whose numerator and quotient fit in a small stack buffer
+// (always below the Burnikel–Ziegler threshold, so zero scratch heap allocs).
+func fastWideIntDivide(d, other Decimal, op intDivOp) (Decimal, bool) {
+	var xBuf, yBuf [3]uint64
+	var xs, ys []uint64
+	if d.slow != nil {
+		xs = d.slowLimbs()
+	} else {
+		xs = xBuf[:wordLimbs(&xBuf, d.words.hi, d.words.lo)]
+	}
+	if other.slow != nil {
+		ys = other.slowLimbs()
+	} else {
+		ys = yBuf[:wordLimbs(&yBuf, other.words.hi, other.words.lo)]
+	}
+	ex, ey := d.exponent(), other.exponent()
+	if ex == ey {
+		un, vn := len(xs), len(ys)
+		if un < vn {
+			if op == intDivQuo {
+				return zeroDecimal(0), true
+			}
+			if op == intDivRem {
+				return d, true
+			}
+			return Decimal{}, false
+		}
+		if un == vn {
+			cmp := limbs.Compare(xs, ys)
+			if cmp < 0 {
+				if op == intDivQuo {
+					return zeroDecimal(0), true
+				}
+				if op == intDivRem {
+					return d, true
+				}
+				return Decimal{}, false
+			}
+			if cmp == 0 {
+				if op == intDivQuo {
+					return inlineDecimal(uint128{lo: 1}, 0, d.negative() != other.negative()), true
+				}
+				return zeroDecimal(ex), true
+			}
+		}
+		qLen := un - vn + 1
+		if un+1+qLen <= fastIntDivSmallLimbs {
+			var buf [fastIntDivSmallLimbs]uint64
+			num := buf[:un+1]
+			quot := buf[un+1 : un+1+qLen]
+			copy(num, xs)
+			q, remZero := limbs.DivModWithScratch(num, un, ys, quot, nil)
+			if op == intDivQuo {
+				return publishScratch(q, 0, d.negative() != other.negative()), true
+			}
+			if remZero {
+				return zeroDecimal(ex), true
+			}
+			if op == intDivRem {
+				return publishScratch(num[:vn], ex, d.negative()), true
+			}
+			return finishFastRemNear(q, num[:vn], ys, ex, d.negative()), true
+		}
+		return fastWideIntDivideSameExpMedium(xs, ys, op, ex, d.negative(), other.negative())
+	}
+	return fastWideIntDivideShifted(xs, ys, op, ex, ey, d.negative(), other.negative())
+}
+
+func fastWideIntDivideSameExpMedium(xs, ys []uint64, op intDivOp, ex int32, xNeg, yNeg bool) (Decimal, bool) {
+	un, vn := len(xs), len(ys)
+	qLen := un - vn + 1
+	if un+1+qLen > fastIntDivStackLimbs {
+		return Decimal{}, false
+	}
+	var buf [fastIntDivStackLimbs]uint64
+	num := buf[:un+1]
+	quot := buf[un+1 : un+1+qLen]
+	copy(num, xs)
+	q, remZero := limbs.DivModWithScratch(num, un, ys, quot, nil)
+	return finishFastWideIntDiv(op, q, num[:vn], ys, remZero, ex, xNeg, yNeg), true
+}
+
+func fastWideIntDivideShifted(xs, ys []uint64, op intDivOp, ex, ey int32, xNeg, yNeg bool) (Decimal, bool) {
+	k := int64(ex) - int64(ey)
+	vn := len(ys)
+	if k > 0 {
+		if k > fastIntDivStackLimbs*decimalLimbDigits {
+			return Decimal{}, false
+		}
+		whole := int(k / decimalLimbDigits)
+		unMax := len(xs) + whole
+		if k%decimalLimbDigits != 0 {
+			unMax++
+		}
+		numLen := max(unMax, vn) + 1
+		qLen := max(unMax-vn+1, 1)
+		if numLen+qLen > fastIntDivStackLimbs {
+			return Decimal{}, false
+		}
+		var buf [fastIntDivStackLimbs]uint64
+		shifted := limbs.ShiftLeftDigits(buf[:unMax], xs, uint64(k))
+		un := len(shifted)
+		num := buf[:max(un, vn)+1]
+		if un < vn || (un == vn && limbs.Compare(shifted, ys) < 0) {
+			if op == intDivQuo {
+				return zeroDecimal(0), true
+			}
+			if op == intDivRem {
+				return publishScratch(shifted, ey, xNeg), true
+			}
+			// q = 0 (even): round up only when 2*shifted > ys.
+			if doubleCompareFast(num[:vn], ys, false) == divAbove {
+				up := limbs.Sub(num[:vn], ys, num[:vn])
+				return publishScratch(up, ey, !xNeg), true
+			}
+			return publishScratch(shifted, ey, xNeg), true
+		}
+		q, remZero := limbs.DivModWithScratch(num, un, ys, buf[numLen:numLen+un-vn+1], nil)
+		return finishFastWideIntDiv(op, q, num[:vn], ys, remZero, ey, xNeg, yNeg), true
+	}
+
+	// k < 0: fast path for Quo only (Rem/RemNear use split complement logic).
+	if op != intDivQuo {
+		return Decimal{}, false
+	}
+	j := uint64(-k)
+	whole := j / decimalLimbDigits
+	if whole >= uint64(len(xs)) {
+		return zeroDecimal(0), true
+	}
+	remLimbs := len(xs) - int(whole)
+	if remLimbs < vn {
+		return zeroDecimal(0), true
+	}
+	qLen := remLimbs - vn + 1
+	if remLimbs+1+qLen > fastIntDivStackLimbs {
+		return Decimal{}, false
+	}
+	var buf [fastIntDivStackLimbs]uint64
+	num := buf[:remLimbs+1]
+	part := int(j % decimalLimbDigits)
+	w := int(whole)
+	var un int
+	if part == 0 {
+		un = copy(num, xs[w:])
+	} else {
+		scale := pow10Words[decimalLimbDigits-part]
+		prevHi, _ := divPow10Word(xs[w], part)
+		for i := w + 1; i < len(xs); i++ {
+			pHi, pLo := bits.Mul64(xs[i], scale)
+			hi, lo := limbs.DivBase128(pHi, pLo)
+			num[un] = prevHi + lo
+			un++
+			prevHi = hi
+		}
+		num[un] = prevHi
+		un++
+	}
+	for un > 0 && num[un-1] == 0 {
+		un--
+	}
+	if un < vn || (un == vn && limbs.Compare(num[:un], ys) < 0) {
+		return zeroDecimal(0), true
+	}
+	quot := buf[remLimbs+1 : remLimbs+1+un-vn+1]
+	q, _ := limbs.DivModWithScratch(num[:un+1], un, ys, quot, nil)
+	return publishScratch(q, 0, xNeg != yNeg), true
+}
+
+func finishFastRemNear(q, rem, ys []uint64, t int32, xNeg bool) Decimal {
+	odd := len(q) > 0 && q[0]&1 == 1
+	cmp := doubleCompareFast(rem, ys, false)
+	if cmp == divAbove || (cmp == divHalfClass && odd) {
+		up := limbs.Sub(rem, ys, rem)
+		return publishScratch(up, t, !xNeg)
+	}
+	return publishScratch(rem, t, xNeg)
+}
+
+func finishFastWideIntDiv(op intDivOp, q, rem, ys []uint64, remZero bool, t int32, xNeg, yNeg bool) Decimal {
+	if op == intDivQuo {
+		return publishScratch(q, 0, xNeg != yNeg)
+	}
+	if remZero {
+		return zeroDecimal(t)
+	}
+	if op == intDivRemNear {
+		return finishFastRemNear(q, rem, ys, t, xNeg)
+	}
+	return publishScratch(rem, t, xNeg)
+}
+
+// inlineIntDivideBare is the unbudgeted, unlimited, unguarded specialization
+// of inlineIntDivide for Decimal.Quo, Decimal.Rem, and Decimal.RemNear.
+func inlineIntDivideBare(d, other Decimal, op intDivOp) (Decimal, bool) {
+	ex, ey := d.exponent(), other.exponent()
+	t := min(ex, ey)
+	x, okx := inlineScale(d.words, uint64(int64(ex)-int64(t)))
+	y, oky := inlineScale(other.words, uint64(int64(ey)-int64(t)))
+	if !okx || !oky {
+		return Decimal{}, false
+	}
+	q, r := inlineDivMod(x, y)
+	if op == intDivQuo {
+		return inlineDecimal(q, 0, d.negative() != other.negative()), true
+	}
+	negative := d.negative()
+	if op == intDivRemNear && r != (uint128{}) {
+		var rest uint128
+		var borrow uint64
+		rest.lo, borrow = bits.Sub64(y.lo, r.lo, 0)
+		rest.hi, _ = bits.Sub64(y.hi, r.hi, borrow)
+		if cmp := inlineCompare(r, rest); cmp > 0 || cmp == 0 && q.lo&1 != 0 {
+			r, negative = rest, !negative
+		}
+	}
+	return inlineDecimal(r, t, negative), true
 }
 
 // inlineIntDivide is intDivide for two nonzero inline operands whose
@@ -415,7 +696,7 @@ func inlineIntDivide(d, other Decimal, op intDivOp, ctx *Context) (Decimal, Cond
 		}
 		result = inlineDecimal(r, t, negative)
 	}
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return result, 0, true
 	}
 	if !intDivStoredRange(stored, *ctx) {
@@ -425,51 +706,14 @@ func inlineIntDivide(d, other Decimal, op intDivOp, ctx *Context) (Decimal, Cond
 		return result, 0, true
 	}
 	adjusted := stored + int64(inlineDigits(result.words)) - 1
-	if adjusted > int64(ctx.guards.Emax) {
+	if adjusted > int64(ctx.emax) {
 		return Decimal{}, 0, false
 	}
 	var events Conditions
-	if adjusted < int64(ctx.guards.Emin) {
+	if adjusted < int64(ctx.emin) {
 		events = Subnormal
 	}
 	return result, events, true
-}
-
-// intDivInlineAdmitted reports whether budget admits intDivide's charges
-// for two nonzero inline operands whose result inlineIntDivide produced.
-// It prices the call as the kernel does: the precharge B, the planner's
-// path charge C and arena for the classifier's verdict (q = 0, or q's
-// digit count), and the final W = B + C + 2N + 1 over the N digits of the
-// result, which for Quo is the planner's envelope. W is at least B + C, so
-// the final cap implies the earlier ones. Quo's result is the quotient;
-// for a remainder the quotient is divided out again, from the operands
-// aligned as inlineIntDivide aligned them.
-//
-//go:noinline
-func intDivInlineAdmitted(d, other Decimal, op intDivOp, result Decimal, budget limits) bool {
-	s := intDivShape{dx: inlineDigits(d.words), dy: inlineDigits(other.words), ex: d.exponent(), ey: other.exponent()}
-	q := result.words
-	if op != intDivQuo {
-		t := min(s.ex, s.ey)
-		x, _ := inlineScale(d.words, uint64(int64(s.ex)-int64(t)))
-		y, _ := inlineScale(other.words, uint64(int64(s.ey)-int64(t)))
-		q, _ = inlineDivMod(x, y)
-	}
-	qZero, qDigits := q == (uint128{}), uint64(1)
-	if !qZero {
-		qDigits = inlineDigits(q)
-	}
-	b, okB := intDivPrecharge(s.dx, s.dy, false)
-	plan := planIntDiv(op, s, qZero, qDigits, intDivForceNone)
-	n := plan.nEnv
-	if op != intDivQuo {
-		n = 1
-		if !result.isZero() {
-			n = inlineDigits(result.words)
-		}
-	}
-	w, okW := intDivWork(b, plan.c, n)
-	return okB && plan.ok && okW && budget.admits(n, w) && divAdmitted(plan.arena, plan.nEnv)
 }
 
 // inlineDivMod is the truncated quotient and remainder of two-word
@@ -511,35 +755,15 @@ func inlineDivMod(x, y uint128) (q, r uint128) {
 }
 
 // classifyIntDiv decides q = 0, or q's digit count Q, from the exponents
-// and one comparison of the significands aligned at their leading digits.
-// It reads at most dx + dy digits and never scans an exponent gap.
+// and one limb-wise comparison of the significands aligned at their leading
+// digits. It charges at most dx + dy units and never scans an exponent gap.
 func classifyIntDiv(x, y *coefficientView, s intDivShape, c *divCount) (qZero bool, q uint64) {
 	c.add(1) // exponent metadata
 	delta := s.delta()
 	if delta < 0 {
 		return true, 1
 	}
-	cmp := 0
-	for i := range max(s.dx, s.dy) {
-		if i >= s.dy {
-			cmp = 1 // equal prefix and x is longer: x's significand is at least y's
-			break
-		}
-		var a uint32
-		if i < s.dx {
-			a = quantizeDigit(x, s.dx-1-i)
-			c.add(1)
-		}
-		b := quantizeDigit(y, s.dy-1-i)
-		c.add(1)
-		if a != b {
-			cmp = 1
-			if a < b {
-				cmp = -1
-			}
-			break
-		}
-	}
+	cmp := classifyCompareSignificands(x, s.dx, y, s.dy, c)
 	if delta == 0 {
 		return cmp < 0, 1
 	}
@@ -547,6 +771,81 @@ func classifyIntDiv(x, y *coefficientView, s intDivShape, c *divCount) (qZero bo
 		return false, uint64(delta)
 	}
 	return false, uint64(delta) + 1
+}
+
+// classifyCompareSignificands compares two nonzero coefficients aligned at
+// their leading digits (equivalently comparing x * 10^(dy-dx) against y)
+// limb-by-limb in base-10^18 instead of digit-by-digit.
+func classifyCompareSignificands(x *coefficientView, dx uint64, y *coefficientView, dy uint64, c *divCount) int {
+	if dx == dy {
+		xs, ys := x.limbs(), y.limbs()
+		for i := len(xs) - 1; i >= 0; i-- {
+			c.add(2)
+			if xs[i] != ys[i] {
+				if xs[i] < ys[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+		return 0
+	}
+	sign := 1
+	a, b, da, db := x, y, dx, dy
+	if da > db {
+		a, b, da, db, sign = y, x, dy, dx, -1
+	}
+	shift := db - da
+	whole, rem := shift/decimalLimbDigits, int(shift%decimalLimbDigits)
+	as, bs := a.limbs(), b.limbs()
+	if rem == 0 {
+		w := int(whole)
+		for i := len(bs) - 1; i >= 0; i-- {
+			var av uint64
+			if i >= w {
+				av = as[i-w]
+				c.add(1)
+			}
+			bv := bs[i]
+			c.add(1)
+			if av != bv {
+				if av < bv {
+					return -sign
+				}
+				return sign
+			}
+		}
+		return 0
+	}
+	mul := pow10Words[rem&31]
+	idx := len(bs) - 1 - int(whole)
+	var loCarry uint64
+	if idx < len(as) {
+		pHi, pLo := bits.Mul64(as[idx], mul)
+		_, loCarry = limbs.DivBase128(pHi, pLo)
+	}
+	for i := len(bs) - 1; i >= 0; i-- {
+		av := loCarry
+		idx--
+		if idx >= 0 {
+			pHi, pLo := bits.Mul64(as[idx], mul)
+			hi, lo := limbs.DivBase128(pHi, pLo)
+			loCarry = lo
+			av += hi
+			c.add(1)
+		} else {
+			loCarry = 0
+		}
+		bv := bs[i]
+		c.add(1)
+		if av != bv {
+			if av < bv {
+				return -sign
+			}
+			return sign
+		}
+	}
+	return 0
 }
 
 // intDivEmit names how a result's coefficient is produced after the caps.
@@ -563,7 +862,7 @@ const (
 // count N (1 for zero) is known and nothing is allocated yet.
 type intDivResult struct {
 	emit       intDivEmit
-	limbs      []uint32 // intDivEmitLimbs; the split's high part
+	limbs      []uint64 // intDivEmitLimbs; the split's high part
 	n          uint64
 	zero       bool
 	negative   bool
@@ -571,65 +870,46 @@ type intDivResult struct {
 	complement bool   // intDivEmitSplit: the low part is 10^j − L
 }
 
-// publish writes the coefficient once into its single result buffer and
-// publishes it at exponent t. A zero is unsigned. The shifted and split
-// emitters read the operand here, after the final caps.
 func (r *intDivResult) publish(d Decimal, x *coefficientView, t int32, c *quoRemCount) Decimal {
 	if r.zero {
 		return zeroDecimal(t)
 	}
 	switch r.emit {
 	case intDivEmitOperand:
-		return d // the dividend's own coefficient at t = ex (values are immutable)
+		return d
 	case intDivEmitLimbs:
 		c.output().add(uint64(len(r.limbs)))
 		return publishScratch(r.limbs, t, r.negative)
 	}
 	count := digitLimbs(r.n)
-	if count <= slowSmallLimbs {
-		var small [slowSmallLimbs]uint32
+	if count <= slowStackLimbs {
+		var small [slowStackLimbs]uint64
 		r.fill(small[:count], x, c)
 		return publishScratch(small[:count], t, r.negative)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	r.fill(out, x, c)
 	return publishOwned(out, t, r.negative)
 }
 
-// fill writes a shifted or split coefficient into out, t(N) zeroed limbs.
-func (r *intDivResult) fill(out []uint32, x *coefficientView, c *quoRemCount) {
+func (r *intDivResult) fill(out []uint64, x *coefficientView, c *quoRemCount) {
 	if r.emit == intDivEmitShifted {
 		for i := range out {
 			out[i] = shiftedLimb(x, r.shift, i)
 		}
 		dx, _ := arithmeticDigits(x)
-		c.pathCounter().add(dx) // the dividend's digit reads
+		c.pathCounter().add(dx)
 		c.output().add(uint64(len(out)))
 	} else {
 		emitSplit(out, x, r.shift, r.limbs, r.complement, c)
 	}
-	c.output().add(uint64(len(out))) // publication
+	c.output().add(uint64(len(out)))
 }
 
-// shiftedLimb is limb i of C·10^shift.
-func shiftedLimb(v *coefficientView, shift uint64, i int) uint32 {
-	whole, part := shift/9, shift%9
-	if uint64(i) < whole {
-		return 0
-	}
-	j := uint64(i) - whole
-	var r uint64
-	if j < uint64(v.count) {
-		r = uint64(v.limb(int(j))) * uint64(decimalPowers[part]) % decimalLimbBase
-	}
-	if part != 0 && j >= 1 && j-1 < uint64(v.count) {
-		r += uint64(v.limb(int(j-1))) / uint64(decimalPowers[9-part])
-	}
-	return uint32(r)
+func shiftedLimb(v *coefficientView, shift uint64, i int) uint64 {
+	return alignedLimb(v, shift, uint64(i))
 }
 
-// quotientZeroResult is q = 0 without a comparison: Quo zero, and Rem (and
-// RemNear with δ ≤ −2, where 2|x| < |y|) the dividend at min(ex, ey).
 func quotientZeroResult(op intDivOp, s intDivShape, negative bool) intDivResult {
 	if op == intDivQuo {
 		return intDivResult{n: 1, zero: true}
@@ -641,11 +921,7 @@ func quotientZeroResult(op intDivOp, s intDivShape, negative bool) intDivResult 
 	return intDivResult{emit: intDivEmitShifted, n: s.dx + uint64(k), negative: negative, shift: uint64(k)}
 }
 
-// quotientZeroNearResult is RemNear with q = 0 and δ ≥ −1: D = |y| − |x| at
-// min(ex, ey) is formed in the arena, and n = ±1 iff |x| > D, when the
-// result is D with the sign opposite to x's. The tie 2|x| = |y|
-// keeps the even n = 0.
-func quotientZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape, negative bool, c *divCount) intDivResult {
+func quotientZeroNearResult(arena []uint64, x, y *coefficientView, s intDivShape, negative bool, c *divCount) intDivResult {
 	k := s.k()
 	var sx, sy uint64
 	if k >= 0 {
@@ -655,10 +931,14 @@ func quotientZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape
 	}
 	var borrow uint64
 	for i := range arena {
-		a, b := uint64(shiftedLimb(x, sx, i)), uint64(shiftedLimb(y, sy, i))
-		v := b + decimalLimbBase - a - borrow
-		borrow = 1 - v/decimalLimbBase
-		arena[i] = uint32(v % decimalLimbBase)
+		a, b := shiftedLimb(x, sx, i), shiftedLimb(y, sy, i)
+		if b < a+borrow {
+			arena[i] = b + decimalLimbBase - a - borrow
+			borrow = 1
+		} else {
+			arena[i] = b - a - borrow
+			borrow = 0
+		}
 	}
 	c.add(3 * uint64(len(arena)))
 	cmp := 0
@@ -679,29 +959,25 @@ func quotientZeroNearResult(arena []uint32, x, y *coefficientView, s intDivShape
 	return quotientZeroResult(intDivRem, s, negative)
 }
 
-// kernelResult runs the division kernel at division exponent 0:
-// Quo publishes R; the split divides the high part and reads the low part
-// in place; the stream divides Cx·10^k. The extra n+1 arena limbs hold
-// twice the remainder and Cy minus it.
-func kernelResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivShape, xNeg, yNeg bool, c *divCount) intDivResult {
-	src := divSource{x: *x, y: *y, dx: s.dx, dy: s.dy, ideal: s.k()}
-	p := src.plan(0)
-	nl, dl, ql := src.divScratch(p)
-	num, den, quot, extra := arena[:nl], arena[nl:nl+dl], arena[nl+dl:nl+dl+ql], arena[nl+dl+ql:]
-	un := src.buildNumerator(p, num, c)
-	vn := y.count
-	for i := range vn {
-		den[i] = y.limb(i)
+func kernelResult(arena []uint64, op intDivOp, x, y *coefficientView, s intDivShape, p divPlan, xNeg, yNeg bool, c *divCount) intDivResult {
+	tn, n := digitLimbs(p.dn), digitLimbs(s.dy)
+	nl, dl := max(tn, n)+1, n
+	var ql uint64 = 2
+	if tn >= n {
+		ql = tn - n + 2
 	}
+	num, quot, extra := arena[:nl], arena[nl+dl:nl+dl+ql], arena[nl+dl+ql:]
+	un := buildKernelNumerator(x.limbs(), p, num, c)
+	ys := y.limbs()
+	vn := len(ys)
 	c.add(s.dy)
-	q, _ := divideLimbs(num[:max(un, vn)+1], un, den[:vn], quot, c)
+	q, _ := divideLimbs(num[:max(un, vn)+1], un, ys, quot, c)
 	if op == intDivQuo {
 		return intDivResult{limbs: q, n: limbsDigits(q), negative: xNeg != yNeg}
 	}
 	odd := len(q) > 0 && q[0]&1 == 1
 	rem := trimLimbs(num[:vn])
 	if p.k >= 0 {
-		// Stream: r at exponent ey.
 		if op == intDivRemNear && nearUp(rem, y, extra, odd, 0, c) {
 			up := subtractFromCoefficient(y, rem, extra, c)
 			return intDivResult{limbs: up, n: limbsDigits(up), negative: !xNeg}
@@ -711,7 +987,71 @@ func kernelResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivSh
 	return splitResult(op, x, y, uint64(-p.k), rem, extra, odd, xNeg, c)
 }
 
-func remainderLimbs(r []uint32, negative bool) intDivResult {
+func buildKernelNumerator(xs []uint64, p divPlan, num []uint64, c *divCount) int {
+	if p.k >= 0 {
+		k := uint64(p.k)
+		whole, part := k/decimalLimbDigits, int(k%decimalLimbDigits)
+		clear(num[:whole])
+		if part == 0 {
+			copy(num[whole:], xs)
+			top := uint64(len(xs)) + whole
+			clear(num[top:])
+			c.add(p.reads)
+			return int(top)
+		}
+		d := decimalLimbDigits - part
+		e := pow10Reciprocals[d&31]
+		div := pow10Words[d&31]
+		scale := pow10Words[part&31]
+		rsh := uint8(d)
+		recMul := e.mul
+		recShift := e.shift
+		dst := num[whole : whole+uint64(len(xs))]
+		var carry uint64
+		for i, x := range xs {
+			q, _ := bits.Mul64(x>>rsh, recMul)
+			q >>= recShift
+			dst[i] = (x-q*div)*scale + carry
+			carry = q
+		}
+		top := uint64(len(xs)) + whole
+		if carry != 0 {
+			num[top] = carry
+			top++
+		}
+		clear(num[top:])
+		c.add(p.reads)
+		return int(top)
+	}
+	clear(num)
+	j := uint64(-p.k)
+	whole, part := int(j/decimalLimbDigits), int(j%decimalLimbDigits)
+	n := 0
+	if whole < len(xs) {
+		if part == 0 {
+			n = copy(num, xs[whole:])
+		} else {
+			scale := pow10Words[decimalLimbDigits-part]
+			prevHi, _ := divPow10Word(xs[whole], part)
+			for i := whole + 1; i < len(xs); i++ {
+				pHi, pLo := bits.Mul64(xs[i], scale)
+				hi, lo := limbs.DivBase128(pHi, pLo)
+				num[n] = prevHi + lo
+				n++
+				prevHi = hi
+			}
+			num[n] = prevHi
+			n++
+		}
+	}
+	for n > 1 && num[n-1] == 0 {
+		n--
+	}
+	c.add(p.dn)
+	return n
+}
+
+func remainderLimbs(r []uint64, negative bool) intDivResult {
 	r = trimLimbs(r)
 	if len(r) == 0 {
 		return intDivResult{n: 1, zero: true}
@@ -719,25 +1059,24 @@ func remainderLimbs(r []uint32, negative bool) intDivResult {
 	return intDivResult{limbs: r, n: limbsDigits(r), negative: negative}
 }
 
-// nearUp decides whether nearest-even n is one step further from zero than
-// q from D = Cy − 2·rem and, for the split, the low part's sign relative to
-// half of 10^j (the division half classes): D < 0 up; D = 0 up iff L ≠ 0
-// or q is odd; D = 1 up iff 2L > 10^j, or q is odd at 2L = 10^j; D ≥ 2
-// stays. low is 0 when there is no low part (L = 0), otherwise
-// splitLowClass(L).
-func nearUp(rem []uint32, y *coefficientView, x2 []uint32, odd bool, low lowClass, c *divCount) bool {
+func nearUp(rem []uint64, y *coefficientView, x2 []uint64, odd bool, low lowClass, c *divCount) bool {
 	vn := y.count
 	var carry uint64
 	for i := range vn {
 		var v uint64
 		if i < len(rem) {
-			v = uint64(rem[i])
+			v = rem[i]
 		}
 		v = v*2 + carry
-		x2[i] = uint32(v % decimalLimbBase)
-		carry = v / decimalLimbBase
+		if v >= decimalLimbBase {
+			x2[i] = v - decimalLimbBase
+			carry = 1
+		} else {
+			x2[i] = v
+			carry = 0
+		}
 	}
-	x2[vn] = uint32(carry)
+	x2[vn] = carry
 	c.add(uint64(2*vn + 2))
 	switch compareLimbs(x2[:vn+1], y) {
 	case 1:
@@ -758,15 +1097,11 @@ func nearUp(rem []uint32, y *coefficientView, x2 []uint32, odd bool, low lowClas
 	return false
 }
 
-// lowClass is the split's low part L against half of 10^j: bit 2 marks
-// L ≠ 0, and the low two bits hold sign(2L − 10^j) + 1.
 type lowClass uint8
 
 func (l lowClass) nonzero() bool { return l&4 != 0 }
 func (l lowClass) sign() int     { return int(l&3) - 1 }
 
-// splitLowClass reads L = Cx mod 10^j in place: its top digit and whether
-// any lower digit is nonzero.
 func splitLowClass(x *coefficientView, j uint64, c *divCount) lowClass {
 	top, sticky, _ := quantizeDiscard(x, j)
 	c.add(j)
@@ -783,28 +1118,27 @@ func splitLowClass(x *coefficientView, j uint64, c *divCount) lowClass {
 	return l
 }
 
-// subtractFromCoefficient writes Cy − r (Cy > r) into dst and returns it
-// trimmed.
-func subtractFromCoefficient(y *coefficientView, r, dst []uint32, c *divCount) []uint32 {
+func subtractFromCoefficient(y *coefficientView, r, dst []uint64, c *divCount) []uint64 {
 	var borrow uint64
 	for i := range y.count {
 		var ri uint64
 		if i < len(r) {
-			ri = uint64(r[i])
+			ri = r[i]
 		}
-		v := uint64(y.limb(i)) + decimalLimbBase - ri - borrow
-		borrow = 1 - v/decimalLimbBase
-		dst[i] = uint32(v % decimalLimbBase)
+		yi := y.limb(i)
+		if yi < ri+borrow {
+			dst[i] = yi + decimalLimbBase - ri - borrow
+			borrow = 1
+		} else {
+			dst[i] = yi - ri - borrow
+			borrow = 0
+		}
 	}
 	c.add(uint64(y.count))
 	return trimLimbs(dst[:y.count])
 }
 
-// splitResult is the split path's result: Rem is Hrem·10^j + L at exponent ex;
-// RemNear's up is (Cy − Hrem)·10^j when L = 0 and
-// (Cy − Hrem − 1)·10^j + (10^j − L) otherwise, with the sign opposite to x's. The exact N comes from a
-// read-only length pass; nothing is written until publication.
-func splitResult(op intDivOp, x, y *coefficientView, j uint64, hrem, extra []uint32, odd, xNeg bool, c *divCount) intDivResult {
+func splitResult(op intDivOp, x, y *coefficientView, j uint64, hrem, extra []uint64, odd, xNeg bool, c *divCount) intDivResult {
 	var low lowClass
 	up := false
 	if op == intDivRemNear {
@@ -822,7 +1156,7 @@ func splitResult(op intDivOp, x, y *coefficientView, j uint64, hrem, extra []uin
 					high[i]--
 					break
 				}
-				high[i] = uint32(decimalLimbBase - 1)
+				high[i] = decimalLimbBase - 1
 			}
 			c.add(uint64(len(high)))
 			high = trimLimbs(high)
@@ -844,81 +1178,70 @@ func splitResult(op intDivOp, x, y *coefficientView, j uint64, hrem, extra []uin
 	return intDivResult{emit: intDivEmitSplit, limbs: high, n: n, negative: xNeg != up, shift: j, complement: complement}
 }
 
-// lowLimb is limb i of L = Cx mod 10^j (i < t(j)); lowBase is that limb's
-// radix, 10^9 or 10^w for the partial top limb of w digits.
-func lowLimb(x *coefficientView, j uint64, i uint64) uint32 {
+func lowLimb(x *coefficientView, j, i uint64) uint64 {
 	limb := x.limb(int(i))
-	if i == j/9 {
-		return limb % decimalPowers[j%9] // j%9 != 0 here: i < t(j)
+	if i == j/decimalLimbDigits {
+		_, r := divPow10Word(limb, int(j%decimalLimbDigits))
+		return r
 	}
 	return limb
 }
 
-// lowWidth is the digit width of L's limb i: 9, or j%9 for a partial top.
 func lowWidth(j, i uint64) uint64 {
-	if i == j/9 {
-		return j % 9
+	if i == j/decimalLimbDigits {
+		return j % decimalLimbDigits
 	}
-	return 9
+	return decimalLimbDigits
 }
 
 func lowBase(j, i uint64) uint64 {
-	if i == j/9 {
-		return uint64(decimalPowers[j%9])
+	if i == j/decimalLimbDigits {
+		return pow10Words[j%decimalLimbDigits]
 	}
 	return decimalLimbBase
 }
 
-// lowDigits is the digit count of L, 0 when L = 0: its top nonzero limb.
 func lowDigits(x *coefficientView, j uint64, c *divCount) uint64 {
 	for i := digitLimbs(j); i > 0; i-- {
 		c.add(lowWidth(j, i-1))
 		if v := lowLimb(x, j, i-1); v != 0 {
-			return 9*(i-1) + uint64(limbDigits(v))
+			return decimalLimbDigits*(i-1) + uint64(limbDigits(v))
 		}
 	}
 	return 0
 }
 
-// complementDigits is the digit count of 10^j − L for L ≠ 0:
-// past L's top run of all-nines limbs, the first other limb i holds the
-// top, base_i − 1 − L_i, unless every limb below it is zero, when the +1
-// reaches it and the top is base_i − L_i. For L_i = 0 that is a full
-// limb's 10^9, whose ten digits are the 1 left in the lowest nines limb.
 func complementDigits(x *coefficientView, j uint64, c *divCount) uint64 {
 	lj := digitLimbs(j)
 	i := lj
 	for i > 0 {
 		c.add(lowWidth(j, i-1))
-		if uint64(lowLimb(x, j, i-1)) != lowBase(j, i-1)-1 {
+		if lowLimb(x, j, i-1) != lowBase(j, i-1)-1 {
 			break
 		}
 		i--
 	}
 	if i == 0 {
-		return 1 // L = 10^j − 1
+		return 1
 	}
-	i-- // the first limb that is not all nines
-	li := uint64(lowLimb(x, j, i))
+	i--
+	li := lowLimb(x, j, i)
 	below := false
 	for m := i; m > 0 && !below; m-- {
 		c.add(lowWidth(j, m-1))
 		below = lowLimb(x, j, m-1) != 0
 	}
 	if below {
-		return 9*i + uint64(limbDigits(uint32(lowBase(j, i)-1-li)))
+		return decimalLimbDigits*i + uint64(limbDigits(lowBase(j, i)-1-li))
 	}
-	return 9*i + uint64(limbDigits(uint32(lowBase(j, i)-li)))
+	return decimalLimbDigits*i + uint64(limbDigits(lowBase(j, i)-li))
 }
 
-// emitSplit writes high·10^j + L, or high·10^j + (10^j − L), into out,
-// which holds exactly t(N) zeroed limbs: at most min(t(j), t(N)) low
-// writes and the high part's shifted limbs.
-func emitSplit(out []uint32, x *coefficientView, j uint64, high []uint32, complement bool, c *quoRemCount) {
+func emitSplit(out []uint64, x *coefficientView, j uint64, high []uint64, complement bool, c *quoRemCount) {
 	nl := min(digitLimbs(j), uint64(len(out)))
 	carry := uint64(1)
 	for i := range nl {
-		v := uint64(lowLimb(x, j, i))
+		v := lowLimb(x, j, i)
 		if complement {
 			base := lowBase(j, i)
 			v = base - 1 - v + carry
@@ -927,30 +1250,288 @@ func emitSplit(out []uint32, x *coefficientView, j uint64, high []uint32, comple
 				v, carry = 0, 1
 			}
 		}
-		out[i] = uint32(v)
+		out[i] = v
 		c.pathCounter().add(lowWidth(j, i))
 	}
 	c.output().add(nl)
-	whole, part := j/9, j%9
-	factor := uint64(decimalPowers[part])
+	whole, part := j/decimalLimbDigits, int(j%decimalLimbDigits)
+	if part == 0 {
+		for i, h := range high {
+			out[whole+uint64(i)] += h
+			c.output().add(1)
+		}
+		return
+	}
+	factor := pow10Words[part]
 	for i, h := range high {
-		v := uint64(h) * factor
-		out[whole+uint64(i)] += uint32(v % decimalLimbBase)
+		pHi, pLo := bits.Mul64(h, factor)
+		hi, lo := limbs.DivBase128(pHi, pLo)
+		out[whole+uint64(i)] += lo
 		c.output().add(1)
-		if hi := v / decimalLimbBase; hi != 0 {
-			out[whole+uint64(i)+1] += uint32(hi)
+		if hi != 0 {
+			out[whole+uint64(i)+1] += hi
 			c.output().add(1)
 		}
 	}
 }
 
-// modularResult is the modular remainder: z = Cx·10^k mod 2Cy by a
-// Horner reduction of Cx and left-to-right square-and-multiply over the
-// bits of k, every product reduced by divideLimbs; then r = z mod Cy and q
-// is odd iff z ≥ Cy. The arena is 7n′+4 limbs: the modulus, the Horner
-// accumulator and the power (n′ each), the product (2n′+1), the quotient
-// (n′+2) and the doubling slot (n′+1).
-func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivShape, xNeg bool, c *divCount) intDivResult {
+// mod64Recip holds precomputed Möller–Granlund 2-by-1 reciprocal constants
+// for fast division-free modular multiplication mod m (m >= 2).
+type mod64Recip struct {
+	m, norm, inv uint64
+	lz           uint
+}
+
+func newMod64Recip(m uint64) mod64Recip {
+	lz := uint(bits.LeadingZeros64(m))
+	norm := m << lz
+	inv, _ := bits.Div64(^norm, ^uint64(0), norm)
+	return mod64Recip{m: m, norm: norm, inv: inv, lz: lz}
+}
+
+func (r mod64Recip) reduce128(hi, lo uint64) uint64 {
+	if hi == 0 {
+		if lo < r.m {
+			return lo
+		}
+		_, rem := divPow10Step(lo>>(64-r.lz), lo<<r.lz, r.norm, r.inv)
+		return rem >> r.lz
+	}
+	// First reduce hi mod m if needed so u1 < norm.
+	if hi >= r.m {
+		if r.lz == 0 {
+			hi -= r.m
+		} else {
+			_, rem := divPow10Step(hi>>(64-r.lz), hi<<r.lz, r.norm, r.inv)
+			hi = rem >> r.lz
+		}
+	}
+	var u1, u0 uint64
+	if r.lz == 0 {
+		u1, u0 = hi, lo
+	} else {
+		u1 = hi<<r.lz | lo>>(64-r.lz)
+		u0 = lo << r.lz
+	}
+	_, rem := divPow10Step(u1, u0, r.norm, r.inv)
+	return rem >> r.lz
+}
+
+func (r mod64Recip) mulMod(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return r.reduce128(hi, lo)
+}
+
+func (r mod64Recip) pow10Mod(k uint64) uint64 {
+	res := uint64(1)
+	if r.m == 1 {
+		return 0
+	}
+	base := uint64(10) % r.m
+	for k > 0 {
+		if k&1 != 0 {
+			res = r.mulMod(res, base)
+		}
+		k >>= 1
+		if k != 0 {
+			base = r.mulMod(base, base)
+		}
+	}
+	return res
+}
+
+// mod128Reduce computes w mod m for 256-bit w and 128-bit m (m.hi != 0)
+// using normalized 3-by-2 schoolbook reduction.
+func mod128Reduce(w wide256, m uint128) uint128 {
+	s := uint(bits.LeadingZeros64(m.hi))
+	var mNorm uint128
+	if s == 0 {
+		mNorm = m
+	} else {
+		mNorm = uint128{lo: m.lo << s, hi: m.hi<<s | m.lo>>(64-s)}
+	}
+	inv, _ := bits.Div64(^mNorm.hi, ^uint64(0), mNorm.hi)
+	// Shift w left by s into 5 words u[0..4].
+	var u [5]uint64
+	if s == 0 {
+		u[0], u[1], u[2], u[3] = w[0], w[1], w[2], w[3]
+	} else {
+		u[0] = w[0] << s
+		u[1] = w[1]<<s | w[0]>>(64-s)
+		u[2] = w[2]<<s | w[1]>>(64-s)
+		u[3] = w[3]<<s | w[2]>>(64-s)
+		u[4] = w[3] >> (64 - s)
+	}
+	// Reduce from top word down: 3 steps (i = 2, 1, 0).
+	for i := 2; i >= 0; i-- {
+		u2, u1, u0 := u[i+2], u[i+1], u[i]
+		if u2 == 0 && (u1 < mNorm.hi || u1 == mNorm.hi && u0 < mNorm.lo) {
+			continue
+		}
+		var q uint64
+		if u2 >= mNorm.hi {
+			q = ^uint64(0)
+		} else {
+			q, _ = divPow10Step(u2, u1, mNorm.hi, inv)
+		}
+		// Compute q * mNorm (3 words: p2, p1, p0).
+		p1a, p0 := bits.Mul64(q, mNorm.lo)
+		p2, p1b := bits.Mul64(q, mNorm.hi)
+		p1, carry := bits.Add64(p1a, p1b, 0)
+		p2 += carry
+		// Subtract p from (u2, u1, u0); add back mNorm at most twice if underflow.
+		var b uint64
+		u0, b = bits.Sub64(u0, p0, 0)
+		u1, b = bits.Sub64(u1, p1, b)
+		u2, b = bits.Sub64(u2, p2, b)
+		for b != 0 {
+			var c uint64
+			u0, c = bits.Add64(u0, mNorm.lo, 0)
+			u1, c = bits.Add64(u1, mNorm.hi, c)
+			u2, c = bits.Add64(u2, 0, c)
+			b -= c
+		}
+		for u2 != 0 || u1 > mNorm.hi || (u1 == mNorm.hi && u0 >= mNorm.lo) {
+			var b2 uint64
+			u0, b2 = bits.Sub64(u0, mNorm.lo, 0)
+			u1, b2 = bits.Sub64(u1, mNorm.hi, b2)
+			u2 -= b2
+		}
+		u[i], u[i+1], u[i+2] = u0, u1, u2
+	}
+	if s == 0 {
+		return uint128{lo: u[0], hi: u[1]}
+	}
+	return uint128{lo: u[0]>>s | u[1]<<(64-s), hi: u[1] >> s}
+}
+
+func mulMod128(a, b, m uint128) uint128 {
+	return mod128Reduce(mulWide(a, b), m)
+}
+
+func pow10Mod128(k uint64, m uint128) uint128 {
+	res := uint128{lo: 1}
+	base := uint128{lo: 10}
+	for k > 0 {
+		if k&1 != 0 {
+			res = mulMod128(res, base, m)
+		}
+		k >>= 1
+		if k != 0 {
+			base = mod128Reduce(sqrWide(base), m)
+		}
+	}
+	return res
+}
+
+// modularResult64 computes modularResult in 64-bit registers using
+// Möller–Granlund reciprocal reduction when 2*Cy < 2^64.
+func modularResult64(arena []uint64, op intDivOp, x *coefficientView, cy uint64, k uint64, xNeg bool, c *divCount) intDivResult {
+	m := cy * 2
+	rec := newMod64Recip(m)
+	baseMod := decimalLimbBase % m
+	var acc uint64
+	for i := x.count - 1; i >= 0; i-- {
+		if acc != 0 {
+			acc = rec.mulMod(acc, baseMod)
+		}
+		xi := x.limb(i)
+		if xi >= m {
+			xi %= m
+		}
+		acc += xi
+		if acc >= m {
+			acc -= m
+		}
+	}
+	pw := rec.pow10Mod(k)
+	z := rec.mulMod(acc, pw)
+	c.add(uint64(x.count) + uint64(bits.Len64(k)) + 2)
+	odd := z >= cy
+	r := z
+	if odd {
+		r -= cy
+	}
+	if op == intDivRemNear && r != 0 {
+		rest := cy - r
+		if r > rest || (r == rest && odd) {
+			r = rest
+			xNeg = !xNeg
+		}
+	}
+	if r == 0 {
+		return intDivResult{n: 1, zero: true}
+	}
+	if r < decimalLimbBase {
+		arena[0] = r
+		return remainderLimbs(arena[:1], xNeg)
+	}
+	q, rem := divPow10Word(r, decimalLimbDigits)
+	arena[0], arena[1] = rem, q
+	return remainderLimbs(arena[:2], xNeg)
+}
+
+// modularResult128 computes modularResult in 128-bit registers when
+// 2^64 <= 2*Cy < 2^128 (covers all Decimal128 / <=38-digit divisors).
+func modularResult128(arena []uint64, op intDivOp, x *coefficientView, y uint128, k uint64, xNeg bool, c *divCount) intDivResult {
+	m := uint128{lo: y.lo << 1, hi: y.hi<<1 | y.lo>>63}
+	baseMod := uint128{lo: decimalLimbBase} // < 2^60 < m
+	var acc uint128
+	for i := x.count - 1; i >= 0; i-- {
+		if acc.lo|acc.hi != 0 {
+			acc = mulMod128(acc, baseMod, m)
+		}
+		var carry uint64
+		acc.lo, carry = bits.Add64(acc.lo, x.limb(i), 0)
+		acc.hi += carry
+		if inlineCompare(acc, m) >= 0 {
+			var b uint64
+			acc.lo, b = bits.Sub64(acc.lo, m.lo, 0)
+			acc.hi -= m.hi + b
+		}
+	}
+	pw := pow10Mod128(k, m)
+	z := mulMod128(acc, pw, m)
+	c.add(uint64(x.count) + uint64(bits.Len64(k)) + 4)
+	odd := inlineCompare(z, y) >= 0
+	r := z
+	if odd {
+		var b uint64
+		r.lo, b = bits.Sub64(z.lo, y.lo, 0)
+		r.hi = z.hi - y.hi - b
+	}
+	if op == intDivRemNear && (r.lo|r.hi != 0) {
+		var rest uint128
+		var b uint64
+		rest.lo, b = bits.Sub64(y.lo, r.lo, 0)
+		rest.hi = y.hi - r.hi - b
+		if cmp := inlineCompare(r, rest); cmp > 0 || (cmp == 0 && odd) {
+			r = rest
+			xNeg = !xNeg
+		}
+	}
+	if r.lo|r.hi == 0 {
+		return intDivResult{n: 1, zero: true}
+	}
+	var buf [3]uint64
+	n := wordLimbs(&buf, r.hi, r.lo)
+	copy(arena[:n], buf[:n])
+	return remainderLimbs(arena[:n], xNeg)
+}
+
+func modularResult(arena []uint64, op intDivOp, x, y *coefficientView, s intDivShape, xNeg bool, c *divCount) intDivResult {
+	// Fast 64-bit and 128-bit modular exponentiation paths before multi-limb Knuth-D.
+	if y.count == 1 && y.limb(0) < 1<<63 {
+		return modularResult64(arena, op, x, y.limb(0), uint64(s.k()), xNeg, c)
+	}
+	if y.count <= 3 {
+		if yDec, ok := publishInline(y.limbs(), 0, false); ok && yDec.words.hi < 1<<63 {
+			if yDec.words.hi == 0 && yDec.words.lo < 1<<63 {
+				return modularResult64(arena, op, x, yDec.words.lo, uint64(s.k()), xNeg, c)
+			}
+			return modularResult128(arena, op, x, yDec.words, uint64(s.k()), xNeg, c)
+		}
+	}
 	np := int(digitLimbs(s.dy + 1))
 	ms, acc, pw := arena[:np], arena[np:2*np], arena[2*np:3*np]
 	tt := arena[3*np : 5*np+1]
@@ -959,18 +1540,23 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 	// M = 2·Cy.
 	var carry uint64
 	for i := range y.count {
-		w := uint64(y.limb(i))*2 + carry
-		ms[i] = uint32(w % decimalLimbBase)
-		carry = w / decimalLimbBase
+		w := y.limb(i)*2 + carry
+		if w >= decimalLimbBase {
+			ms[i] = w - decimalLimbBase
+			carry = 1
+		} else {
+			ms[i] = w
+			carry = 0
+		}
 	}
 	mn := y.count
 	if carry != 0 {
-		ms[mn] = uint32(carry)
+		ms[mn] = carry
 		mn++
 	}
 	c.add(uint64(y.count))
 	m := ms[:mn]
-	reduce := func(un int, dst []uint32) {
+	reduce := func(un int, dst []uint64) {
 		for un > 0 && tt[un-1] == 0 {
 			un--
 			c.add(1)
@@ -989,17 +1575,24 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 		c.add(uint64(mn) + 1)
 		reduce(mn+1, acc)
 	}
-	mulMod := func(u, v, dst []uint32) {
+	mulMod := func(u, v, dst []uint64) {
 		clear(tt)
 		c.add(uint64(2 * mn))
 		for i := range mn {
+			ui := u[i]
+			if ui == 0 {
+				continue
+			}
 			var cr uint64
 			for jj := range mn {
-				w := uint64(u[i])*uint64(v[jj]) + uint64(tt[i+jj]) + cr
-				tt[i+jj] = uint32(w % decimalLimbBase)
-				cr = w / decimalLimbBase
+				pHi, pLo := bits.Mul64(ui, v[jj])
+				var c1, c2 uint64
+				pLo, c1 = bits.Add64(pLo, tt[i+jj], 0)
+				pLo, c2 = bits.Add64(pLo, cr, 0)
+				pHi += c1 + c2
+				cr, tt[i+jj] = limbs.DivBase128(pHi, pLo)
 			}
-			tt[i+mn] = uint32(cr)
+			tt[i+mn] = cr
 			c.add(uint64(mn))
 		}
 		reduce(2*mn, dst)
@@ -1014,11 +1607,13 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 			clear(tt)
 			var cr uint64
 			for i := range mn {
-				w := uint64(pw[i])*10 + cr
-				tt[i] = uint32(w % decimalLimbBase)
-				cr = w / decimalLimbBase
+				pHi, pLo := bits.Mul64(pw[i], 10)
+				var c0 uint64
+				pLo, c0 = bits.Add64(pLo, cr, 0)
+				pHi += c0
+				cr, tt[i] = limbs.DivBase128(pHi, pLo)
 			}
-			tt[mn] = uint32(cr)
+			tt[mn] = cr
 			c.add(uint64(mn) + 1)
 			reduce(mn+1, pw)
 		}
@@ -1029,16 +1624,19 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 	c.add(uint64(mn))
 	r := z
 	if odd {
-		// r = z − Cy, in place.
 		var borrow uint64
 		for i := range z {
 			var yi uint64
 			if i < y.count {
-				yi = uint64(y.limb(i))
+				yi = y.limb(i)
 			}
-			v := uint64(z[i]) + decimalLimbBase - yi - borrow
-			borrow = 1 - v/decimalLimbBase
-			z[i] = uint32(v % decimalLimbBase)
+			if z[i] < yi+borrow {
+				z[i] = z[i] + decimalLimbBase - yi - borrow
+				borrow = 1
+			} else {
+				z[i] = z[i] - yi - borrow
+				borrow = 0
+			}
 		}
 		c.add(uint64(len(z)))
 		r = trimLimbs(z)
@@ -1052,9 +1650,9 @@ func modularResult(arena []uint32, op intDivOp, x, y *coefficientView, s intDivS
 
 // intDivStoredRange reports whether the stored exponent t fits the guards.
 func intDivStoredRange(t int64, ctx Context) bool {
-	if !ctx.guarded {
+	if !ctx.guarded() {
 		return true
 	}
-	etiny := int64(ctx.guards.Emin) - (int64(ctx.precision) - 1)
-	return t >= etiny && t <= int64(ctx.guards.Emax)
+	etiny := int64(ctx.emin) - (int64(ctx.precision) - 1)
+	return t >= etiny && t <= int64(ctx.emax)
 }

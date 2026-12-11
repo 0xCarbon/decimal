@@ -2,30 +2,28 @@
 
 package decimal
 
-import (
-	"math/bits"
-	"slices"
-)
-
-// Decimal is a finite, immutable decimal coefficient and base-ten exponent.
-// Its zero value is zero at exponent zero. It is deliberately non-comparable;
-// numeric equality is defined by the Equal method.
-type Decimal struct {
-	_     [0]func()
-	words uint128
-	meta  signExponent
-	slow  *slowCoefficient
-}
+import "math/bits"
 
 // uint128 is the comparable unsigned inline coefficient, low word first.
 // Struct fields allow the compiler to assign both words to registers.
 type uint128 struct{ lo, hi uint64 }
 
-// signExponent stores the full int32 exponent in bits 0–31 and the sign in
-// bit 63. Bits 32–62 are reserved zero.
+// signExponent packs metadata into one uint64:
+//   - bits 0..31:  int32 exponent
+//   - bits 32..60: 29-bit slow limb count (base-10^18 uint64 limbs; 0 for inline)
+//   - bit  61:     reduced hint bit
+//   - bit  62:     reserved 0
+//   - bit  63:     sign bit (1 for negative)
 type signExponent uint64
 
-const decimalSignBit signExponent = 1 << 63
+const (
+	decimalExponentMask signExponent = 0xFFFF_FFFF
+	decimalSlowLenShift              = 32
+	decimalSlowLenMax                = (1 << 29) - 1
+	decimalSlowLenMask  signExponent = decimalSlowLenMax << decimalSlowLenShift
+	decimalReducedBit   signExponent = 1 << 61
+	decimalSignBit      signExponent = 1 << 63
+)
 
 // packSignExponent is branchless: the 0/1 select of negative lowers to a
 // flag move, shifted to bit 63.
@@ -37,15 +35,17 @@ func packSignExponent(exponent int32, negative bool) signExponent {
 	return signExponent(uint32(exponent)) | sign<<63
 }
 
+func packSlowMeta(exponent int32, slowLen int, negative bool) signExponent {
+	return packSignExponent(exponent, negative) | signExponent(uint64(slowLen))<<decimalSlowLenShift
+}
+
 func (m signExponent) exponent() int32 { return int32(uint32(m)) }
+func (m signExponent) slowLen() int    { return int((m & decimalSlowLenMask) >> decimalSlowLenShift) }
+func (m signExponent) reduced() bool   { return m&decimalReducedBit != 0 }
 func (m signExponent) negative() bool  { return int64(m) < 0 }
 
 func inlineDecimal(words uint128, exponent int32, negative bool) Decimal {
 	return Decimal{words: words, meta: packSignExponent(exponent, negative && words.lo|words.hi != 0)}
-}
-
-func slowDecimal(slow *slowCoefficient, exponent int32, negative bool) Decimal {
-	return Decimal{meta: packSignExponent(exponent, negative), slow: slow}
 }
 
 func zeroDecimal(exponent int32) Decimal {
@@ -56,7 +56,7 @@ func (d Decimal) exponent() int32 { return d.meta.exponent() }
 func (d Decimal) negative() bool  { return d.meta.negative() }
 
 func (d Decimal) withExponent(exponent int32) Decimal {
-	d.meta = (d.meta & decimalSignBit) | signExponent(uint32(exponent))
+	d.meta = (d.meta &^ (decimalExponentMask | decimalReducedBit)) | signExponent(uint32(exponent))
 	return d
 }
 
@@ -75,71 +75,71 @@ func (d Decimal) negated() Decimal {
 	return d
 }
 
-// slowCoefficient owns little-endian base-10^9 limbs. Published holders and
-// their slices are immutable, so value copies may safely share them. A
-// coefficient of at most slowSmallLimbs limbs (81 digits: every product of
-// two 38-digit coefficients) lives in the holder's own array, so its
-// publication is one allocation; larger coefficients own a separate slice.
-type slowCoefficient struct {
-	limbs []uint32
-	small [slowSmallLimbs]uint32
-}
+// slowStackLimbs is the stack scratch size for small slow-band builders
+// (8 base-10^18 limbs = 144 decimal digits, 64 bytes on stack).
+const slowStackLimbs = 8
 
-const slowSmallLimbs = 9
+// conversionScratchLimbs is the stack scratch of byte-envelope conversions.
+const conversionScratchLimbs = slowStackLimbs
 
-// conversionScratchLimbs is the stack scratch of the byte-envelope
-// conversions: the envelope of every coefficient of at most 81 digits is
-// at most 11 limbs, so each such result publishes into a fused holder.
-const conversionScratchLimbs = slowSmallLimbs + 2
-
-// publishScratch publishes limbs the caller keeps as scratch: inline below
-// 2^128, otherwise copied into one fused holder (or, above slowSmallLimbs,
-// a holder and an exact slice). It never retains limbs.
-func publishScratch(limbs []uint32, exponent int32, negative bool) Decimal {
-	limbs = trimLimbs(limbs)
-	if d, ok := publishInline(limbs, exponent, negative); ok {
+// publishScratch publishes base-10^18 limbs the caller keeps as scratch:
+// inline below 2^128, otherwise copied into a single noscan []uint64 slice.
+// It never retains limbs.
+func publishScratch(s []uint64, exponent int32, negative bool) Decimal {
+	s = trimLimbs(s)
+	if d, ok := publishInline(s, exponent, negative); ok {
 		return d
 	}
-	h := new(slowCoefficient)
-	if len(limbs) <= slowSmallLimbs {
-		h.limbs = h.small[:copy(h.small[:], limbs)]
-	} else {
-		h.limbs = append([]uint32(nil), limbs...)
-	}
-	return slowDecimal(h, exponent, negative)
+	owned := make([]uint64, len(s))
+	copy(owned, s)
+	return makeSlowDecimal(owned, exponent, negative)
 }
 
-// publishOwned publishes limbs the caller hands over: inline below 2^128,
-// otherwise a holder that keeps the slice itself.
-func publishOwned(limbs []uint32, exponent int32, negative bool) Decimal {
-	limbs = trimLimbs(limbs)
-	if d, ok := publishInline(limbs, exponent, negative); ok {
+// publishOwned publishes base-10^18 limbs the caller hands over: inline below
+// 2^128, otherwise directly referencing the caller's single noscan []uint64
+// allocation with zero additional heap allocation.
+func publishOwned(s []uint64, exponent int32, negative bool) Decimal {
+	s = trimLimbs(s)
+	if d, ok := publishInline(s, exponent, negative); ok {
 		return d
 	}
-	return slowDecimal(&slowCoefficient{limbs: limbs}, exponent, negative)
+	return makeSlowDecimal(s, exponent, negative)
 }
 
-// publishInline returns trimmed limbs as zero or as inline words when the
-// value is below 2^128.
-func publishInline(limbs []uint32, exponent int32, negative bool) (Decimal, bool) {
-	if len(limbs) == 0 {
+// publishInline returns trimmed base-10^18 limbs as zero or as inline words
+// when the value is below 2^128.
+func publishInline(s []uint64, exponent int32, negative bool) (Decimal, bool) {
+	switch len(s) {
+	case 0:
 		return zeroDecimal(exponent), true
-	}
-	if len(limbs) > 5 {
-		return Decimal{}, false
-	}
-	var words uint128
-	for _, limb := range slices.Backward(limbs) {
-		carry, low := bits.Mul64(words.lo, decimalLimbBase)
-		overflow, high := bits.Mul64(words.hi, decimalLimbBase)
-		low, lowCarry := bits.Add64(low, uint64(limb), 0)
-		high, highCarry := bits.Add64(high, carry, lowCarry)
-		if overflow != 0 || highCarry != 0 {
+	case 1:
+		return inlineDecimal(uint128{lo: s[0]}, exponent, negative), true
+	case 2:
+		// s[1]*10^18 + s[0] < 10^36 < 2^128 always fits uint128.
+		hi, lo := bits.Mul64(s[1], decimalLimbBase)
+		lo, c := bits.Add64(lo, s[0], 0)
+		return inlineDecimal(uint128{lo, hi + c}, exponent, negative), true
+	case 3:
+		if s[2] > 340 {
 			return Decimal{}, false
 		}
-		words = uint128{low, high}
+		// Compute (s[2]*10^18 + s[1])*10^18 + s[0] with overflow check.
+		hi, lo := bits.Mul64(s[2], decimalLimbBase)
+		var c uint64
+		lo, c = bits.Add64(lo, s[1], 0)
+		hi += c
+		c0, pLo := bits.Mul64(lo, decimalLimbBase)
+		ov, pHi := bits.Mul64(hi, decimalLimbBase)
+		pHi, c1 := bits.Add64(pHi, c0, 0)
+		pLo, c2 := bits.Add64(pLo, s[0], 0)
+		pHi, c3 := bits.Add64(pHi, 0, c2)
+		if ov|c1|c3 != 0 {
+			return Decimal{}, false
+		}
+		return inlineDecimal(uint128{pLo, pHi}, exponent, negative), true
+	default:
+		return Decimal{}, false
 	}
-	return inlineDecimal(words, exponent, negative), true
 }
 
 // New constructs a decimal from a signed 64-bit coefficient and an int32

@@ -3,118 +3,139 @@
 package decimal
 
 import (
-	"encoding/binary"
 	"math"
 	"math/bits"
 	"slices"
 	"strings"
+
+	coretext "github.com/0xCarbon/decimal/core/text"
 )
+
+// isPlain16Canonical reports whether w*10^e (for a one-word coefficient w)
+// renders as plain canonical text via core/text's 16-digit SWAR path:
+// w < 1e16 and e in [-8, 0] with -e <= wordDigits(w)+5.
+func isPlain16Canonical(w uint64, e int32) (int, bool) {
+	frac := -e
+	if uint32(frac) <= 8 && w < 1e16 && (w >= 100 || frac <= 6 || (frac == 7 && w >= 10)) {
+		return int(frac), true
+	}
+	return 0, false
+}
+
+// growInline extends dst by n bytes using a direct spare-capacity check before
+// falling back to slices.Grow.
+func growInline(dst []byte, n int) []byte {
+	cur := len(dst)
+	if cap(dst)-cur >= n {
+		return dst[:cur+n]
+	}
+	return slices.Grow(dst, n)[:cur+n]
+}
 
 // checkedDigitCount refuses a coefficient whose digits cannot fit a Go
 // string, before any size calculation casts the length to int64.
-func checkedDigitCount(limbCount int, top uint32) (uint64, bool) {
+func checkedDigitCount(limbCount int, top uint64) (uint64, bool) {
 	if limbCount < 1 {
 		return 0, false
 	}
 	topDigits := uint64(limbDigits(top))
-	if uint64(limbCount-1) > (uint64(math.MaxInt)-topDigits)/9 {
+	if uint64(limbCount-1) > (uint64(math.MaxInt)-topDigits)/decimalLimbDigits {
 		return 0, false
 	}
-	return uint64(limbCount-1)*9 + topDigits, true
+	return uint64(limbCount-1)*decimalLimbDigits + topDigits, true
 }
 
-// Text returns the canonical text for d. A zero maxBytes imposes no caller
-// quota; a positive value limits the exact output byte count.
-func (d Decimal) Text(maxBytes uint64) (string, error) {
-	return d.text(maxBytes, math.MaxInt)
+// Text returns the canonical text for d with no caller-imposed byte cap.
+// For a budgeted text conversion, use BudgetContext(b).Text(d) or ctx.Text(d).
+func (d Decimal) Text() (string, error) {
+	return d.text(0, math.MaxInt)
 }
 
-// text renders canonical text, refusing a slow coefficient whose exact
-// output size exceeds addressLimit. Text passes math.MaxInt, Go's string
-// addressability bound; tests pass a smaller limit to reach the checked
-// refusal without allocating an unaddressable coefficient. Inline text is
-// at most inlineTextMax bytes, far below any real address limit.
+// Text returns the canonical text for d bounded by c's Budget
+// (MaxOutputBytes and MaxAllocBytes).
+func (c Context) Text(d Decimal) (string, error) {
+	b := c.Budget()
+	return d.textBudget(b.MaxOutputBytes, b.MaxAllocBytes, math.MaxInt, "Context.Text")
+}
+
+// AppendText appends the canonical text for d to dst bounded by c's Budget
+// (MaxOutputBytes and MaxAllocBytes). On refusal it returns dst unchanged.
+func (c Context) AppendText(dst []byte, d Decimal) ([]byte, error) {
+	b := c.Budget()
+	if d.slow == nil {
+		return d.appendInlineTextOp(dst, b.MaxOutputBytes, "Context.AppendText")
+	}
+	return d.appendSlowTextBudget(dst, b.MaxOutputBytes, b.MaxAllocBytes, "Context.AppendText")
+}
+
+func (d Decimal) textBudget(maxBytes, maxAlloc, addressLimit uint64, op string) (string, error) {
+	if maxAlloc != 0 && d.slow != nil {
+		layout, err := d.slowTextLayoutOp(maxBytes, addressLimit, op)
+		if err != nil {
+			return "", err
+		}
+		if err := (limits{MaxAllocBytes: maxAlloc}).checkAlloc(op, layout.size); err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		b.Grow(int(layout.size))
+		var chunk [512]byte
+		i := layout.emit(chunk[:], &b)
+		b.Write(chunk[:i])
+		return b.String(), nil
+	}
+	s, err := d.textOp(maxBytes, addressLimit, op)
+	if err != nil {
+		return "", err
+	}
+	if maxAlloc != 0 && uint64(len(s)) > maxAlloc {
+		return "", budgetError(op, AxisAllocBytes, maxAlloc)
+	}
+	return s, nil
+}
+
 func (d Decimal) text(maxBytes, addressLimit uint64) (string, error) {
+	return d.textOp(maxBytes, addressLimit, "Text")
+}
+
+func (d Decimal) textOp(maxBytes, addressLimit uint64, op string) (string, error) {
 	if d.slow == nil {
 		if d.words.hi == 0 {
 			w := d.words.lo
-			e := int64(d.exponent())
-			neg := uint64(d.meta) >> 63 // zero always has sign bit clear
-			if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
-				z := packEightDigits(uint32(w))
-				var lo, hi uint64
-				var n int
-				switch e {
-				case 0:
-					lo, hi, n = alignPackedInt(z, neg)
-				case -2:
-					if w < 1e7 {
-						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
-					} else {
-						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
-					}
-				case -3:
-					if w < 1e7 {
-						lo, hi, n = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
-					} else {
-						lo, hi, n = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
-					}
-				default: // e == -1 && w < 1e7
-					lo, hi, n = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
-				}
+			e := d.exponent()
+			if frac, ok := isPlain16Canonical(w, e); ok {
+				var b [24]byte
+				n := coretext.FormatPlain16(&b, w, frac, d.negative())
 				if maxBytes != 0 && uint64(n) > maxBytes {
-					return "", newError("Text", ErrInsufficientStorage)
+					return "", budgetError(op, AxisOutputBytes, maxBytes)
 				}
-				var b [16]byte
-				binary.LittleEndian.PutUint64(b[0:8], lo)
-				binary.LittleEndian.PutUint64(b[8:16], hi)
 				return string(b[:n]), nil
 			}
-			if e == 0 && w < 1e16 {
-				hi := uint32(w / 1e8)
-				lo := uint32(w - uint64(hi)*1e8)
-				zHi := packEightDigits(hi)
-				zLo := packEightDigits(lo)
-				lz := bits.TrailingZeros64(zHi|(1<<56)) >> 3 // 0..7
-				i := 8 + lz - int(neg)
-				if maxBytes != 0 && uint64(24-i) > maxBytes {
-					return "", newError("Text", ErrInsufficientStorage)
-				}
-				var b [24]byte
-				binary.LittleEndian.PutUint64(b[16:24], zLo|0x3030_3030_3030_3030)
-				binary.LittleEndian.PutUint64(b[8:16], zHi|0x3030_3030_3030_3030)
-				if neg != 0 {
-					b[i] = '-'
-				}
-				return string(b[i:]), nil
-			}
-			if e <= 0 && (-e <= 6 || -e <= int64(wordDigits(w))+5) {
-				return d.textInlinePlain(maxBytes, int(-e))
+			if e <= 0 && (-int64(e) <= 6 || -int64(e) <= int64(wordDigits(w))+5) {
+				return d.textInlinePlainOp(maxBytes, int(-int64(e)), op)
 			}
 		}
-		return d.textInlineOther(maxBytes)
+		return d.textInlineOtherOp(maxBytes, op)
 	}
-	return d.textSlow(maxBytes, addressLimit)
+	return d.textSlowOp(maxBytes, addressLimit, op)
 }
 
-func (d Decimal) textInlinePlain(maxBytes uint64, frac int) (string, error) {
-	// One-word plain text is at most a sign, 20 digits, a point and 5 leading
-	// fraction zeros: 28 bytes, which fits in [32]byte.
+func (d Decimal) textInlinePlainOp(maxBytes uint64, frac int, op string) (string, error) {
 	var b [32]byte
 	i := emitInlinePlain(b[:], d.words.lo, frac, d.negative())
 	if maxBytes != 0 && uint64(len(b)-i) > maxBytes {
-		return "", newError("Text", ErrInsufficientStorage)
+		return "", budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	return string(b[i:]), nil
 }
 
-func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
+func (d Decimal) textInlineOtherOp(maxBytes uint64, op string) (string, error) {
 	var buf [inlineTextMax]byte
 	if d.words.hi == 0 {
 		n := wordDigits(d.words.lo)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
-			return "", newError("Text", ErrInsufficientStorage)
+			return "", budgetError(op, AxisOutputBytes, maxBytes)
 		}
 		d.emitWordText(buf[:size], n)
 		return string(buf[:size]), nil
@@ -122,19 +143,17 @@ func (d Decimal) textInlineOther(maxBytes uint64) (string, error) {
 	c := splitWide(d.words)
 	size := d.inlineTextSize(c.n)
 	if maxBytes != 0 && uint64(size) > maxBytes {
-		return "", newError("Text", ErrInsufficientStorage)
+		return "", budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	d.emitWideText(buf[:size], c)
 	return string(buf[:size]), nil
 }
 
-func (d Decimal) textSlow(maxBytes, addressLimit uint64) (string, error) {
-	layout, err := d.slowTextLayout(maxBytes, addressLimit)
+func (d Decimal) textSlowOp(maxBytes, addressLimit uint64, op string) (string, error) {
+	layout, err := d.slowTextLayoutOp(maxBytes, addressLimit, op)
 	if err != nil {
 		return "", err
 	}
-	// The builder holds the one allocation; the digits are staged through
-	// a stack chunk.
 	var b strings.Builder
 	b.Grow(int(layout.size))
 	var chunk [512]byte
@@ -162,6 +181,10 @@ type slowText struct {
 // with Text's storage error when the exact size exceeds a positive maxBytes
 // or addressLimit, before any allocation or signed size arithmetic.
 func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error) {
+	return d.slowTextLayoutOp(maxBytes, addressLimit, "Text")
+}
+
+func (d Decimal) slowTextLayoutOp(maxBytes, addressLimit uint64, op string) (slowText, error) {
 	// Text and numeric equality share one read-only view of either storage
 	// band. Zero has a single emitted coefficient digit even though it stores
 	// no magnitude limbs.
@@ -174,7 +197,7 @@ func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error)
 	// or converting its digit count to signed arithmetic.
 	n, ok := checkedDigitCount(t.v.count, t.v.limb(t.v.count-1))
 	if !ok {
-		return t, newError("Text", ErrInsufficientStorage)
+		return t, newError(op, ErrInsufficientStorage)
 	}
 	if d.exponent() < 0 {
 		e := uint64(-int64(d.exponent()))
@@ -213,8 +236,11 @@ func (d Decimal) slowTextLayout(maxBytes, addressLimit uint64) (slowText, error)
 		}
 		t.size += 2 + uint64(wordDigits(t.expMagnitude)) // E, sign, digits
 	}
-	if maxBytes != 0 && t.size > maxBytes || t.size > addressLimit {
-		return t, newError("Text", ErrInsufficientStorage)
+	if maxBytes != 0 && t.size > maxBytes {
+		return t, budgetError(op, AxisOutputBytes, maxBytes)
+	}
+	if t.size > addressLimit {
+		return t, newError(op, ErrInsufficientStorage)
 	}
 	return t, nil
 }
@@ -241,7 +267,7 @@ func (t *slowText) emit(buf []byte, sink *strings.Builder) int {
 	var emitted uint64
 	for k := t.v.count - 1; k >= 0; k-- {
 		limb := t.v.limb(k)
-		width := 9
+		width := decimalLimbDigits
 		if k == t.v.count-1 {
 			width = int(limbDigits(limb))
 		}
@@ -257,10 +283,10 @@ func (t *slowText) emit(buf []byte, sink *strings.Builder) int {
 			sink.Write(buf[:i])
 			i = 0
 		}
-		if width == 9 {
-			emitNine(buf, i+9, limb)
+		if width == decimalLimbDigits {
+			emitEighteen(buf, i+decimalLimbDigits, limb)
 		} else {
-			emitWord(buf, i+width, uint64(limb))
+			emitWord(buf, i+width, limb)
 		}
 		if inside {
 			at := i + int(t.splitAt-emitted)
@@ -305,7 +331,7 @@ func (d Decimal) appendSlowText(dst []byte) ([]byte, error) {
 // String returns canonical text, or a nonnumeric resource diagnostic when
 // the checked output size is not addressable.
 func (d Decimal) String() string {
-	return diagnoseText(d.Text(0))
+	return diagnoseText(d.Text())
 }
 
 // resourceLimitDiagnostic is String's nonnumeric result on checked refusal.
@@ -328,61 +354,56 @@ const inlineTextMax = 56
 // refusing before any append when the exact size exceeds a positive quota.
 // Common short plain scales pack left-aligned in 64-bit words; all
 // other inline shapes are sized and emitted right to left into the tail.
+func (d Decimal) appendSlowTextBudget(dst []byte, maxBytes, maxAlloc uint64, op string) ([]byte, error) {
+	layout, err := d.slowTextLayoutOp(maxBytes, math.MaxInt, op)
+	if err != nil {
+		return dst, err
+	}
+	if layout.size > uint64(math.MaxInt)-uint64(len(dst)) {
+		return dst, newError(op, ErrInsufficientStorage)
+	}
+	if maxAlloc != 0 && int(layout.size) > cap(dst)-len(dst) {
+		if err := (limits{MaxAllocBytes: maxAlloc}).checkAlloc(op, uint64(len(dst))+layout.size); err != nil {
+			return dst, err
+		}
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, int(layout.size))[:start+int(layout.size)]
+	layout.emit(dst[start:], nil)
+	return dst, nil
+}
+
 func (d Decimal) appendInlineText(dst []byte, maxBytes uint64) ([]byte, error) {
+	return d.appendInlineTextOp(dst, maxBytes, "Text")
+}
+
+func (d Decimal) appendInlineTextOp(dst []byte, maxBytes uint64, op string) ([]byte, error) {
 	if d.words.hi == 0 {
 		w := d.words.lo
-		e := int64(d.exponent())
-		if w < 1e8 && (e == 0 || e == -2 || e == -3 || (e == -1 && w < 1e7)) {
-			z := packEightDigits(uint32(w))
-			neg := uint64(d.meta) >> 63
-			var lo, hi uint64
-			var size int
-			switch e {
-			case 0:
-				lo, hi, size = alignPackedInt(z, neg)
-			case -2:
-				if w < 1e7 {
-					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_0000_0000_0000, uint64('.')<<40, 0x0000_00ff_ffff_ffff, 1<<40)
-				} else {
-					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_ffff_ffff_ffff, uint64('.')<<48, 0x00ff_0000_0000_0000)
-				}
-			case -3:
-				if w < 1e7 {
-					lo, hi, size = alignPackedFrac7(z, neg, 0xffff_ff00_0000_0000, uint64('.')<<32, 0x0000_0000_ffff_ffff, 1<<32)
-				} else {
-					lo, hi, size = alignPackedFrac8(z, neg, 0x0000_00ff_ffff_ffff, uint64('.')<<40, 0x00ff_ff00_0000_0000)
-				}
-			default: // e == -1 && w < 1e7
-				lo, hi, size = alignPackedFrac7(z, neg, 0xff00_0000_0000_0000, uint64('.')<<48, 0x0000_ffff_ffff_ffff, 1<<48)
+		if frac, ok := isPlain16Canonical(w, d.exponent()); ok {
+			out, admitted := coretext.AppendPlain16Budget(dst, w, frac, d.negative(), maxBytes)
+			if !admitted {
+				return dst, budgetError(op, AxisOutputBytes, maxBytes)
 			}
-			if maxBytes != 0 && uint64(size) > maxBytes {
-				return dst, newError("Text", ErrInsufficientStorage)
-			}
-			var b [16]byte
-			binary.LittleEndian.PutUint64(b[0:8], lo)
-			binary.LittleEndian.PutUint64(b[8:16], hi)
-			start := len(dst)
-			dst = slices.Grow(dst, size)[:start+size]
-			copy(dst[start:], b[:size])
-			return dst, nil
+			return out, nil
 		}
 		n := wordDigits(w)
 		size := d.inlineTextSize(n)
 		if maxBytes != 0 && uint64(size) > maxBytes {
-			return dst, newError("Text", ErrInsufficientStorage)
+			return dst, budgetError(op, AxisOutputBytes, maxBytes)
 		}
 		start := len(dst)
-		dst = slices.Grow(dst, size)[:start+size]
+		dst = growInline(dst, size)
 		d.emitWordText(dst[start:], n)
 		return dst, nil
 	}
 	c := splitWide(d.words)
 	size := d.inlineTextSize(c.n)
 	if maxBytes != 0 && uint64(size) > maxBytes {
-		return dst, newError("Text", ErrInsufficientStorage)
+		return dst, budgetError(op, AxisOutputBytes, maxBytes)
 	}
 	start := len(dst)
-	dst = slices.Grow(dst, size)[:start+size]
+	dst = growInline(dst, size)
 	d.emitWideText(dst[start:], c)
 	return dst, nil
 }
@@ -611,76 +632,22 @@ func emitWord(dst []byte, end int, w uint64) int {
 	return i
 }
 
-// packEightDigits converts v < 10^8 into eight packed decimal digit values
-// (0..9) in little-endian byte order, most significant digit in byte 0. It
-// splits v into four-digit halves in 32-bit lanes, then each lane into
-// two-digit 16-bit lanes and those into digit bytes, dividing by 100 and 10
-// with exact multiply-shift reciprocals (x×10486>>20 = x/100 below 10^4,
-// x×103>>10 = x/10 below 100).
-func packEightDigits(v uint32) uint64 {
-	hi := v / 10000
-	x := uint64(hi) | uint64(v-hi*10000)<<32
-	q := x * 10486 >> 20 & 0x0000007f_0000007f
-	y := q | (x-q*100)<<16
-	t := y * 103 >> 10 & 0x000f_000f_000f_000f
-	return t | (y-t*10)<<8
-}
-
-// alignPackedInt left-aligns packed 8-digit integer z (from packEightDigits)
-// with sign bit neg (0 or 1) into two little-endian words (lo, hi) of length n (1..9).
-func alignPackedInt(z, neg uint64) (lo, hi uint64, n int) {
-	lz := bits.TrailingZeros64(z|(1<<56)) >> 3 // 0..7
-	word := (z | 0x3030_3030_3030_3030) >> ((uint(lz) * 8) & 63)
-	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 8 - lz + int(neg)
-}
-
-// alignPackedFrac7 left-aligns packed 7-digit value z (w < 1e7) with a decimal
-// point placed by (highMask, dotWord, lowMask, unitBit) and sign bit neg
-// into (lo, hi) of length n (3..9).
-func alignPackedFrac7(z, neg, highMask, dotWord, lowMask, unitBit uint64) (lo, hi uint64, n int) {
-	ascii := z | 0x3030_3030_3030_3030
-	word := (ascii & highMask) | dotWord | ((ascii >> 8) & lowMask)
-	lz := bits.TrailingZeros64(z|unitBit) >> 3
-	word >>= (uint(lz-1) * 8) & 63
-	return (word << ((neg * 8) & 63)) | (neg * '-'), word >> 56, 9 - lz + int(neg)
-}
-
-// alignPackedFrac8 left-aligns packed 8-digit value z (1e7 <= w < 1e8) with a
-// decimal point placed by (intMask, dotWord, fracMask) and sign bit neg
-// into (lo, hi) of length n (9..10).
-func alignPackedFrac8(z, neg, intMask, dotWord, fracMask uint64) (lo, hi uint64, n int) {
-	ascii := z | 0x3030_3030_3030_3030
-	signShift := (neg * 8) & 63
-	lowWord := (ascii & intMask) | dotWord | ((ascii & fracMask) << 8)
-	lastDigit := ascii >> 56
-	return (lowWord << signShift) | (neg * '-'), (lastDigit << signShift) | (neg * (lowWord >> 56)), 9 + int(neg)
-}
-
 // emitEight writes v < 10^8 as exactly eight digits ending just before
 // dst[end] with one store.
 func emitEight(dst []byte, end int, v uint32) {
-	binary.LittleEndian.PutUint64(dst[end-8:], packEightDigits(v)|0x3030_3030_3030_3030)
+	coretext.PutEightDigits(dst[end-8:end], v)
 }
 
-// emitNine writes a base-10^9 limb as exactly nine digits ending just
+// emitEighteen writes a base-10^18 limb as exactly eighteen digits ending just
 // before dst[end].
-func emitNine(dst []byte, end int, v uint32) {
-	q := v / 1e8
-	emitEight(dst, end, v-q*1e8)
-	dst[end-9] = byte('0' + q)
+func emitEighteen(dst []byte, end int, v uint64) {
+	coretext.PutEighteenDigits(dst[end-18:end], v)
 }
 
 // emitPadded19 writes v < 10^19 as exactly nineteen digits ending just
 // before dst[end].
 func emitPadded19(dst []byte, end int, v uint64) {
-	hi := v / 1e8
-	emitEight(dst, end, uint32(v-hi*1e8))
-	top := hi / 1e8 // below 1000
-	emitEight(dst, end-8, uint32(hi-top*1e8))
-	t := uint32(top)
-	q, r := t/100, t%100
-	dst[end-19] = byte('0' + q)
-	dst[end-18], dst[end-17] = twoDigits[2*r], twoDigits[2*r+1]
+	coretext.PutNineteenDigits(dst[end-19:end], v)
 }
 
 // twoDigits holds the two-digit decimal text of 00 through 99.

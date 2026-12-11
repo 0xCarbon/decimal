@@ -14,7 +14,7 @@ import (
 
 var binary64Sink float64
 
-// BenchmarkBinary64Egress measures Float64, Float64Rounded and
+// BenchmarkBinary64Egress measures Decimal.Float64, Context.Float64 and
 // CompareFloat64 as the exponent moves and on the long
 // exact expansions of subnormal and normal doubles. Each value's Float64
 // is first checked against strconv.ParseFloat of its text, and each
@@ -39,6 +39,7 @@ func BenchmarkBinary64Egress(b *testing.B) {
 	for _, e := range []int{20, 0, -20, -50, -100, -200, -300} {
 		cases = append(cases, struct{ name, text string }{"exp" + strings.Replace(strconv.Itoa(e), "-", "neg", 1), "1234567E" + strconv.Itoa(e)})
 	}
+	towardZeroCtx := decimal.MustNewContext(decimal.ContextConfig{Rounding: decimal.TowardZero})
 	for _, tc := range cases {
 		d := decimal.MustParse(tc.text)
 		want, err := strconv.ParseFloat(tc.text, 64)
@@ -56,10 +57,10 @@ func BenchmarkBinary64Egress(b *testing.B) {
 		if wantCmp < 0 {
 			towardZero = math.Nextafter(want, 0)
 		}
-		if got, _, err := d.Float64Rounded(decimal.TowardZero); err != nil || got != towardZero {
-			b.Fatalf("%s: Float64Rounded(TowardZero) %v (%v), math/big %v", tc.name, got, err, towardZero)
+		if got, _, err := towardZeroCtx.Float64(d); err != nil || got != towardZero {
+			b.Fatalf("%s: Context.Float64(TowardZero) %v (%v), math/big %v", tc.name, got, err, towardZero)
 		}
-		if got, err := d.CompareFloat64(want); err != nil || got != wantCmp {
+		if got, err := decimal.CompareFloat64(d, want); err != nil || got != wantCmp {
 			b.Fatalf("%s: CompareFloat64 %d (%v), math/big %d", tc.name, got, err, wantCmp)
 		}
 		b.Run("float64/"+tc.name, func(b *testing.B) {
@@ -69,12 +70,12 @@ func BenchmarkBinary64Egress(b *testing.B) {
 		})
 		b.Run("toward-zero/"+tc.name, func(b *testing.B) {
 			for b.Loop() {
-				binary64Sink, _, _ = d.Float64Rounded(decimal.TowardZero)
+				binary64Sink, _, _ = towardZeroCtx.Float64(d)
 			}
 		})
 		b.Run("compare/"+tc.name, func(b *testing.B) {
 			for b.Loop() {
-				c, _ := d.CompareFloat64(want)
+				c, _ := decimal.CompareFloat64(d, want)
 				binary64Sink = float64(c)
 			}
 		})

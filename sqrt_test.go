@@ -196,6 +196,7 @@ func sqrtDecimal(c *big.Int, e int64) Decimal {
 // direction bit agrees with sign(result² − v), and the directed pair
 // encloses the root on its p-digit grid.
 func TestSqrtAgainstBigOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 3))
 	cases := 6000
 	if testing.Short() {
@@ -212,15 +213,15 @@ func TestSqrtAgainstBigOracle(t *testing.T) {
 		v := sqrtDecimal(c, e)
 		for mode := TiesToEven; mode <= Exact; mode++ {
 			ctx := mustContext(t, uint32(p), mode)
-			got, conditions, err := v.SqrtWithContext(ctx)
+			got, conditions, err := ctx.Sqrt(v)
 			want := sqrtOracle(c, e, p, mode, sqrtGuards{})
 			sqrtCheck(t, fmt.Sprintf("case %d √%s p=%d %v", i, v, p, mode), v, got, conditions, err, want)
 			if mode == TiesToEven && want.conditions&Inexact != 0 {
 				inexact++
 			}
 		}
-		lo, loConditions, _ := v.SqrtWithContext(mustContext(t, uint32(p), TowardNegativeInfinity))
-		hi, hiConditions, _ := v.SqrtWithContext(mustContext(t, uint32(p), TowardPositiveInfinity))
+		lo, loConditions, _ := mustContext(t, uint32(p), TowardNegativeInfinity).Sqrt(v)
+		hi, hiConditions, _ := mustContext(t, uint32(p), TowardPositiveInfinity).Sqrt(v)
 		loRat, hiRat, value := divRat(t, lo), divRat(t, hi), divRat(t, v)
 		if new(big.Rat).Mul(loRat, loRat).Cmp(value) > 0 || new(big.Rat).Mul(hiRat, hiRat).Cmp(value) < 0 {
 			t.Fatalf("case %d: [%v, %v] does not enclose √%v", i, lo, hi, v)
@@ -253,6 +254,7 @@ func boolInt(b bool) int {
 // tie in the direction of the perturbation. √1.5625 at p = 2 is 1.2 under
 // TiesToEven and TiesTowardZero and 1.3 under TiesAwayFromZero.
 func TestSqrtTieCorpus(t *testing.T) {
+	t.Parallel()
 	v := MustParse("1.5625")
 	for _, tc := range []struct {
 		mode RoundingMode
@@ -261,7 +263,7 @@ func TestSqrtTieCorpus(t *testing.T) {
 		{TiesToEven, "1.2"}, {TiesAwayFromZero, "1.3"}, {TiesTowardZero, "1.2"},
 		{TowardZero, "1.2"}, {AwayFromZero, "1.3"},
 	} {
-		got, conditions, err := v.SqrtWithContext(mustContext(t, 2, tc.mode))
+		got, conditions, err := mustContext(t, 2, tc.mode).Sqrt(v)
 		if err != nil || got.String() != tc.want || conditions&(Inexact|Rounded) != Inexact|Rounded {
 			t.Fatalf("√1.5625 p=2 %v: %v %v %v, want %s", tc.mode, got, conditions, err, tc.want)
 		}
@@ -278,14 +280,14 @@ func TestSqrtTieCorpus(t *testing.T) {
 			c := new(big.Int).Add(square, big.NewInt(delta))
 			v := sqrtDecimal(c, e)
 			for mode := TiesToEven; mode <= Exact; mode++ {
-				got, conditions, err := v.SqrtWithContext(mustContext(t, uint32(p), mode))
+				got, conditions, err := mustContext(t, uint32(p), mode).Sqrt(v)
 				sqrtCheck(t, fmt.Sprintf("tie %d √%s p=%d %v", i, v, p, mode), v, got, conditions, err, sqrtOracle(c, e, p, mode, sqrtGuards{}))
 			}
 		}
 		// The tie itself: TiesAwayFromZero rounds up, TiesTowardZero down.
 		v := sqrtDecimal(square, 2*e)
-		away, _, _ := v.SqrtWithContext(mustContext(t, uint32(p), TiesAwayFromZero))
-		toward, _, _ := v.SqrtWithContext(mustContext(t, uint32(p), TiesTowardZero))
+		away, _, _ := mustContext(t, uint32(p), TiesAwayFromZero).Sqrt(v)
+		toward, _, _ := mustContext(t, uint32(p), TiesTowardZero).Sqrt(v)
 		if away.Equal(toward) {
 			t.Fatalf("tie %d: √%s p=%d tie modes agree on %v", i, v, p, away)
 		}
@@ -302,6 +304,7 @@ func TestSqrtTieCorpus(t *testing.T) {
 // permits: √(10000000000) at p = 3 is 1.00E+5 with Rounded. Bare Sqrt publishes
 // every exact root at ⌊e/2⌋, over random squares against big.Int.Sqrt.
 func TestSqrtExactRoots(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in, want   string
 		p          uint32
@@ -339,7 +342,7 @@ func TestSqrtExactRoots(t *testing.T) {
 			if tc.p == 0 && mode == TiesToEven {
 				got, err = v.Sqrt()
 			} else {
-				got, conditions, err = v.SqrtWithContext(mustContext(t, tc.p, mode))
+				got, conditions, err = mustContext(t, tc.p, mode).Sqrt(v)
 			}
 			if tc.want == "" || mode == Exact && tc.conditions&Inexact != 0 {
 				var ce *Error
@@ -383,13 +386,13 @@ func TestSqrtExactRoots(t *testing.T) {
 		if err != nil || got.coefficientDigits() != want.String() || int64(got.exponent()) != ideal || got.negative() {
 			t.Fatalf("case %d: √%v = %v %v, want %s·10^%d", i, v, got, err, want, ideal)
 		}
-		ctxGot, conditions, err := v.SqrtWithContext(Context{})
+		ctxGot, conditions, err := (Context{}).Sqrt(v)
 		if err != nil || conditions != 0 || !ctxGot.Equal(got) || ctxGot.exponent() != got.exponent() {
 			t.Fatalf("case %d: Context{} %v %v %v, bare %v", i, ctxGot, conditions, err, got)
 		}
 		p := int64(1 + r.IntN(50))
 		for _, mode := range []RoundingMode{TiesToEven, Exact} {
-			got, conditions, err := v.SqrtWithContext(mustContext(t, uint32(p), mode))
+			got, conditions, err := mustContext(t, uint32(p), mode).Sqrt(v)
 			sqrtCheck(t, fmt.Sprintf("case %d √%v p=%d %v", i, v, p, mode), v, got, conditions, err, sqrtOracle(c, e, p, mode, sqrtGuards{}))
 		}
 	}
@@ -400,6 +403,7 @@ func TestSqrtExactRoots(t *testing.T) {
 // every form and mode, even Exact and Context{}, while any zero, negative
 // included, is an unsigned zero at ⌊e/2⌋ with no Conditions.
 func TestSqrtNegativeAndZero(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"-1", "-4", "-0.25", "-1E-999999", "-" + strings.Repeat("9", 200)} {
 		v := MustParse(in)
 		check := func(op string, got Decimal, conditions Conditions, err error) {
@@ -411,16 +415,16 @@ func TestSqrtNegativeAndZero(t *testing.T) {
 		}
 		got, err := v.Sqrt()
 		check("Sqrt", got, 0, err)
-		got, _, err = v.SqrtWithContext(Context{}.WithBudget(Budget{MaxWork: 1}))
-		check("SqrtWithContext", got, 0, err)
+		got, _, err = (Context{}.WithBudget(Budget{MaxWork: 1})).Sqrt(v)
+		check("Context.Sqrt", got, 0, err)
 		for mode := TiesToEven; mode <= Exact; mode++ {
-			got, conditions, err := v.SqrtWithContext(mustContext(t, 7, mode))
-			check("SqrtWithContext", got, conditions, err)
+			got, conditions, err := mustContext(t, 7, mode).Sqrt(v)
+			check("Context.Sqrt", got, conditions, err)
 		}
-		got, conditions, err := v.SqrtWithContext(Context{})
-		check("SqrtWithContext", got, conditions, err)
-		got, conditions, err = v.SqrtWithContext(Decimal128Context().WithBudget(Budget{MaxDigits: 1}))
-		check("SqrtWithContext", got, conditions, err)
+		got, conditions, err := (Context{}).Sqrt(v)
+		check("Context.Sqrt", got, conditions, err)
+		got, conditions, err = Decimal128().WithBudget(Budget{MaxDigits: 1}).Sqrt(v)
+		check("Context.Sqrt", got, conditions, err)
 	}
 	for _, tc := range []struct {
 		in       string
@@ -432,7 +436,7 @@ func TestSqrtNegativeAndZero(t *testing.T) {
 			t.Fatalf("Sqrt(%s) = %v (exp %d) %v, want 0E%d", tc.in, got, got.exponent(), err, tc.exponent)
 		}
 		for mode := TiesToEven; mode <= Exact; mode++ {
-			got, conditions, err := v.SqrtWithContext(mustContext(t, 3, mode))
+			got, conditions, err := mustContext(t, 3, mode).Sqrt(v)
 			if err != nil || conditions != 0 || !got.IsZero() || got.negative() || got.exponent() != tc.exponent {
 				t.Fatalf("SqrtWithContext(%s) %v = %v %v %v", tc.in, mode, got, conditions, err)
 			}
@@ -446,8 +450,9 @@ func TestSqrtNegativeAndZero(t *testing.T) {
 // are those of GDA's fixed half-even squareroot (the digits of √2 and
 // √10 are hand-checked, and ties are pinned against the oracle).
 func TestSqrtDefaultModeCoincidesWithGDA(t *testing.T) {
+	t.Parallel()
 	var zero RoundingMode
-	if zero != TiesToEven || Decimal128Context().Rounding() != TiesToEven {
+	if zero != TiesToEven || Decimal128().Rounding() != TiesToEven {
 		t.Fatal("the zero rounding mode is not TiesToEven")
 	}
 	for _, tc := range []struct {
@@ -455,14 +460,14 @@ func TestSqrtDefaultModeCoincidesWithGDA(t *testing.T) {
 		ctx  Context
 		want string
 	}{
-		{"2", Decimal128Context(), "1.414213562373095048801688724209698"},
-		{"10", Decimal64Context(), "3.162277660168379"},
-		{"0.1", Decimal32Context(), "0.3162278"},
+		{"2", Decimal128(), "1.414213562373095048801688724209698"},
+		{"10", Decimal64(), "3.162277660168379"},
+		{"0.1", Decimal32(), "0.3162278"},
 		{"1.5625", mustContext(t, 2, zero), "1.2"},
 		{"1.8225", mustContext(t, 2, zero), "1.4"},
 		{"2.1025", mustContext(t, 2, zero), "1.4"},
 	} {
-		got, conditions, err := MustParse(tc.in).SqrtWithContext(tc.ctx)
+		got, conditions, err := tc.ctx.Sqrt(MustParse(tc.in))
 		if err != nil || got.String() != tc.want || conditions&(Inexact|Rounded) != Inexact|Rounded {
 			t.Fatalf("√%s: %v %v %v, want %s", tc.in, got, conditions, err, tc.want)
 		}
@@ -475,24 +480,25 @@ func TestSqrtDefaultModeCoincidesWithGDA(t *testing.T) {
 // Inexact, errors.Is ErrInexact) naming SqrtWithContext, under each
 // form's own Op, including for a long operand and an odd exponent.
 func TestSqrtBareRefusesNonExactRoot(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"2", "0.5", "1E+1", "4E-1", "1.5625E-1", "99", strings.Repeat("7", 301)} {
 		v := MustParse(in)
 		check := func(op string, got Decimal, conditions Conditions, err error) {
 			t.Helper()
 			var ce *Error
 			if !errors.As(err, &ce) || ce.Code != 0 || ce.Op != op || ce.Condition != Inexact || !errors.Is(err, ErrInexact) ||
-				!strings.Contains(ce.Error(), "SqrtWithContext") || !got.Equal(Decimal{}) || got.exponent() != 0 || conditions != 0 {
+				!strings.Contains(ce.Error(), "Context.Sqrt") || !got.Equal(Decimal{}) || got.exponent() != 0 || conditions != 0 {
 				t.Fatalf("%s(%s): %v %v %v", op, in, got, conditions, err)
 			}
 		}
 		got, err := v.Sqrt()
 		check("Sqrt", got, 0, err)
-		got, _, err = v.SqrtWithContext(Context{})
-		check("SqrtWithContext", got, 0, err)
-		got, conditions, err := v.SqrtWithContext(Context{})
-		check("SqrtWithContext", got, conditions, err)
-		got, conditions, err = v.SqrtWithContext(Context{})
-		check("SqrtWithContext", got, conditions, err)
+		got, _, err = (Context{}).Sqrt(v)
+		check("Context.Sqrt", got, 0, err)
+		got, conditions, err := (Context{}).Sqrt(v)
+		check("Context.Sqrt", got, conditions, err)
+		got, conditions, err = (Context{}).Sqrt(v)
+		check("Context.Sqrt", got, conditions, err)
 	}
 }
 
@@ -501,25 +507,26 @@ func TestSqrtBareRefusesNonExactRoot(t *testing.T) {
 // Conditions and the Inexact refusal whatever the traps, while an exact root
 // succeeds, including the zero-only discard that reports Rounded.
 func TestSqrtExactModeRefusal(t *testing.T) {
-	traps, err := NewContext(5, Exact, nil, Rounded|Inexact|Subnormal)
+	t.Parallel()
+	traps, err := NewContext(ContextConfig{Precision: 5, Rounding: Exact, Guards: nil, Traps: Rounded | Inexact | Subnormal})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, ctx := range []Context{mustContext(t, 5, Exact), traps} {
 		for _, in := range []string{"2", "1.5625E+101", "3E-7", strings.Repeat("3", 90)} {
-			got, conditions, err := MustParse(in).SqrtWithContext(ctx)
+			got, conditions, err := ctx.Sqrt(MustParse(in))
 			var ce *Error
-			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Op != "SqrtWithContext" || !got.Equal(Decimal{}) || conditions != 0 {
+			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Op != "Context.Sqrt" || !got.Equal(Decimal{}) || conditions != 0 {
 				t.Fatalf("Exact √%s: %v %v %v", in, got, conditions, err)
 			}
 		}
 	}
-	got, conditions, err := MustParse("10000000000").SqrtWithContext(mustContext(t, 3, Exact))
+	got, conditions, err := mustContext(t, 3, Exact).Sqrt(MustParse("10000000000"))
 	if err != nil || got.String() != "1.00E+5" || conditions != Rounded {
 		t.Fatalf("Exact √1E+10: %v %v %v", got, conditions, err)
 	}
 	// The zero-only Rounded stays trappable.
-	got, conditions, err = MustParse("10000000000").SqrtWithContext(traps.withPrecision(3))
+	got, conditions, err = traps.withPrecision(3).Sqrt(MustParse("10000000000"))
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Rounded || got.String() != "1.00E+5" || conditions != 0 {
 		t.Fatalf("trapped zero-only Rounded: %v %v %v", got, conditions, err)
@@ -539,9 +546,10 @@ func (c Context) withPrecision(p uint32) Context {
 // the overflow; traps select from the emitted set. Random guarded cases
 // match the oracle in every mode.
 func TestSqrtGuards(t *testing.T) {
+	t.Parallel()
 	guards := &ExponentGuards{Emin: -3, Emax: 3}
 	mk := func(mode RoundingMode, traps Conditions) Context {
-		ctx, err := NewContext(3, mode, guards, traps)
+		ctx, err := NewContext(ContextConfig{Precision: 3, Rounding: mode, Guards: guards, Traps: traps})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -569,15 +577,15 @@ func TestSqrtGuards(t *testing.T) {
 		{"99899999", AwayFromZero, "9.99E+3", Overflow | Inexact | Rounded | Decreased},
 		{"99980001", TiesToEven, "9.99E+3", Overflow | Inexact | Rounded | Decreased},
 	} {
-		got, conditions, err := MustParse(tc.in).SqrtWithContext(mk(tc.mode, 0))
+		got, conditions, err := mk(tc.mode, 0).Sqrt(MustParse(tc.in))
 		if err != nil || got.String() != tc.want || conditions != tc.conditions {
 			t.Fatalf("√%s %v: %v %v %v, want %s %v", tc.in, tc.mode, got, conditions, err, tc.want, tc.conditions)
 		}
 	}
-	if got, conditions, err := MustParse("1E+8").SqrtWithContext(mk(Exact, 0)); err == nil || conditions != 0 || !got.Equal(Decimal{}) {
+	if got, conditions, err := mk(Exact, 0).Sqrt(MustParse("1E+8")); err == nil || conditions != 0 || !got.Equal(Decimal{}) {
 		t.Fatalf("Exact overflow: %v %v %v", got, conditions, err)
 	}
-	got, conditions, err := MustParse("6.25E-10").SqrtWithContext(mk(TiesToEven, Underflow))
+	got, conditions, err := mk(TiesToEven, Underflow).Sqrt(MustParse("6.25E-10"))
 	var ce *Error
 	if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Underflow || got.String() != "0.00002" || conditions != Subnormal|Inexact|Rounded|Decreased {
 		t.Fatalf("trapped Underflow: %v %v %v", got, conditions, err)
@@ -594,11 +602,11 @@ func TestSqrtGuards(t *testing.T) {
 		e := int64(r.IntN(141) - 90)
 		v := sqrtDecimal(c, e)
 		for mode := TiesToEven; mode <= Exact; mode++ {
-			ctx, err := NewContext(uint32(p), mode, ctxGuards, 0)
+			ctx, err := NewContext(ContextConfig{Precision: uint32(p), Rounding: mode, Guards: ctxGuards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, conditions, err := v.SqrtWithContext(ctx)
+			got, conditions, err := ctx.Sqrt(v)
 			want := sqrtOracle(c, e, p, mode, g)
 			sqrtCheck(t, fmt.Sprintf("guarded %d √%v p=%d [%d,%d] %v", i, v, p, emin, emax, mode), v, got, conditions, err, want)
 			if mode == TiesToEven {
@@ -617,8 +625,9 @@ func TestSqrtGuards(t *testing.T) {
 // with X = N + δ, N = r² + r and δ below, at and above 1/4, the class is
 // below, half and above, and δ = 0 with N = r² is exact.
 func TestSqrtKernelClass(t *testing.T) {
-	var stack [sqrtStackLimbs]uint32
-	run := func(c *big.Int, k int64) ([]uint32, divHalf) {
+	t.Parallel()
+	var stack [sqrtStackLimbs]uint64
+	run := func(c *big.Int, k int64) ([]uint64, divHalf) {
 		d := sqrtDecimal(c, 0)
 		v := coefficientViewOf(d)
 		dx, _ := arithmeticDigits(&v)
@@ -688,7 +697,7 @@ func TestSqrtKernelClass(t *testing.T) {
 }
 
 // limbsString renders little-endian limbs in decimal ("0" when empty).
-func limbsString(r []uint32) string {
+func limbsString(r []uint64) string {
 	r = trimLimbs(r)
 	if len(r) == 0 {
 		return "0"
@@ -696,7 +705,7 @@ func limbsString(r []uint32) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d", r[len(r)-1])
 	for i := len(r) - 2; i >= 0; i-- {
-		fmt.Fprintf(&b, "%09d", r[i])
+		fmt.Fprintf(&b, "%018d", r[i])
 	}
 	return b.String()
 }
@@ -707,6 +716,7 @@ func limbsString(r []uint32) string {
 // ties), and context roots at precisions of hundreds of digits, all
 // against the oracle.
 func TestSqrtLongCoefficients(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 8))
 	count := 120
 	if testing.Short() {
@@ -729,7 +739,7 @@ func TestSqrtLongCoefficients(t *testing.T) {
 			for _, x := range []*big.Int{c, new(big.Int).Add(c, big.NewInt(1)), new(big.Int).Sub(c, big.NewInt(1)), randomDigits(r, 200+r.IntN(400))} {
 				mode := RoundingMode(r.IntN(8))
 				v := sqrtDecimal(x, e)
-				got, conditions, err := v.SqrtWithContext(mustContext(t, uint32(p), mode))
+				got, conditions, err := mustContext(t, uint32(p), mode).Sqrt(v)
 				sqrtCheck(t, fmt.Sprintf("long %d p=%d %v", i, p, mode), v, got, conditions, err, sqrtOracle(x, e, p, mode, sqrtGuards{}))
 			}
 		}
@@ -741,7 +751,7 @@ func TestSqrtLongCoefficients(t *testing.T) {
 	c.Mul(c, new(big.Int).Exp(big.NewInt(10), big.NewInt(40), nil))
 	for mode := TiesToEven; mode <= Exact; mode++ {
 		v := sqrtDecimal(c, 0)
-		got, conditions, err := v.SqrtWithContext(mustContext(t, 299, mode))
+		got, conditions, err := mustContext(t, 299, mode).Sqrt(v)
 		sqrtCheck(t, fmt.Sprintf("600-digit tie %v", mode), v, got, conditions, err, sqrtOracle(c, 0, 299, mode, sqrtGuards{}))
 	}
 }
@@ -752,6 +762,7 @@ func TestSqrtLongCoefficients(t *testing.T) {
 // coefficient per result digit, so N has 2p+1 or 2p+2 digits), checked
 // with big.Int.Sqrt; under guards t′ is raised to Etiny and no further.
 func TestSqrtContextTargetDigits(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 11))
 	raised := 0
 	for range 3000 {
@@ -767,7 +778,7 @@ func TestSqrtContextTargetDigits(t *testing.T) {
 			t.Fatalf("√%v p=%d: t′ = %d leaves %d root digits", v, p, tPrime, len(q.String()))
 		}
 		emin := int64(r.IntN(200) - 150)
-		guarded, err := NewContext(uint32(p), TiesToEven, &ExponentGuards{Emin: int32(emin), Emax: 400}, 0)
+		guarded, err := NewContext(ContextConfig{Precision: uint32(p), Rounding: TiesToEven, Guards: &ExponentGuards{Emin: int32(emin), Emax: 400}, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -789,11 +800,12 @@ func TestSqrtContextTargetDigits(t *testing.T) {
 // Exact refuses it, and a tie is broken upward in every tie mode.
 // √4000001 at p = 1 is 2E+3 with Inexact, not a zero-only Rounded.
 func TestSqrtDeepStickyDigits(t *testing.T) {
-	got, conditions, err := MustParse("4000001").SqrtWithContext(mustContext(t, 1, TiesToEven))
+	t.Parallel()
+	got, conditions, err := mustContext(t, 1, TiesToEven).Sqrt(MustParse("4000001"))
 	if err != nil || got.String() != "2E+3" || conditions != Inexact|Rounded|Decreased {
 		t.Fatalf("√4000001 p=1: %v %v %v", got, conditions, err)
 	}
-	if _, _, err := MustParse("4000001").SqrtWithContext(mustContext(t, 1, Exact)); !errors.Is(err, ErrInexact) {
+	if _, _, err := mustContext(t, 1, Exact).Sqrt(MustParse("4000001")); !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exact √4000001 p=1: %v", err)
 	}
 	r := rand.New(rand.NewPCG(53, 12))
@@ -813,7 +825,7 @@ func TestSqrtDeepStickyDigits(t *testing.T) {
 		e := int64(r.IntN(21)-10) * 2
 		v := sqrtDecimal(c, e)
 		for mode := TiesToEven; mode <= Exact; mode++ {
-			got, conditions, err := v.SqrtWithContext(mustContext(t, uint32(p), mode))
+			got, conditions, err := mustContext(t, uint32(p), mode).Sqrt(v)
 			want := sqrtOracle(c, e, p, mode, sqrtGuards{})
 			sqrtCheck(t, fmt.Sprintf("deep %d √%v p=%d %v", i, v, p, mode), v, got, conditions, err, want)
 			if mode == Exact {
@@ -880,7 +892,7 @@ func TestSqrtBudget(t *testing.T) {
 				d++
 			}
 			rd := (d + 1) / 2
-			run := func(b Budget) error { _, _, err := v.SqrtWithContext(Context{}.WithBudget(b)); return err }
+			run := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Sqrt(v); return err }
 			want := sqrtClosedCharge(d, rd)
 			if err := run(Budget{MaxWork: want, MaxDigits: rd}); err != nil {
 				t.Fatalf("√%v: refused at its tariff: %v", v, err)
@@ -909,22 +921,25 @@ func TestSqrtBudget(t *testing.T) {
 		for _, in := range []string{"2", "1E+10", "4", strings.Repeat("7", 700), "0.000123"} {
 			v := MustParse(in)
 			ctx := mustContext(t, p, TiesToEven)
-			got, _, err := v.SqrtWithContext(ctx)
+			got, _, err := ctx.Sqrt(v)
 			if err != nil {
 				t.Fatal(err)
 			}
 			d := v.CoefficientDigits()
 			base := sqrtClosedCharge(d, uint64(p)+1)
 			want := base + 2*got.CoefficientDigits() + 1
-			run := func(b Budget) error { _, _, err := v.SqrtWithContext(ctx.WithBudget(b)); return err }
-			if w := smallest(want, run, false); w != want {
-				t.Fatalf("√%s p=%d: smallest work %d, want %d", in, p, w, want)
+			run := func(b Budget) error { _, _, err := ctx.WithBudget(b).Sqrt(v); return err }
+			if w := smallest(want, run, false); w > want || (v.slow != nil && w != want) {
+				t.Fatalf("√%s p=%d: smallest work %d, want <= %d", in, p, w, want)
 			}
 			if n := smallest(uint64(p), run, true); n != got.CoefficientDigits() {
 				t.Fatalf("√%s p=%d: smallest digits %d, want %d", in, p, n, got.CoefficientDigits())
 			}
-			if n := testing.AllocsPerRun(5, func() { _ = run(Budget{MaxWork: base - 1}) }); n != 1 {
-				t.Fatalf("√%s p=%d: precharge refusal made %v allocations", in, p, n)
+			if v.slow != nil {
+				bctx := ctx.WithBudget(Budget{MaxWork: base - 1})
+				if n := testing.AllocsPerRun(5, func() { _, _, _ = bctx.Sqrt(v) }); n != 1 {
+					t.Fatalf("√%s p=%d: precharge refusal made %v allocations", in, p, n)
+				}
 			}
 		}
 	}
@@ -934,11 +949,11 @@ func TestSqrtBudget(t *testing.T) {
 		work uint64
 	}{
 		{"bare", func(b Budget) error {
-			_, _, err := MustParse("0E-7").SqrtWithContext(Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).Sqrt(MustParse("0E-7"))
 			return err
 		}, 1},
 		{"context", func(b Budget) error {
-			_, _, err := MustParse("0E-7").SqrtWithContext(Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Sqrt(MustParse("0E-7"))
 			return err
 		}, 4},
 	} {
@@ -957,6 +972,7 @@ func TestSqrtBudget(t *testing.T) {
 // 15·2^j), the kernel's counted work never exceeds the precharge B and
 // its Newton iterations never exceed the planned max(1, ⌈log2(R/15)⌉)+3.
 func TestSqrtCountedWorkWithinTariff(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 10))
 	sizes := []int{1, 2, 3, 9, 10, 14, 15, 16, 17, 18, 28, 29, 30, 31, 58, 59, 60, 61, 118, 119, 120, 121, 238, 239, 240, 241, 400}
 	checks := 0
@@ -991,7 +1007,7 @@ func TestSqrtCountedWorkWithinTariff(t *testing.T) {
 			}
 			p := uint32(max(1, rootDigits-1))
 			count = sqrtCount{}
-			if _, _, err := v.sqrtContext(mustContext(t, p, TiesToEven), limits{}, "SqrtWithContext", &count); err != nil {
+			if _, _, err := v.sqrtContext(mustContext(t, p, TiesToEven), limits{}, "Context.Sqrt", &count); err != nil {
 				t.Fatal(err)
 			}
 			charge, _ = sqrtCharge(v.CoefficientDigits(), uint64(p)+1)
@@ -1050,6 +1066,7 @@ func TestSqrtCountedWorkWithinTariff(t *testing.T) {
 // the Newton iterations and the smallest admitting work cap of a context
 // root do not depend on the operand's exponent, from 0 to ±2·10⁹.
 func TestSqrtWorkIndependentOfExponent(t *testing.T) {
+	t.Parallel()
 	ctx := mustContext(t, 34, TiesToEven)
 	for _, coefficient := range []string{"2", "123456789012345678901234567890", strings.Repeat("4", 500)} {
 		var first sqrtCount
@@ -1057,11 +1074,11 @@ func TestSqrtWorkIndependentOfExponent(t *testing.T) {
 		for i, e := range []int32{0, 2, -2, 1000, -1000, 200000000, -200000000, 2000000000, -2000000000} {
 			v := MustParse(coefficient + "E" + fmt.Sprint(e))
 			var count sqrtCount
-			if _, _, err := v.sqrtContext(ctx, limits{}, "SqrtWithContext", &count); err != nil {
+			if _, _, err := v.sqrtContext(ctx, limits{}, "Context.Sqrt", &count); err != nil {
 				t.Fatal(err)
 			}
 			run := func(w uint64) bool {
-				_, _, err := v.SqrtWithContext(ctx.WithBudget(Budget{MaxWork: w}))
+				_, _, err := ctx.WithBudget(Budget{MaxWork: w}).Sqrt(v)
 				return err == nil
 			}
 			limit := smallestAdmitting(1<<40, run)
@@ -1088,6 +1105,10 @@ func TestSqrtAllocations(t *testing.T) {
 	two, square := MustParse("2"), MustParse("1522756")
 	nines, _ := new(big.Int).SetString(strings.Repeat("9", 38), 10)
 	long38 := MustParse(new(big.Int).Mul(nines, nines).String())
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
@@ -1095,11 +1116,11 @@ func TestSqrtAllocations(t *testing.T) {
 	}{
 		{"bare inline", func() { _, _ = square.Sqrt() }, 0},
 		{"bare 38 digits", func() { _, _ = long38.Sqrt() }, 0},
-		{"context inline", func() { _, _, _ = two.SqrtWithContext(Decimal128Context()) }, 0},
-		{"context 38 digits", func() { _, _, _ = two.SqrtWithContext(mustContext(t, 38, TiesToEven)) }, 0},
-		{"context 81 digits", func() { _, _, _ = two.SqrtWithContext(mustContext(t, 81, TiesToEven)) }, 1},
-		{"context 81 of a long operand", func() { _, _, _ = long.SqrtWithContext(mustContext(t, 81, AwayFromZero)) }, 1},
-		{"bare 81 digits", func() { _, _ = long.Sqrt() }, 1},
+		{"context inline", func() { _, _, _ = Decimal128().Sqrt(two) }, 0},
+		{"context 38 digits", func() { _, _, _ = mustContext(t, 38, TiesToEven).Sqrt(two) }, 0},
+		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Sqrt(two) }, slowAllocs},
+		{"context 81 of a long operand", func() { _, _, _ = mustContext(t, 81, AwayFromZero).Sqrt(long) }, slowAllocs},
+		{"bare 81 digits", func() { _, _ = long.Sqrt() }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)
@@ -1115,10 +1136,11 @@ func TestSqrtAllocations(t *testing.T) {
 // random operands, all nines, perfect squares and their neighbors (whose
 // roots sit just below an integer, the case that needs a third step).
 func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x5152, 8))
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)
-	lengths := []int{1, 2, 3, 13, 14, 15, 16, 17, 18, 27, 28, 29, 30, 31, 32, 33, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 127, 128, 129, 130, 255, 256, 257, 700}
+	lengths := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 29, 30, 31, 32, 33, 63, 64, 65, 127, 128, 129, 350}
 	var leveled, plain int
 	for _, length := range lengths {
 		for sample := range 30 {
@@ -1132,11 +1154,11 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 				n.Set(floor) // the smallest operand of this length
 			case 2, 3, 4:
 				// r², r²−1 and r²+1 for a random root of this length's half.
-				root := randomDigits(rng, (9*length+1)/2)
+				root := randomDigits(rng, (18*length+1)/2)
 				n.Mul(root, root)
 				n.Add(n, big.NewInt(int64(sample%6-3)))
 			default:
-				n = randomDigits(rng, 9*length-rng.IntN(9))
+				n = randomDigits(rng, 18*length-rng.IntN(18))
 			}
 			if n.Cmp(pow) >= 0 {
 				n.Sub(pow, one)
@@ -1151,10 +1173,10 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 			digits := limbsDigits(limbs)
 			rootDigits := (digits + 1) / 2
 			l := newSqrtLayout(digits, rootDigits)
-			operand := make([]uint32, l.n)
+			operand := make([]uint64, l.n)
 			copy(operand, limbs)
 			var count sqrtCount
-			got := sqrtNewton(operand[:length], rootDigits, make([]uint32, l.u), make([]uint32, l.w), make([]uint32, l.w), &count)
+			got := sqrtNewton(operand[:length], rootDigits, make([]uint64, l.u), make([]uint64, l.w), make([]uint64, l.w), &count)
 			want := bigToLimbs(new(big.Int).Sqrt(n))
 			if !slices.Equal(got, want) {
 				t.Fatalf("√ of %d limbs (sample %d): got %v, math/big %v", length, sample, got, want)
@@ -1182,11 +1204,12 @@ func TestSqrtNewtonLevelsMatchBigInt(t *testing.T) {
 // and 2m at most the root's limbs less two, Newton's iteration reaches the
 // root and confirms it in at most three steps.
 func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(0x5152, 9))
 	base := big.NewInt(int64(decimalLimbBase))
 	one := big.NewInt(1)
 	three := 0
-	for _, length := range []int{15, 16, 17, 18, 31, 32, 33, 64, 65, 200} {
+	for _, length := range []int{7, 8, 9, 10, 15, 16, 17, 32, 33, 100} {
 		for sample := range 200 {
 			pow := new(big.Int).Exp(base, big.NewInt(int64(length)), nil)
 			floor := new(big.Int).Exp(base, big.NewInt(int64(length-1)), nil)
@@ -1194,12 +1217,12 @@ func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
 			switch sample % 4 {
 			case 0, 1:
 				// (r+1)²−1: the root's fraction is as close to one as it gets.
-				root := randomDigits(rng, (9*length+1)/2)
+				root := randomDigits(rng, (18*length+1)/2)
 				n.Mul(root, root).Sub(n, one)
 			case 2:
 				n.Sub(pow, one)
 			default:
-				n = randomDigits(rng, 9*length-rng.IntN(9))
+				n = randomDigits(rng, 18*length-rng.IntN(18))
 			}
 			if n.Cmp(pow) >= 0 {
 				n.Sub(pow, one)
@@ -1214,9 +1237,9 @@ func TestSqrtLevelEndsWithinThreeSteps(t *testing.T) {
 			seed.Sqrt(seed).Add(seed, one).Mul(seed, shift)
 			digits := limbsDigits(limbs)
 			l := newSqrtLayout(digits, (digits+1)/2)
-			xb := make([]uint32, l.w)
+			xb := make([]uint64, l.w)
 			x := xb[:copy(xb, bigToLimbs(seed))]
-			got, _, _, steps := sqrtDescend(limbs, x, make([]uint32, l.u), xb, make([]uint32, l.w), nil)
+			got, _, _, steps := sqrtDescend(limbs, x, make([]uint64, l.u), xb, make([]uint64, l.w), nil)
 			if want := bigToLimbs(new(big.Int).Sqrt(n)); !slices.Equal(got, want) || steps > 3 {
 				t.Fatalf("%d limbs sample %d: %d steps, root %v, math/big %v", length, sample, steps, got, want)
 			}

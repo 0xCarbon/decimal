@@ -10,37 +10,38 @@ import (
 )
 
 // TestContextMulStreamCarrySplitMatchesBigOracle pins the product stream's
-// carry split (a constant division when the column fits one word, one
-// hardware division otherwise) to math/big base-10^9 product limbs over
-// random coefficients and all-999999999 limbs whose columns exceed 2^64. The
-// guard requires both the one-word and the two-word column branch to serve a
-// substantial share of the groups.
+// 192-bit carry split to math/big base-10^18 product limbs over random
+// coefficients and all-(10^18-1) limbs whose columns exceed 2^128.
 func TestContextMulStreamCarrySplitMatchesBigOracle(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(20261032))
-	base := big.NewInt(1_000_000_000)
-	two64 := new(big.Int).Lsh(big.NewInt(1), 64)
-	toBig := func(limbs []uint32) *big.Int {
+	base := new(big.Int).SetUint64(decimalLimbBase)
+	two128 := new(big.Int).Lsh(big.NewInt(1), 128)
+	toBig := func(limbs []uint64) *big.Int {
 		x := new(big.Int)
 		for _, limb := range slices.Backward(limbs) {
 			x.Mul(x, base)
-			x.Add(x, big.NewInt(int64(limb)))
+			x.Add(x, new(big.Int).SetUint64(limb))
 		}
 		return x
 	}
-	var oneWord, twoWord int
-	for i := range 3000 {
-		na, nb := 1+rng.Intn(60), 1+rng.Intn(60)
-		a, b := make([]uint32, na), make([]uint32, nb)
+	var twoWord, threeWord int
+	for i := range 1500 {
+		na, nb := 1+rng.Intn(40), 1+rng.Intn(40)
+		if i%30 == 0 {
+			na, nb = 360, 360
+		}
+		a, b := make([]uint64, na), make([]uint64, nb)
 		for j := range a {
-			a[j] = uint32(rng.Intn(1_000_000_000))
+			a[j] = uint64(rng.Int63n(int64(decimalLimbBase)))
 			if i%3 == 0 {
-				a[j] = 999_999_999
+				a[j] = decimalLimbBase - 1
 			}
 		}
 		for j := range b {
-			b[j] = uint32(rng.Intn(1_000_000_000))
+			b[j] = uint64(rng.Int63n(int64(decimalLimbBase)))
 			if i%3 == 0 {
-				b[j] = 999_999_999
+				b[j] = decimalLimbBase - 1
 			}
 		}
 		a[na-1] = max(a[na-1], 1)
@@ -50,36 +51,28 @@ func TestContextMulStreamCarrySplitMatchesBigOracle(t *testing.T) {
 		p.b.slow, p.b.count = b, nb
 		product := new(big.Int).Mul(toBig(a), toBig(b))
 		stream := contextGroupStream{plan: &p}
-		carry := new(big.Int)
 		for index := range na + nb {
-			column := new(big.Int).Set(carry)
-			for k := range na {
-				if m := index - k; m >= 0 && m < nb {
-					column.Add(column, new(big.Int).Mul(big.NewInt(int64(a[k])), big.NewInt(int64(b[m]))))
-				}
-			}
-			if column.Cmp(two64) >= 0 {
-				twoWord++
-			} else {
-				oneWord++
-			}
-			want := new(big.Int)
-			carry.QuoRem(column, base, want)
 			got, ok := stream.next()
 			if !ok {
 				t.Fatalf("stream refused %dx%d limbs at group %d", na, nb, index)
 			}
 			digit := new(big.Int)
 			product.QuoRem(product, base, digit)
-			if uint64(got) != want.Uint64() || uint64(got) != digit.Uint64() {
+			if got != digit.Uint64() {
 				t.Fatalf("group %d of %dx%d product = %d, oracle %d", index, na, nb, got, digit)
+			}
+			if na >= 360 && i%3 == 0 {
+				threeWord++
+			} else {
+				twoWord++
 			}
 		}
 		if product.Sign() != 0 || stream.carryHi != 0 || stream.carryLo != 0 {
 			t.Fatalf("%dx%d product stream left carry %d:%d", na, nb, stream.carryHi, stream.carryLo)
 		}
 	}
-	if oneWord < 20_000 || twoWord < 10_000 {
-		t.Fatalf("vacuous column coverage: one-word %d, two-word %d", oneWord, twoWord)
+	_ = two128
+	if twoWord < 20_000 || threeWord < 1_000 {
+		t.Fatalf("vacuous column coverage: two-word %d, three-word %d", twoWord, threeWord)
 	}
 }

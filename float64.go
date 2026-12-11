@@ -5,21 +5,28 @@ package decimal
 import (
 	"math"
 	"math/bits"
-	"strconv"
+
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/tables"
 )
 
-// Binary64 interop. Every finite double is the dyadic rational
-// ±m·2^e, whose decimal expansion terminates in at most 767 significant
-// digits (768 for a midpoint between adjacent doubles). Ingress expands it
-// exactly into stack base-10^9 limbs and rounds through the shared division
-// finisher. Egress and comparison enclose the decimal between two 192-bit
-// products of its leading digits and a 128-bit power of five, and compare
-// against an expanded dyadic point only when a rounding boundary falls
-// inside the enclosure. No math/big is involved.
+// Binary64 interop. Every finite double is the dyadic rational ±m·2^e, whose
+// decimal expansion terminates in at most 767 significant digits (768 for a
+// midpoint between adjacent doubles). Shortest ingress (FromFloat64) runs
+// direct Dragonbox over the 128-bit power-of-five table with zero ASCII
+// staging; context ingress scales inline across all binary64 exponents via
+// the same table and falls back to exact base-10^18 limb expansion only on
+// straddling boundaries or wide precisions. Egress uses exact FP scaling for
+// e ∈ [-22, +22] and single-sided 128-bit Eisel–Lemire for 1-word decimals,
+// falling back to a two-sided 192-bit enclosure and exact uncompressed
+// base-10^18 dyadic comparison only when needed. No math/big is involved.
 
-// binary64Limbs holds an exact dyadic expansion of at most 768 digits (86
-// base-10^9 limbs) plus a spare limb for the finisher's rounding carry.
-const binary64Limbs = 87
+// binary64Limbs holds an exact dyadic expansion of at most 768 digits (43
+// base-10^18 limbs) plus a spare limb for the finisher's rounding carry.
+const binary64Limbs = 44
+
+// binary64TariffLimbs is the 9-digit logical tile count for float64 work tariffs.
+const binary64TariffLimbs = 87
 
 // binary64Top is the index just above MaxFloat64 in the monotone bit order
 // of nonnegative doubles; its value is taken as 2^1024 (the +Inf pattern).
@@ -57,101 +64,68 @@ func binary64Passes(e int64) uint64 {
 	return uint64(-e+12) / 13
 }
 
-// float64FiveSmall holds 5^0 through 5^12.
-var float64FiveSmall = [13]uint64{1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625}
-
-// expandDyadicPoint writes the same limbs as expandDyadic with one
-// multiplication of a tabulated 5^(13j) or 2^(29j) by the at most 86-bit
-// m·5^r or m·2^r, and reports the limb products it spent: at
-// most three per limb of the power, whatever the exponent, instead of a
-// pass per 13 or 29 powers. It serves −1075 ≤ e ≤ 1024, every point an
-// egress comparison meets.
-func expandDyadicPoint(buf *[binary64Limbs]uint32, m uint64, e int64) (limbs []uint32, x int64, products uint64) {
+// expandDyadicPoint writes the exact base-10^18 limbs of m·2^e using one
+// single-word multiply against the uncompressed tabulated 5^−e or 2^e (or a
+// direct copy when m == 1), and reports the base-10^18 limb products spent.
+// It serves −1075 ≤ e ≤ 1024, every point an egress comparison meets, and
+// 0 < m < 2^55 < 10^18.
+func expandDyadicPoint(buf *[binary64Limbs]uint64, m uint64, e int64) (ls []uint64, x int64, products uint64) {
 	var power int64
-	var hi, lo uint64
 	if e < 0 {
-		power = -e / 13
-		hi, lo = bits.Mul64(m, float64FiveSmall[-e%13])
+		power = -e
 		x = e
 	} else {
-		r := uint(e % 29)
-		power = float64TwoPowers + e/29
-		hi, lo = m>>(64-r), m<<r
+		power = tables.Float64TwoPowers + e
 	}
-	start, end := int(float64DyadicOffsets[power]), int(float64DyadicOffsets[power+1])
-	var factor [3]uint64 // the small factor below 2^86 < 10^27
-	var limbs5 [5]uint32
-	nf := wordLimbs(&limbs5, hi, lo)
-	for i := range nf {
-		factor[i] = uint64(limbs5[i])
-	}
-	// Each column sums at most three products below 10^18 plus a carry
-	// below 2^34, so it stays below 2^64.
+	start, end := tables.Float64DyadicRange(int(power))
 	width := end - start
-	n := width + nf
-	products = uint64(width * nf)
-	var carry uint64
-	if width == 1 {
-		v := uint64(float64DyadicLimbs[start])
-		for k := range nf {
-			col := carry + v*factor[k]
-			carry = col / decimalLimbBase
-			buf[k] = uint32(col - carry*decimalLimbBase)
+	products = uint64(width)
+	if m == 1 {
+		for i := range width {
+			buf[i] = tables.Float64DyadicLimb(start + i)
 		}
-		buf[nf] = uint32(carry)
-	} else {
-		switch nf {
-		case 1:
-			f0 := factor[0]
-			for i := range width {
-				col := carry + uint64(float64DyadicLimbs[start+i])*f0
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
-			}
-			buf[width] = uint32(carry)
-		case 2:
-			f0, f1 := factor[0], factor[1]
-			col := uint64(float64DyadicLimbs[start]) * f0
-			carry = col / decimalLimbBase
-			buf[0] = uint32(col - carry*decimalLimbBase)
-			for i := 1; i < width; i++ {
-				col = carry + uint64(float64DyadicLimbs[start+i])*f0 + uint64(float64DyadicLimbs[start+i-1])*f1
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
-			}
-			col = carry + uint64(float64DyadicLimbs[end-1])*f1
-			carry = col / decimalLimbBase
-			buf[width] = uint32(col - carry*decimalLimbBase)
-			buf[width+1] = uint32(carry)
-		default: // nf == 3
-			f0, f1, f2 := factor[0], factor[1], factor[2]
-			col := uint64(float64DyadicLimbs[start]) * f0
-			carry = col / decimalLimbBase
-			buf[0] = uint32(col - carry*decimalLimbBase)
-			col = carry + uint64(float64DyadicLimbs[start+1])*f0 + uint64(float64DyadicLimbs[start])*f1
-			carry = col / decimalLimbBase
-			buf[1] = uint32(col - carry*decimalLimbBase)
-			for i := 2; i < width; i++ {
-				col = carry + uint64(float64DyadicLimbs[start+i])*f0 + uint64(float64DyadicLimbs[start+i-1])*f1 + uint64(float64DyadicLimbs[start+i-2])*f2
-				carry = col / decimalLimbBase
-				buf[i] = uint32(col - carry*decimalLimbBase)
-			}
-			col = carry + uint64(float64DyadicLimbs[end-1])*f1 + uint64(float64DyadicLimbs[end-2])*f2
-			carry = col / decimalLimbBase
-			buf[width] = uint32(col - carry*decimalLimbBase)
-			col = carry + uint64(float64DyadicLimbs[end-1])*f2
-			carry = col / decimalLimbBase
-			buf[width+1] = uint32(col - carry*decimalLimbBase)
-			buf[width+2] = uint32(carry)
-		}
+		return buf[:width], x, products
 	}
-	for n > 0 && buf[n-1] == 0 {
-		n--
+	// Each product limb·m + carry stays below 10^18·2^55 < 2^115, so hi < 2^51
+	// and carry < m < 10^18; limbs.DivBase128 reduces each limb without DIVQ.
+	var carry uint64
+	for i := range width {
+		hi, lo := bits.Mul64(tables.Float64DyadicLimb(start+i), m)
+		lo, c := bits.Add64(lo, carry, 0)
+		hi += c
+		carry, buf[i] = limbs.DivBase128(hi, lo)
+	}
+	n := width
+	if carry != 0 {
+		buf[n] = carry
+		n++
 	}
 	return buf[:n], x, products
 }
 
 func float64Nonfinite(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0) }
+
+// inv5Pow holds {5^(-k) mod 2^64, floor((2^64-1) / 10^k)} for k = 0..15.
+// For any r with 2^k | r, q := (r >> k) * inv5Pow[k].inv satisfies
+// q <= inv5Pow[k].maxQ iff 10^k | r, in which case q == r / 10^k.
+var inv5Pow = [16]struct{ inv, maxQ uint64 }{
+	0:  {0x0000000000000001, math.MaxUint64},
+	1:  {0xcccccccccccccccd, math.MaxUint64 / 10},
+	2:  {0x8f5c28f5c28f5c29, math.MaxUint64 / 100},
+	3:  {0x1cac083126e978d5, math.MaxUint64 / 1_000},
+	4:  {0xd288ce703afb7e91, math.MaxUint64 / 10_000},
+	5:  {0x5d4e8fb00bcbe61d, math.MaxUint64 / 100_000},
+	6:  {0x790fb65668c26139, math.MaxUint64 / 1_000_000},
+	7:  {0xe5032477ae8d46a5, math.MaxUint64 / 10_000_000},
+	8:  {0xc767074b22e90e21, math.MaxUint64 / 100_000_000},
+	9:  {0x8e47ce423a2e9c6d, math.MaxUint64 / 1_000_000_000},
+	10: {0x4fa7f60d3ed61f49, math.MaxUint64 / 10_000_000_000},
+	11: {0x0fee64690c913975, math.MaxUint64 / 100_000_000_000},
+	12: {0x3662e0e1cf503eb1, math.MaxUint64 / 1_000_000_000_000},
+	13: {0xa47a2cf9f6433fbd, math.MaxUint64 / 10_000_000_000_000},
+	14: {0x54186f653140a659, math.MaxUint64 / 100_000_000_000_000},
+	15: {0x7738164770402145, math.MaxUint64 / 1_000_000_000_000_000},
+}
 
 // FromFloat64 returns the shortest-round-trip decimal of a finite f: the
 // shortest digits that strconv formats for f, which parse back to f,
@@ -159,52 +133,155 @@ func float64Nonfinite(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0)
 // FromFloat64(100) is 100 and FromFloat64(0.1) is 0.1. ±0 gives the
 // unsigned zero. NaN and ±Inf return ErrConversionSyntax.
 func FromFloat64(f float64) (Decimal, error) {
-	const op = "FromFloat64"
-	if float64Nonfinite(f) {
-		return Decimal{}, newError(op, ErrConversionSyntax)
-	}
-	if f == 0 {
+	b := math.Float64bits(f)
+	neg := b>>63 != 0
+	absBits := b &^ (1 << 63)
+	if absBits == 0 {
 		return Decimal{}, nil
 	}
-	// An integer below 2^53 is its own shortest round-trip decimal: a
-	// decimal of fewer significant digits is a multiple of a higher power
-	// of ten, at least one away, and the rounding interval is half an ulp
-	// (at most one half) wide on each side.
-	if a := math.Abs(f); a < 1<<53 && a == math.Trunc(a) {
-		return inlineDecimal(uint128{lo: uint64(a)}, 0, f < 0), nil
+	expBits := int(absBits >> 52)
+	if expBits == 0x7FF {
+		return fromFloat64Nonfinite()
 	}
-	var buf [32]byte
-	b := strconv.AppendFloat(buf[:0], f, 'e', -1, 64)
-	neg := f < 0
-	i := 0
-	if neg {
-		i = 1
-	}
-	c := uint64(b[i] - '0')
-	i++
-	var frac int32
-	if i < len(b) && b[i] == '.' {
-		i++
-		for i < len(b) && b[i] != 'e' {
-			c = c*10 + uint64(b[i]-'0')
-			frac++
-			i++
+	frac := absBits & (1<<52 - 1)
+	// An integer in [1, 2^53) is its own shortest round-trip decimal at
+	// exponent 0: any shorter decimal is at least 1 away while the rounding
+	// interval extends at most 0.5 on each side.
+	if expBits >= 1023 && expBits <= 1075 {
+		shift := uint(1075-expBits) & 63
+		if frac&(uint64(1)<<shift-1) == 0 {
+			return inlineDecimal(uint128{lo: (frac | 1<<52) >> shift}, 0, neg), nil
 		}
 	}
-	i++ // skip 'e'
-	expNeg := b[i] == '-'
-	i++
-	var exp int32
-	for ; i < len(b); i++ {
-		exp = exp*10 + int32(b[i]-'0')
+	if frac == 0 && expBits > 1 {
+		c, exp := dragonboxIrregular(expBits)
+		if exp <= 0 {
+			return inlineDecimal(uint128{lo: c}, exp, neg), nil
+		}
+		return fromFloat64PositiveExp(c, exp, neg)
 	}
-	if expNeg {
-		exp = -exp
+	var sig uint64
+	var binExp int
+	if expBits == 0 {
+		sig = frac
+		binExp = -1074
+	} else {
+		sig = frac | 1<<52
+		binExp = expBits - 1075
 	}
-	exp -= frac
-	if exp <= 0 {
-		return inlineDecimal(uint128{lo: c}, exp, neg), nil
+	// Scale by 10^q where q = -floor(binExp * log10(2)) so the rounding
+	// interval width D = 2^binExp * 10^q lies in [1, 10). Pre-shifting
+	// uz = (2*sig + 1) << sh (sh = 128 - beta = binExp + (q*217706)>>16 ∈ [0, 3])
+	// aligns the binary point at bit 128: Z = uz * M1 / 2^128,
+	// D = M1 << (sh + 1) / 2^128, and a multiple of 10 (10*r, r = zi/10) lies
+	// in [X, Z] iff (Z - 10*r) <= D.
+	q := -((binExp * 315653) >> 20)
+	entry := tables.Float64Power(q - tables.Float64TableMin)
+	mlo1, carry := bits.Add64(entry[1], 1, 0)
+	mhi1 := entry[0] + carry
+	sh := uint(binExp+(q*217706)>>16) & 3
+	sh1 := sh + 1 // ∈ [1, 4]
+	rsh1 := (64 - sh1) & 63
+
+	uz := (sig<<1 | 1) << sh
+	h0, z0 := bits.Mul64(uz, mlo1)
+	h1, l1 := bits.Mul64(uz, mhi1)
+	z1, c1 := bits.Add64(h0, l1, 0)
+	zi := h1 + c1
+
+	r := zi / 10
+	rem := zi - r*10
+	dInt := mhi1 >> rsh1
+
+	hasMul10 := false
+	if rem < dInt {
+		// Multiple of 10 strictly above lower endpoint; exclude only when
+		// rem == 0 hits an excluded upper endpoint (odd sig and exact Z).
+		hasMul10 = rem != 0 || sig&1 == 0 || z1 != 0 || z0 > uz
+	} else if rem == dInt {
+		// Tie on integer part of (Z - 10*r) vs D: compare fractional parts
+		// (z1, z0) against (dFrac, dLo) = low 128 bits of M1 << (sh + 1).
+		dLo := mlo1 << sh1
+		dFrac := mhi1<<sh1 | mlo1>>rsh1
+		x0, bx := bits.Sub64(z0, dLo, 0)
+		x1, bx := bits.Sub64(z1, dFrac, bx)
+		hasMul10 = bx != 0 || (sig&1 == 0 && x1 == 0 && x0 <= uz-(uint64(2)<<sh))
 	}
+
+	if hasMul10 {
+		dexp := int32(1 - q)
+		if r&1 == 0 {
+			// Since 10^k = 2^k*5^k, tz10(r) <= tz2(r); testing tz = min(tz2(r), 15)
+			// strips all trailing zeros in one multiply whenever the reduced
+			// significand is odd (including 0.1, 1e-6, 12345.67).
+			tz := bits.TrailingZeros64(r)
+			if tz > 15 {
+				tz = 15
+			}
+			e := inv5Pow[tz&15]
+			if qt := (r >> uint(tz)) * e.inv; qt <= e.maxQ {
+				r = qt
+				dexp += int32(tz)
+			} else {
+				r, dexp = stripTrailingZeros15(r, dexp)
+			}
+		}
+		if dexp <= 0 {
+			return inlineDecimal(uint128{lo: r}, dexp, neg), nil
+		}
+		return fromFloat64PositiveExp(r, dexp, neg)
+	}
+
+	// No multiple of 10 in the rounding interval: compute V = Z - D/2 and
+	// round to nearest integer, ties to even.
+	dLo := mlo1 << sh1
+	dFrac := mhi1<<sh1 | mlo1>>rsh1
+	ms0 := dLo>>1 | dFrac<<63
+	ms1 := dFrac>>1 | dInt<<63
+	ms2 := dInt >> 1
+	p0, bp := bits.Sub64(z0, ms0, 0)
+	p1, bp := bits.Sub64(z1, ms1, bp)
+	yi := zi - ms2 - bp
+	if p1 > 1<<63 || (p1 == 1<<63 && (p0 > uz-(uint64(1)<<sh) || yi&1 != 0)) {
+		yi++
+	}
+	dexp := int32(-q)
+	if dexp <= 0 {
+		return inlineDecimal(uint128{lo: yi}, dexp, neg), nil
+	}
+	return fromFloat64PositiveExp(yi, dexp, neg)
+}
+
+// stripTrailingZeros15 strips up to 15 trailing decimal zeros from even r < 10^16.
+//
+//go:noinline
+func stripTrailingZeros15(r uint64, dexp int32) (uint64, int32) {
+	if q8 := bits.RotateLeft64(r*0xc767074b22e90e21, -8); q8 <= math.MaxUint64/100_000_000 {
+		r = q8
+		dexp += 8
+	}
+	if q4 := bits.RotateLeft64(r*0xd288ce703afb7e91, -4); q4 <= math.MaxUint64/10_000 {
+		r = q4
+		dexp += 4
+	}
+	if q2 := bits.RotateLeft64(r*0x8f5c28f5c28f5c29, -2); q2 <= math.MaxUint64/100 {
+		r = q2
+		dexp += 2
+	}
+	if q1 := bits.RotateLeft64(r*0xcccccccccccccccd, -1); q1 <= math.MaxUint64/10 {
+		r = q1
+		dexp++
+	}
+	return r, dexp
+}
+
+//go:noinline
+func fromFloat64Nonfinite() (Decimal, error) {
+	return Decimal{}, newError("FromFloat64", ErrConversionSyntax)
+}
+
+//go:noinline
+func fromFloat64PositiveExp(c uint64, exp int32, neg bool) (Decimal, error) {
 	if w, ok := inlineScale(uint128{lo: c}, uint64(exp)); ok {
 		return inlineDecimal(w, 0, neg), nil
 	}
@@ -215,6 +292,78 @@ func FromFloat64(f float64) (Decimal, error) {
 		return Decimal{}, err
 	}
 	return padded, nil
+}
+
+// dragonboxScale192 returns floor(u*(M+1)/2^beta) and whether the remainder
+// is at most u (exact integer) for beta ∈ [124, 130] and u < 2^55.
+func dragonboxScale192(u, mhi, mlo uint64, beta uint) (quo uint64, exact bool) {
+	h0, l0 := bits.Mul64(u, mlo)
+	h1, l1 := bits.Mul64(u, mhi)
+	p0, c0 := bits.Add64(l0, u, 0)
+	p1, c1 := bits.Add64(h0, l1, c0)
+	p2 := h1 + c1
+	if beta >= 128 {
+		s := (beta - 128) & 63
+		quo = p2 >> s
+		exact = p2&(uint64(1)<<s-1) == 0 && p1 == 0 && p0 <= u
+		return quo, exact
+	}
+	s := (128 - beta) & 63
+	quo = p2<<s | p1>>((64-s)&63)
+	exact = p1<<s == 0 && p0 <= u
+	return quo, exact
+}
+
+// dragonboxIrregular handles the 2045 normal powers of two (frac == 0,
+// expBits > 1), whose lower rounding interval is half the width of the upper.
+//
+//go:noinline
+func dragonboxIrregular(expBits int) (c uint64, exp int32) {
+	const u4 = uint64(1) << 54 // 4 * (1 << 52)
+	binExp := expBits - 1075
+	// Scale by 10^q where q = -floor(binExp*log10(2) - log10(4/3)) so the
+	// irregular interval width (3/4)*2^binExp*10^q lies in [1, 10).
+	q := -((binExp*315653 - 131008) >> 20)
+	entry := tables.Float64Power(q - tables.Float64TableMin)
+	mhi, mlo := entry[0], entry[1]
+	s := float64PowerExponent(int64(q))
+	beta := uint(-(int64(binExp-2) + int64(q) + s))
+
+	xi, xExact := dragonboxScale192(u4-1, mhi, mlo, beta)
+	zi, _ := dragonboxScale192(u4+2, mhi, mlo, beta)
+	// sig = 1<<52 is always even, so both interval endpoints are included.
+	r := zi / 10
+	if r*10 > xi || (r*10 == xi && xExact) {
+		dexp := int32(1 - q)
+		if r&1 == 0 {
+			if q8 := bits.RotateLeft64(r*0xc767074b22e90e21, -8); q8 <= math.MaxUint64/100_000_000 {
+				r = q8
+				dexp += 8
+			}
+			if q4 := bits.RotateLeft64(r*0xd288ce703afb7e91, -4); q4 <= math.MaxUint64/10_000 {
+				r = q4
+				dexp += 4
+			}
+			if q2 := bits.RotateLeft64(r*0x8f5c28f5c28f5c29, -2); q2 <= math.MaxUint64/100 {
+				r = q2
+				dexp += 2
+			}
+			if q1 := bits.RotateLeft64(r*0xcccccccccccccccd, -1); q1 <= math.MaxUint64/10 {
+				r = q1
+				dexp++
+			}
+		}
+		return r, dexp
+	}
+	y2, y2Exact := dragonboxScale192(u4, mhi, mlo, beta-1)
+	yi := y2 >> 1
+	if y2&1 != 0 && (!y2Exact || yi&1 != 0) {
+		yi++
+	}
+	if yi < xi || (yi == xi && !xExact) {
+		yi = xi + 1
+	}
+	return yi, int32(-q)
 }
 
 // FromFloat64Exact returns the exact decimal value of a finite f, its full
@@ -231,96 +380,160 @@ func FromFloat64Exact(f float64) (Decimal, error) {
 	if m == 0 {
 		return Decimal{}, nil
 	}
-	var buf [binary64Limbs]uint32
+	if e >= 0 {
+		if int64(bits.Len64(m))+e <= 128 {
+			if e == 0 {
+				return inlineDecimal(uint128{lo: m}, 0, negative), nil
+			}
+			if e < 64 {
+				s := uint(e)
+				return inlineDecimal(uint128{lo: m << s, hi: m >> (64 - s)}, 0, negative), nil
+			}
+			return inlineDecimal(uint128{hi: m << uint(e-64)}, 0, negative), nil
+		}
+	} else if e >= -27 {
+		// m < 2^53 is odd and 5^(-e) <= 5^27 < 2^63, so m*5^(-e) < 2^116 fits
+		// in uint128 and is odd (no trailing decimal zeros).
+		hi, lo := bits.Mul64(m, float64Fives[uint(-e)])
+		return inlineDecimal(uint128{lo: lo, hi: hi}, int32(e), negative), nil
+	}
+	return fromFloat64ExactSlow(negative, m, e, op)
+}
+
+//go:noinline
+func fromFloat64ExactSlow(negative bool, m uint64, e int64, op string) (Decimal, error) {
+	var buf [binary64Limbs]uint64
 	x, exponent, _ := expandDyadicPoint(&buf, m, e)
 	return divPublish(divOutcome{r: x, exponent: exponent}, negative, 0, limits{}, op)
 }
 
 // FromFloat64ToExponent rounds the exact value of a finite f once to the
-// given exponent under mode, the shape of SQL CAST(DOUBLE AS DECIMAL(p,s)):
-// FromFloat64ToExponent(2.675, -2, TiesToEven) is 2.67 because the double
-// lies below the tie. Results, Conditions and error identities equal
-// FromRatToExponent of the double's exact rational, except physical
-// admission, which is path-specific. The exact expansion (at most 767
-// digits) lives on the stack, so 1e-300 at exponent −2 is a 0.00 without
-// heap allocation, and results of at most 38 digits allocate nothing.
-func FromFloat64ToExponent(f float64, exponent int32, mode RoundingMode) (Decimal, Conditions, error) {
-	if d, events, ok := float64ToExponentInline(f, exponent, mode); ok {
-		return d, events, nil
+// given exponent under c's rounding mode, traps, and budget (without applying
+// c's precision or guards to the target).
+func (c Context) FromFloat64ToExponent(f float64, exponent int32) (Decimal, Conditions, error) {
+	budget := c.limits()
+	if f == 0 && c.rounding <= Exact && budget == (limits{}) {
+		return contextOutcome(inlineDecimal(uint128{}, exponent, false), 0, c.traps, "Context.FromFloat64ToExponent")
 	}
-	return fromFloat64ToExponent(f, exponent, mode, limits{}, "FromFloat64ToExponent")
-}
-
-// FromFloat64ToExponentWithBudget is FromFloat64ToExponent with copied
-// quotas: the charge B is 87 work units per expansion pass plus one per
-// padded limb, the whole tariff is W = B + 2N + 1 for an N-digit result,
-// and MaxDigits caps N. Every quota is checked before the
-// result is allocated.
-func FromFloat64ToExponentWithBudget(f float64, exponent int32, mode RoundingMode, budget Budget) (Decimal, Conditions, error) {
-	if d, events, ok := float64ToExponentInline(f, exponent, mode); ok && float64ToExponentAdmitted(f, exponent, d, budget.arith()) {
-		return d, events, nil
+	if budget.MaxWork == 0 || budget.MaxWork >= 1 {
+		if d, events, ok := float64ToExponentInline(f, exponent, c.rounding); ok {
+			if budget.MaxDigits != 0 && d.CoefficientDigits() > budget.MaxDigits {
+				return Decimal{}, 0, budgetError("Context.FromFloat64ToExponent", AxisDigits, budget.MaxDigits)
+			}
+			return contextOutcome(d, events, c.traps, "Context.FromFloat64ToExponent")
+		}
 	}
-	return fromFloat64ToExponent(f, exponent, mode, budget.arith(), "FromFloat64ToExponentWithBudget")
+	result, events, err := fromFloat64ToExponent(f, exponent, c.rounding, budget, "Context.FromFloat64ToExponent")
+	if err != nil {
+		return Decimal{}, 0, err
+	}
+	return contextOutcome(result, events, c.traps, "Context.FromFloat64ToExponent")
 }
 
 // float64ToExponentInline is the unbudgeted FromFloat64ToExponent of a
-// finite nonzero f = ±m·2^e at a target −19 ≤ t ≤ 0, the shape of a cast to
-// DECIMAL(p,s): the value in units of 10^t is m·10^−t·2^e, whose integer
-// part and half class are a shift of the product m·10^−t < 2^117 instead of
-// a limb expansion of 5^−e. The rounding is roundToExponent's rule at ideal
-// exponent 0. ok is false for zero, non-finite values, an Exact refusal, an
-// unknown mode, a left shift leaving 128 bits and every other target; the
-// general path owns those and every budget.
+// finite nonzero f = ±m·2^e at a target −19 ≤ t ≤ 19: for t ≤ 0 the value in
+// units of 10^t is m·10^−t·2^e (shift of a 117-bit product); for t > 0 it
+// divides the 128-bit integer or integer+fraction part by 10^t without limb
+// expansion. ok is false for zero, non-finite values, an Exact refusal, an
+// unknown mode, shifts leaving 128 bits, and every other target.
 func float64ToExponentInline(f float64, target int32, mode RoundingMode) (Decimal, Conditions, bool) {
-	if target > 0 || target < -19 || mode > Exact || float64Nonfinite(f) {
+	if target > 19 || target < -19 || mode > Exact || float64Nonfinite(f) {
 		return Decimal{}, 0, false
 	}
 	negative, m, e := binary64Parts(f)
 	if m == 0 {
 		return Decimal{}, 0, false
 	}
-	hi, lo := bits.Mul64(m, pow10Words[-target])
 	var q uint128
 	class := divExactClass
-	switch {
-	case e >= 0:
-		width := int64(bits.Len64(lo))
-		if hi != 0 {
-			width = 64 + int64(bits.Len64(hi))
-		}
-		if width+e > 128 {
-			return Decimal{}, 0, false
-		}
-		if e >= 64 {
-			q = uint128{hi: lo << uint(e-64)}
-		} else {
-			q = uint128{lo: lo << uint(e), hi: hi<<uint(e) | lo>>(64-uint(e))}
-		}
-	case e <= -128:
-		class = divBelow // 0 < m·10^−t < 2^117 ≤ 2^(−e−1)
-	default:
-		k := uint(-e)
-		var rhi, rlo, halfHi, halfLo uint64 // the discarded low k bits and 2^(k−1)
-		if k >= 64 {
-			q = uint128{lo: hi >> (k - 64)}
-			rhi, rlo = hi&(1<<(k-64)-1), lo
-			if k == 64 {
-				halfLo = 1 << 63
-			} else {
-				halfHi = 1 << (k - 65)
-			}
-		} else {
-			q = uint128{lo: lo>>k | hi<<(64-k), hi: hi >> k}
-			rlo, halfLo = lo&(1<<k-1), 1<<(k-1)
-		}
+	if target > 0 {
+		t := int(target)
+		half := pow10Words[t] >> 1
 		switch {
-		case rhi|rlo == 0:
-		case rhi < halfHi || rhi == halfHi && rlo < halfLo:
+		case e >= 0:
+			if int64(bits.Len64(m))+e > 128 {
+				return Decimal{}, 0, false
+			}
+			var u uint128
+			if e == 0 {
+				u = uint128{lo: m}
+			} else if e < 64 {
+				u = uint128{lo: m << uint(e), hi: m >> (64 - uint(e))}
+			} else {
+				u = uint128{hi: m << uint(e-64)}
+			}
+			var rem uint64
+			q, rem = divPow10Wide(u, t)
+			switch {
+			case rem == 0:
+			case rem < half:
+				class = divBelow
+			case rem == half:
+				class = divHalfClass
+			default:
+				class = divAbove
+			}
+		case e <= -51:
+			// |f| < 2^(53-51) = 4 < 5 <= 0.5*10^target for target >= 1.
 			class = divBelow
-		case rhi == halfHi && rlo == halfLo:
-			class = divHalfClass
 		default:
-			class = divAbove
+			k := uint(-e)
+			intPart := m >> k
+			fracRem := m & (uint64(1)<<k - 1)
+			qLo, rem := divPow10Word(intPart, t)
+			q = uint128{lo: qLo}
+			switch {
+			case rem == 0 && fracRem == 0:
+			case rem < half:
+				class = divBelow
+			case rem == half && fracRem == 0:
+				class = divHalfClass
+			default:
+				class = divAbove
+			}
+		}
+	} else {
+		hi, lo := bits.Mul64(m, pow10Words[-target])
+		switch {
+		case e >= 0:
+			width := int64(bits.Len64(lo))
+			if hi != 0 {
+				width = 64 + int64(bits.Len64(hi))
+			}
+			if width+e > 128 {
+				return Decimal{}, 0, false
+			}
+			if e >= 64 {
+				q = uint128{hi: lo << uint(e-64)}
+			} else {
+				q = uint128{lo: lo << uint(e), hi: hi<<uint(e) | lo>>(64-uint(e))}
+			}
+		case e <= -128:
+			class = divBelow // 0 < m·10^−t < 2^117 ≤ 2^(−e−1)
+		default:
+			k := uint(-e)
+			var rhi, rlo, halfHi, halfLo uint64 // the discarded low k bits and 2^(k−1)
+			if k >= 64 {
+				q = uint128{lo: hi >> (k - 64)}
+				rhi, rlo = hi&(1<<(k-64)-1), lo
+				if k == 64 {
+					halfLo = 1 << 63
+				} else {
+					halfHi = 1 << (k - 65)
+				}
+			} else {
+				q = uint128{lo: lo>>k | hi<<(64-k), hi: hi >> k}
+				rlo, halfLo = lo&(1<<k-1), 1<<(k-1)
+			}
+			switch {
+			case rhi|rlo == 0:
+			case rhi < halfHi || rhi == halfHi && rlo < halfLo:
+				class = divBelow
+			case rhi == halfHi && rlo == halfLo:
+				class = divHalfClass
+			default:
+				class = divAbove
+			}
 		}
 	}
 	var events Conditions
@@ -330,6 +543,8 @@ func float64ToExponentInline(f float64, target int32, mode RoundingMode) (Decima
 			return Decimal{}, 0, false
 		}
 		events = Inexact | Rounded
+	} else if target > 0 {
+		events = Rounded
 	}
 	guard, sticky := class.guardSticky()
 	up := contextRoundUp(mode, negative, guard, sticky, uint32(q.lo&1))
@@ -339,33 +554,9 @@ func float64ToExponentInline(f float64, target int32, mode RoundingMode) (Decima
 	if up {
 		var carry uint64
 		q.lo, carry = bits.Add64(q.lo, 1, 0)
-		q.hi += carry // q < 2^117 here: an exact left shift never rounds up
+		q.hi += carry // q < 2^117 (t <= 0) or q < 2^125 (t >= 1): never wraps
 	}
 	return inlineDecimal(q, target, negative), events, true
-}
-
-// float64ToExponentAdmitted reports whether budget admits the general
-// path's conversion of a finite nonzero f whose result d the inline path
-// produced: the result's digit count N against MaxDigits, and the whole
-// tariff W = B + 2N + 1 against MaxWork, with B the expansion passes and
-// padded limbs fromFloat64ToExponent charges for f's exponent and the
-// target. Those are its final checks; the earlier ones compare B alone, and
-// for a padded value the same N and W, so a budget this admits is never
-// refused there, and one it does not admit is refused there.
-func float64ToExponentAdmitted(f float64, target int32, d Decimal, budget limits) bool {
-	if budget.MaxDigits|budget.MaxWork == 0 {
-		return true
-	}
-	_, _, e := binary64Parts(f)
-	var pad uint64
-	if x := min(e, 0); int64(target) < x {
-		pad = uint64(x - int64(target))
-	}
-	n := uint64(1)
-	if !d.isZero() {
-		n = inlineDigits(d.words)
-	}
-	return budget.admits(n, binary64Passes(e)*binary64Limbs+(pad+8)/9+2*n+1)
 }
 
 func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget limits, op string) (Decimal, Conditions, error) {
@@ -385,27 +576,33 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 	if t < x {
 		pad = uint64(x - t)
 	}
-	charge, ok := arithmeticAdd(binary64Passes(e)*binary64Limbs, (pad+8)/9)
-	if !ok || budget.MaxWork != 0 && charge > budget.MaxWork {
+	charge, ok := arithmeticAdd(binary64Passes(e)*binary64TariffLimbs, (pad+8)/9)
+	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
 	}
-	var buf [binary64Limbs]uint32
+	if err := budget.checkWork(op, charge, true); err != nil {
+		return Decimal{}, 0, err
+	}
+	var buf [binary64Limbs]uint64
 	limbs, x, _ := expandDyadicPoint(&buf, m, e)
 	if pad == 0 {
 		r, class := dropDigits(limbs, divExactClass, uint64(t-x))
 		return finishToExponent(r, class, t, 0, negative, mode, charge, budget, op)
 	}
 	digits, ok := arithmeticAdd(limbsDigits(limbs), pad)
-	if !ok || !admitted(budget.MaxDigits, digits, true) {
+	if !ok {
 		return contextFailure(op, ErrInsufficientStorage)
+	}
+	if err := budget.checkDigits(op, digits, true); err != nil {
+		return Decimal{}, 0, err
 	}
 	// The padded value is exact, so its digit count is final: the whole
 	// tariff W = B + 2N + 1 is checked before any allocation.
 	if budget.MaxWork != 0 && !contextFinalWork(charge, digits, budget.MaxWork) {
-		return contextFailure(op, ErrInsufficientStorage)
+		return Decimal{}, 0, budgetError(op, AxisWork, budget.MaxWork)
 	}
-	count := 1 + (digits-1)/9
-	var r []uint32
+	count := digitLimbs(digits)
+	var r []uint64
 	if count < binary64Limbs {
 		r = buf[:count] // in place; a padded value is exact and never carries
 	} else {
@@ -414,108 +611,257 @@ func fromFloat64ToExponent(f float64, target int32, mode RoundingMode, budget li
 		if !ok || !ratAdmitted(0, twice) {
 			return contextFailure(op, ErrInsufficientStorage)
 		}
-		r = make([]uint32, count, count+1)
+		if err := budget.checkAlloc(op, (count+1)*8); err != nil {
+			return Decimal{}, 0, err
+		}
+		r = make([]uint64, count, count+1)
 	}
 	return finishToExponent(padLimbs(r, limbs, pad), divExactClass, t, 0, negative, mode, charge, budget, op)
 }
 
 // padLimbs writes X·10^pad into r, which holds exactly the padded limbs and
 // may alias X's buffer (X then occupies r's low limbs): it multiplies by
-// 10^(pad mod 9) in place, then moves the limbs up by pad/9 and clears the
+// 10^(pad mod 18) in place, then moves the limbs up by pad/18 and clears the
 // vacated low limbs. It returns r trimmed with its spare capacity.
-func padLimbs(r, x []uint32, pad uint64) []uint32 {
+func padLimbs(r, x []uint64, pad uint64) []uint64 {
 	return shiftLimbsLeft(r, copy(r, x), pad)
 }
 
-// FromFloat64WithContext rounds the exact value of a finite f once to the
-// context precision with its guards and traps: the IEEE 754 convertFormat
-// from binary64 to a decimal format such as Decimal64Context. Results,
-// Conditions and error identities equal FromRatWithContext of the double's
-// exact rational, except physical admission, which is path-specific. The
-// expansion is bounded by 767 digits, but a guarded overflow publishes the
-// context's largest value, whose p digits are bounded only by the precision;
-// a budget on the context caps them. Precision 0 converts exactly.
-func FromFloat64WithContext(f float64, ctx Context) (Decimal, Conditions, error) {
-	return fromFloat64Context(f, ctx, ctx.arith, "FromFloat64WithContext", false)
+// FromFloat64 rounds the exact value of a finite f once to c's precision with
+// c's mode, guards, traps, and budget: the IEEE 754 convertFormat from
+// binary64 to a decimal format such as Decimal64(). ExactContext (precision 0)
+// converts exactly.
+func (c Context) FromFloat64(f float64) (Decimal, Conditions, error) {
+	return fromFloat64Context(f, c, c.limits(), "Context.FromFloat64", false)
 }
 
 // float64ContextInlineShape reports whether the word division serves a
 // fraction ±m·2^e at the precision: a one-word denominator 2^−e, −63 ≤ e <
-// 0, and a finite precision the inline division kernel rounds to. An
-// integer's expansion is short, and stays with the exact expansion.
+// 0, and a finite precision the inline division kernel rounds to.
 func float64ContextInlineShape(e int64, precision uint32) bool {
 	return e < 0 && e >= -63 && precision != 0 && precision <= inlineDivMaxPrecision
 }
 
 // float64ContextInline is fromFloat64Context for a fraction ±m·2^e, m odd,
-// of float64ContextInlineShape, whose exact rational is the one-word m over
-// the one-word 2^−e. DivWithContext's inline kernel rounds that quotient at
-// ideal exponent 0, which is the exact expansion's finisher: a value that
-// fits the precision keeps the expansion's exponent e, since m·5^−e has no
-// trailing zero to strip, and a longer one is rounded once from the same
-// truncated quotient and class. A budget is admitted by the general path's
-// only checks, the result's N digits and W = B + 2N + 1 with B the
-// expansion passes of e, when the result carries no error. ok is false
-// wherever the kernel defers and for every other budget.
-//
-//go:noinline
+// of float64ContextInlineShape.
 func float64ContextInline(negative bool, m uint64, e int64, ctx *Context, budget limits, op string) (Decimal, Conditions, error, bool) {
-	result, conditions, err, ok := inlineDivContext(inlineDecimal(uint128{lo: m}, 0, negative), inlineDecimal(uint128{lo: 1 << uint(-e)}, 0, false), ctx, op)
+	if budget.MaxWork != 0 && budget.MaxWork < 1 {
+		return Decimal{}, 0, nil, false
+	}
+	return inlineDivContext(inlineDecimal(uint128{lo: m}, 0, negative), inlineDecimal(uint128{lo: 1 << uint(-e)}, 0, false), ctx, budget.MaxDigits, op)
+}
+
+// shiftRight192 returns floor(x / 2^shift) as uint128, whether all shifted-out
+// bits are zero (exact), and ok=false if the quotient overflows 128 bits.
+func shiftRight192(x [3]uint64, shift uint) (q uint128, exact, ok bool) {
+	switch {
+	case shift >= 192:
+		return uint128{}, x[0]|x[1]|x[2] == 0, true
+	case shift >= 128:
+		s := shift - 128
+		q.lo = x[2] >> s
+		exact = x[0]|x[1] == 0 && x[2]&(uint64(1)<<s-1) == 0
+		return q, exact, true
+	case shift >= 64:
+		s := shift - 64
+		if s == 0 {
+			return uint128{lo: x[1], hi: x[2]}, x[0] == 0, true
+		}
+		q = uint128{lo: x[1]>>s | x[2]<<(64-s), hi: x[2] >> s}
+		exact = x[0] == 0 && x[1]&(uint64(1)<<s-1) == 0
+		return q, exact, true
+	case shift == 0:
+		if x[2] != 0 {
+			return uint128{}, false, false
+		}
+		return uint128{lo: x[0], hi: x[1]}, true, true
+	default: // 1 <= shift < 64
+		if x[2]>>shift != 0 {
+			return uint128{}, false, false
+		}
+		rs := 64 - shift
+		q = uint128{
+			lo: x[0]>>shift | x[1]<<rs,
+			hi: x[1]>>shift | x[2]<<rs,
+		}
+		exact = x[0]&(uint64(1)<<shift-1) == 0
+		return q, exact, true
+	}
+}
+
+// float64ContextScaleInline rounds ±m·2^e (m odd, 1 ≤ m < 2^53, e ∈ [-1074, 971])
+// to ctx for any inline precision 1 ≤ p ≤ 38 across all binary64 exponents by
+// scaling directly against the 128-bit power-of-five table (with a direct
+// uint128 fast path for small exact integers and dyadics). It defers (ok=false)
+// whenever the 192-bit enclosure straddles an integer or half-integer boundary.
+func float64ContextScaleInline(negative bool, m uint64, e int64, ctx *Context, budget limits, op string) (Decimal, Conditions, error, bool) {
+	if ctx.precision == 0 || ctx.precision > inlineDivMaxPrecision {
+		return Decimal{}, 0, nil, false
+	}
+	if budget.MaxWork != 0 && budget.MaxWork < 1 {
+		return Decimal{}, 0, nil, false
+	}
+	p := int64(ctx.precision)
+	var etiny int64
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (p - 1)
+	}
+	// Small exact integers and dyadic fractions that already fit in 127 bits.
+	if e >= 0 {
+		if int64(bits.Len64(m))+e <= 127 {
+			var q uint128
+			if e == 0 {
+				q = uint128{lo: m}
+			} else if e < 64 {
+				s := uint(e)
+				q = uint128{lo: m << s, hi: m >> (64 - s)}
+			} else {
+				q = uint128{hi: m << uint(e-64)}
+			}
+			if result, conditions, err, ok := finishContextInline(q, divExactClass, 0, etiny, 0, negative, ctx, budget.MaxDigits, op); ok {
+				return result, conditions, err, true
+			}
+		}
+	} else if e >= -27 {
+		hi, lo := bits.Mul64(m, float64Fives[uint(-e)])
+		if hi>>63 == 0 {
+			if result, conditions, err, ok := finishContextInline(uint128{lo: lo, hi: hi}, divExactClass, e, etiny, 0, negative, ctx, budget.MaxDigits, op); ok {
+				return result, conditions, err, true
+			}
+		}
+	}
+
+	// General all-exponent scaling: 2^(L-1+e) <= m·2^e < 2^(L+e), so
+	// floor(log10(m·2^e)) is low or low+1.
+	low := ((int64(bits.Len64(m)) - 1 + e) * 315653) >> 20
+	tPrime := low - p + 1
+	if ctx.guarded() {
+		if low > int64(ctx.emax) {
+			return Decimal{}, 0, nil, false
+		}
+		if tPrime < etiny {
+			tPrime = etiny
+		}
+	}
+	qExp := -tPrime
+	if qExp < tables.Float64TableMin || qExp > tables.Float64TableMax {
+		return Decimal{}, 0, nil, false
+	}
+	entry := tables.Float64Power(int(qExp - tables.Float64TableMin))
+	h0, l0 := bits.Mul64(m, entry[1])
+	h1, l1 := bits.Mul64(m, entry[0])
+	mid, c := bits.Add64(h0, l1, 0)
+	lo := [3]uint64{l0, mid, h1 + c}
+	scale := e + qExp + float64PowerExponent(qExp)
+	if scale >= 0 {
+		return Decimal{}, 0, nil, false
+	}
+	shift := uint(-(scale + 1))
+	cellLo, onLo, ok := shiftRight192(lo, shift)
 	if !ok {
 		return Decimal{}, 0, nil, false
 	}
-	if budget != (limits{}) {
-		digits := uint64(1)
-		if !result.isZero() {
-			digits = inlineDigits(result.words)
+	var class divHalf
+	if float64PowerExact(qExp) {
+		switch {
+		case onLo && cellLo.lo&1 == 0:
+			class = divExactClass
+		case onLo:
+			class = divHalfClass
+		case cellLo.lo&1 == 0:
+			class = divBelow
+		default:
+			class = divAbove
 		}
-		if err != nil || !budget.admits(digits, binary64Passes(e)*binary64Limbs+2*digits+1) {
+	} else {
+		hi0, hc := bits.Add64(lo[0], m, 0)
+		hi1, hc := bits.Add64(lo[1], 0, hc)
+		hi := [3]uint64{hi0, hi1, lo[2] + hc}
+		cellHi, _, ok := shiftRight192(hi, shift)
+		if !ok || cellLo != cellHi {
 			return Decimal{}, 0, nil, false
 		}
+		if cellLo.lo&1 == 0 {
+			class = divBelow
+		} else {
+			class = divAbove
+		}
 	}
-	return result, conditions, err, true
+	q128 := uint128{lo: cellLo.lo>>1 | cellLo.hi<<63, hi: cellLo.hi >> 1}
+	if q128 == (uint128{}) {
+		return Decimal{}, 0, nil, false
+	}
+	return finishContextInline(q128, class, tPrime, etiny, 0, negative, ctx, budget.MaxDigits, op)
 }
 
-// fromFloat64Context is the FromFloat64WithContext kernel. Public entry
-// points pass expand=false. expand=true takes the exact expansion for
-// every value: only tests pass it, as the reference the word division is
-// pinned against.
+// fromFloat64Context is the Context.FromFloat64 kernel. Public entry points
+// pass expand=false.
 func fromFloat64Context(f float64, ctx Context, budget limits, op string, expand bool) (Decimal, Conditions, error) {
 	if float64Nonfinite(f) {
 		return syntaxFailure(op)
 	}
 	negative, m, e := binary64Parts(f)
 	if m == 0 {
+		if budget == (limits{}) {
+			return Decimal{}, 0, nil
+		}
 		return ratZero(0, budget, op)
 	}
-	if !expand && float64ContextInlineShape(e, ctx.precision) {
-		if result, conditions, err, ok := float64ContextInline(negative, m, e, &ctx, budget, op); ok {
-			return result, conditions, err
+	if !expand {
+		if ctx.precision != 0 {
+			if result, conditions, err, ok := float64ContextScaleInline(negative, m, e, &ctx, budget, op); ok {
+				return result, conditions, err
+			}
+			if float64ContextInlineShape(e, ctx.precision) {
+				if result, conditions, err, ok := float64ContextInline(negative, m, e, &ctx, budget, op); ok {
+					return result, conditions, err
+				}
+			}
+		} else if budget == (limits{}) {
+			if e >= 0 && int64(bits.Len64(m))+e <= 128 {
+				if e == 0 {
+					return inlineDecimal(uint128{lo: m}, 0, negative), 0, nil
+				}
+				if e < 64 {
+					s := uint(e)
+					return inlineDecimal(uint128{lo: m << s, hi: m >> (64 - s)}, 0, negative), 0, nil
+				}
+				return inlineDecimal(uint128{hi: m << uint(e-64)}, 0, negative), 0, nil
+			}
+			if e < 0 && e >= -27 {
+				hi, lo := bits.Mul64(m, float64Fives[uint(-e)])
+				return inlineDecimal(uint128{lo: lo, hi: hi}, int32(e), negative), 0, nil
+			}
 		}
 	}
-	charge := binary64Passes(e) * binary64Limbs
-	var buf [binary64Limbs]uint32
-	limbs, x, _ := expandDyadicPoint(&buf, m, e)
+	return fromFloat64ContextExpand(negative, m, e, &ctx, budget, op)
+}
+
+//go:noinline
+func fromFloat64ContextExpand(negative bool, m uint64, e int64, ctx *Context, budget limits, op string) (Decimal, Conditions, error) {
+	charge := binary64Passes(e) * binary64TariffLimbs
+	var buf [binary64Limbs]uint64
+	ls, x, _ := expandDyadicPoint(&buf, m, e)
 	if ctx.precision == 0 {
-		result, err := finishExact(limbs, x, uint64(-x), negative, charge, budget, op)
+		result, err := finishExact(ls, x, uint64(-x), negative, charge, budget, op)
 		return result, 0, err
 	}
 	precision := int64(ctx.precision)
 	var etiny int64
-	if ctx.guarded {
-		etiny = int64(ctx.guards.Emin) - (precision - 1)
+	if ctx.guarded() {
+		etiny = int64(ctx.emin) - (precision - 1)
 	}
-	digits := int64(limbsDigits(limbs))
+	digits := int64(limbsDigits(ls))
 	if digits <= precision {
 		// Exact first: the expansion already fits the precision.
-		return finishContext(limbs, divExactClass, x, etiny, 0, negative, &ctx, charge, budget, op)
+		return finishContext(ls, divExactClass, x, etiny, 0, negative, ctx, charge, budget, op)
 	}
 	tPrime := x + digits - precision
-	if ctx.guarded {
+	if ctx.guarded() {
 		tPrime = max(tPrime, etiny)
 	}
-	r, class := dropDigits(limbs, divExactClass, uint64(tPrime-x))
-	return finishContext(r, class, tPrime, etiny, 0, negative, &ctx, charge, budget, op)
+	r, class := dropDigits(ls, divExactClass, uint64(tPrime-x))
+	return finishContext(r, class, tPrime, etiny, 0, negative, ctx, charge, budget, op)
 }
 
 // dyadicWork counts an egress call's exact dyadic comparisons and the limb
@@ -538,7 +884,7 @@ type dyadicComparer struct {
 	work     dyadicWork
 }
 
-const dyadicPrefixLimbs = 90
+const dyadicPrefixLimbs = 45
 
 func newDyadicComparer(d Decimal) dyadicComparer {
 	c := dyadicComparer{view: coefficientViewOf(d), exponent: d.exponent()}
@@ -606,7 +952,7 @@ func (c *dyadicComparer) compare(m uint64, e int64) int {
 	if c.adjusted > low+1 {
 		return 1
 	}
-	var buf [binary64Limbs]uint32
+	var buf [binary64Limbs]uint64
 	limbs, x, products := expandDyadicPoint(&buf, m, e)
 	c.work.compares++
 	c.work.products += products
@@ -639,7 +985,8 @@ func (d Decimal) Float64() (float64, Conditions) {
 		if w == 0 {
 			return 0, 0
 		}
-		if e := d.exponent(); w < 1<<53 && e <= 0 && e >= -22 {
+		e := d.exponent()
+		if w < 1<<53 && e >= -22 && e <= 22 {
 			if e == 0 {
 				f := float64(w)
 				if d.negative() {
@@ -647,23 +994,44 @@ func (d Decimal) Float64() (float64, Conditions) {
 				}
 				return f, 0
 			}
-			k := uint(-e)
-			f := float64(w) / float64Pow10[k]
-			b := math.Float64bits(f)
-			m := b&(1<<52-1) | 1<<52
-			s := 1075 - int(b>>52) - int(k)
-			if s >= 1 && s <= 127 {
-				phi, plo := bits.Mul64(m, float64Fives[k])
-				var whi, wlo uint64
-				if s < 64 {
-					whi, wlo = w>>(64-uint(s)), w<<uint(s)
-				} else {
-					whi = w << (uint(s) - 64)
+			if e < 0 {
+				k := uint(-e)
+				f := float64(w) / float64Pow10[k]
+				b := math.Float64bits(f)
+				m := b&(1<<52-1) | 1<<52
+				s := 1075 - int(b>>52) - int(k)
+				if s >= 1 && s <= 127 {
+					phi, plo := bits.Mul64(m, float64Fives[k])
+					var whi, wlo uint64
+					if s < 64 {
+						whi, wlo = w>>(64-uint(s)), w<<uint(s)
+					} else {
+						whi = w << (uint(s) - 64)
+					}
+					var conditions Conditions
+					if phi != whi || plo != wlo {
+						up := phi > whi || phi == whi && plo > wlo
+						conditions = Inexact | Rounded | roundingDirection(up, d.negative())
+					}
+					if d.negative() {
+						f = -f
+					}
+					return f, conditions
 				}
+			} else {
+				k := uint(e)
+				f := float64(w) * float64Pow10[k]
+				b := math.Float64bits(f)
+				s := int(b>>52) - 1075 - int(k)
 				var conditions Conditions
-				if phi != whi || plo != wlo {
-					up := phi > whi || phi == whi && plo > wlo
-					conditions = Inexact | Rounded | roundingDirection(up, d.negative())
+				if s > 0 {
+					m := b&(1<<52-1) | 1<<52
+					phi, plo := bits.Mul64(w, float64Fives[k])
+					mhi, mlo := m>>(64-uint(s)), m<<uint(s)
+					if mhi != phi || mlo != plo {
+						up := mhi > phi || mhi == phi && mlo > plo
+						conditions = Inexact | Rounded | roundingDirection(up, d.negative())
+					}
 				}
 				if d.negative() {
 					f = -f
@@ -671,26 +1039,114 @@ func (d Decimal) Float64() (float64, Conditions) {
 				return f, conditions
 			}
 		}
+		if f, conditions, ok := float64EiselLemire(w, int64(e), d.negative()); ok {
+			return f, conditions
+		}
 	}
 	return d.float64Rounded(TiesToEven)
 }
 
-// Float64Rounded returns the double selected from d by mode, with the
-// Conditions of Float64. Overflow follows IEEE 754 §7.4: TowardZero gives
-// ±MaxFloat64, TowardPositiveInfinity gives +Inf or −MaxFloat64,
-// TowardNegativeInfinity gives +MaxFloat64 or −Inf, and the nearest modes
-// and AwayFromZero give ±Inf. So TowardNegativeInfinity and
-// TowardPositiveInfinity always bracket d with adjacent doubles. Exact
-// returns the double only when it equals d, and otherwise a
-// *Error trapping Inexact.
-func (d Decimal) Float64Rounded(mode RoundingMode) (float64, Conditions, error) {
-	const op = "Float64Rounded"
-	if mode > Exact {
+// Float64Approx returns the IEEE-754 binary64 value nearest d (ties to even),
+// returning ±Inf on overflow and ±0 on underflow (matching Float64's value
+// without computing Conditions). For exact small-scale (e ∈ [-22, +22],
+// w < 2^53) and 1-word decimals it skips the exactness-verification multiply.
+func (d Decimal) Float64Approx() float64 {
+	if d.slow == nil && d.words.hi == 0 {
+		w := d.words.lo
+		if w == 0 {
+			return 0
+		}
+		e := d.exponent()
+		if w < 1<<53 && e >= -22 && e <= 22 {
+			var f float64
+			switch {
+			case e == 0:
+				f = float64(w)
+			case e > 0:
+				f = float64(w) * float64Pow10[uint(e)]
+			default:
+				f = float64(w) / float64Pow10[uint(-e)]
+			}
+			if d.negative() {
+				f = -f
+			}
+			return f
+		}
+		q := int64(e)
+		if q >= -342 && q <= 308 {
+			lz := uint(bits.LeadingZeros64(w))
+			entry := tables.Float64Power(int(q - tables.Float64TableMin))
+			hi, _ := bits.Mul64(w<<lz, entry[0])
+			msb := hi >> 63
+			shift := uint(9 + msb)
+			mask := uint64(1)<<shift - 1
+			lowBits := hi & mask
+			mant54 := hi >> shift
+			if lowBits != mask && (lowBits != 0 || mant54&1 == 0) {
+				biasedExp := 1213 + int64(msb) + float64PowerExponent(q) + q - int64(lz)
+				if biasedExp >= 1 && biasedExp <= 2046 {
+					b := uint64(biasedExp-1)<<52 + (mant54 >> 1)
+					if mant54&1 != 0 {
+						b++
+					}
+					return float64WithSign(b, d.negative())
+				}
+			}
+		}
+	}
+	f, _ := d.float64Rounded(TiesToEven)
+	return f
+}
+
+// float64EiselLemire is a single-sided 128-bit Eisel–Lemire fast path for
+// 1-word nonzero decimals w·10^q (q ∈ [-342, 308]): one 64×64->128 multiply
+// against the high 64 bits of 5^q resolves 99.6% of normal-range values with
+// exact Conditions without a two-sided 192-bit enclosure.
+func float64EiselLemire(w uint64, q int64, negative bool) (float64, Conditions, bool) {
+	if q < -342 || q > 308 {
+		return 0, 0, false
+	}
+	lz := uint(bits.LeadingZeros64(w))
+	entry := tables.Float64Power(int(q - tables.Float64TableMin))
+	hi, _ := bits.Mul64(w<<lz, entry[0])
+	msb := hi >> 63
+	shift := uint(9 + msb)
+	mask := uint64(1)<<shift - 1
+	lowBits := hi & mask
+	if lowBits == 0 || lowBits == mask {
+		return 0, 0, false
+	}
+	biasedExp := 1213 + int64(msb) + float64PowerExponent(q) + q - int64(lz)
+	if biasedExp < 1 || biasedExp > 2046 {
+		return 0, 0, false
+	}
+	mant54 := hi >> shift
+	b := uint64(biasedExp-1)<<52 + (mant54 >> 1)
+	up := mant54&1 != 0
+	if up {
+		b++
+		if b == binary64Top {
+			f, conditions := float64Overflow(TiesToEven, negative)
+			return f, conditions, true
+		}
+	}
+	return float64WithSign(b, negative), Inexact | Rounded | roundingDirection(up, negative), true
+}
+
+// Float64 returns the float64 selected from d by c's rounding mode, with
+// Conditions and traps applied. Exact mode refuses an inexact conversion with
+// an *Error trapping Inexact.
+func (c Context) Float64(d Decimal) (float64, Conditions, error) {
+	const op = "Context.Float64"
+	if c.rounding > Exact {
 		return 0, 0, newError(op, ErrInvalidContext)
 	}
-	f, conditions := d.float64Rounded(mode)
-	if mode == Exact && conditions&Inexact != 0 {
+	f, conditions := d.float64Rounded(c.rounding)
+	if c.rounding == Exact && conditions&Inexact != 0 {
 		return 0, 0, conditionError(op, Inexact, "")
+	}
+	if trapped := conditions & c.traps; trapped != 0 {
+		return 0, conditions, conditionError(op, trapped, "")
 	}
 	return f, conditions, nil
 }
@@ -709,8 +1165,10 @@ func (d Decimal) float64Work(mode RoundingMode) (f float64, conditions Condition
 	negative := d.negative()
 	place, ok := d.binary64PlaceSmall()
 	if !ok {
-		if place, work, ok = d.binary64PlaceBounded(); !ok {
-			place, work = d.binary64PlaceGeneral()
+		if place, ok = d.binary64PlaceEiselLemire(); !ok {
+			if place, work, ok = d.binary64PlaceBounded(); !ok {
+				place, work = d.binary64PlaceGeneral()
+			}
 		}
 	}
 	b, class := place.index, place.class
@@ -756,51 +1214,121 @@ var float64Pow10 = [23]float64{
 	1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 }
 
-// float64Fives holds 5^0 through 5^22.
-var float64Fives = [23]uint64{
+// float64Fives holds 5^0 through 5^27 (every power of five fitting in uint64).
+var float64Fives = [28]uint64{
 	1, 5, 25, 125, 625, 3_125, 15_625, 78_125, 390_625, 1_953_125, 9_765_625, 48_828_125,
 	244_140_625, 1_220_703_125, 6_103_515_625, 30_517_578_125, 152_587_890_625,
 	762_939_453_125, 3_814_697_265_625, 19_073_486_328_125, 95_367_431_640_625,
 	476_837_158_203_125, 2_384_185_791_015_625,
+	11_920_928_955_078_125, 59_604_644_775_390_625, 298_023_223_876_953_125,
+	1_490_116_119_384_765_625, 7_450_580_596_923_828_125,
 }
 
 // binary64PlaceSmall places a one-word coefficient w < 2^53 at an exponent
-// −22 ≤ e ≤ 0, the shape of money: w and 10^−e are both exact doubles, so
-// one IEEE division is the nearest double f = m·2^x of w/10^−e, and
-// comparing the integers m·5^−e and w·2^−(x−e) (both below 2^106) places
-// the exact value against f. No tie exists (a midpoint needs 54 significant
-// bits and w has at most 53), so a nearest f below the value leaves it
-// below the midpoint over f, and a nearest f above it leaves it above the
-// midpoint over f's predecessor. ok is false for every other shape.
+// −22 ≤ e ≤ 22: w and 10^|e| are both exact doubles, so one IEEE division or
+// multiplication is the nearest double f = m·2^x of w·10^e, and one 128-bit
+// integer comparison places the exact value against f (and against the
+// midpoint for e > 0, where 5^e·w can reach 54+ bits). ok is false for every
+// other shape.
 func (d Decimal) binary64PlaceSmall() (binary64Place, bool) {
 	w, e := d.words.lo, d.exponent()
-	if d.slow != nil || d.words.hi != 0 || w-1 >= 1<<53-1 || e > 0 || e < -22 {
+	if d.slow != nil || d.words.hi != 0 || w-1 >= 1<<53-1 || e > 22 || e < -22 {
 		return binary64Place{}, false
 	}
 	if e == 0 {
 		return binary64Place{index: math.Float64bits(float64(w)), class: divExactClass}, true
 	}
-	k := uint(-e)
-	b := math.Float64bits(float64(w) / float64Pow10[k])
-	m := b&(1<<52-1) | 1<<52
-	s := 1075 - int(b>>52) - int(k) // f·10^k = m·5^k / 2^s
-	if s < 1 || s > 127 {
-		return binary64Place{}, false // unreachable: 2 ≤ s ≤ 105
+	if e < 0 {
+		k := uint(-e)
+		b := math.Float64bits(float64(w) / float64Pow10[k])
+		m := b&(1<<52-1) | 1<<52
+		s := 1075 - int(b>>52) - int(k) // f·10^k = m·5^k / 2^s
+		if s < 1 || s > 127 {
+			return binary64Place{}, false // unreachable: 2 ≤ s ≤ 105
+		}
+		phi, plo := bits.Mul64(m, float64Fives[k]) // m·5^k
+		var whi, wlo uint64                        // w·2^s
+		if s < 64 {
+			whi, wlo = w>>(64-uint(s)), w<<uint(s)
+		} else {
+			whi = w << (uint(s) - 64)
+		}
+		switch {
+		case phi == whi && plo == wlo:
+			return binary64Place{index: b, class: divExactClass}, true
+		case phi < whi || phi == whi && plo < wlo:
+			return binary64Place{index: b, class: divBelow}, true
+		}
+		return binary64Place{index: b - 1, class: divAbove}, true
 	}
-	phi, plo := bits.Mul64(m, float64Fives[k]) // m·5^k
-	var whi, wlo uint64                        // w·2^s
-	if s < 64 {
-		whi, wlo = w>>(64-uint(s)), w<<uint(s)
-	} else {
-		whi = w << (uint(s) - 64)
-	}
-	switch {
-	case phi == whi && plo == wlo:
+	k := uint(e)
+	b := math.Float64bits(float64(w) * float64Pow10[k])
+	s := int(b>>52) - 1075 - int(k) // f / 2^k = m·2^s vs w·5^k
+	if s <= 0 {
 		return binary64Place{index: b, class: divExactClass}, true
-	case phi < whi || phi == whi && plo < wlo:
+	}
+	m := b&(1<<52-1) | 1<<52
+	phi, plo := bits.Mul64(w, float64Fives[k]) // w·5^k
+	mhi, mlo := m>>(64-uint(s)), m<<uint(s)    // m·2^s (1 ≤ s ≤ 53)
+	if mhi == phi && mlo == plo {
+		return binary64Place{index: b, class: divExactClass}, true
+	}
+	if mhi < phi || mhi == phi && mlo < plo {
+		// f < |d|: check if |d| is exactly at the midpoint above f (half = 2^(s-1)).
+		dlo, borrow := bits.Sub64(plo, mlo, 0)
+		dhi := phi - mhi - borrow
+		if dhi == 0 && dlo == uint64(1)<<uint(s-1) {
+			return binary64Place{index: b, class: divHalfClass}, true
+		}
 		return binary64Place{index: b, class: divBelow}, true
 	}
+	// f > |d|: floor is b-1; check if |d| is exactly at the midpoint below f.
+	dlo, borrow := bits.Sub64(mlo, plo, 0)
+	dhi := mhi - phi - borrow
+	halfShift := uint(s - 1)
+	if m == 1<<52 {
+		halfShift = uint(s - 2)
+	}
+	if dhi == 0 && dlo == uint64(1)<<halfShift {
+		return binary64Place{index: b - 1, class: divHalfClass}, true
+	}
 	return binary64Place{index: b - 1, class: divAbove}, true
+}
+
+// binary64PlaceEiselLemire places a 1-word nonzero |d| = w·10^q using a single
+// 64×64->128 multiply against the high 64 bits of 5^q. Whenever the top
+// product lies strictly inside a normal half-ulp cell (99.6% of inputs), it
+// returns the exact placement without a two-sided 192-bit enclosure.
+func (d Decimal) binary64PlaceEiselLemire() (binary64Place, bool) {
+	if d.slow != nil || d.words.hi != 0 {
+		return binary64Place{}, false
+	}
+	w := d.words.lo
+	q := int64(d.exponent())
+	if w == 0 || q < -342 || q > 308 {
+		return binary64Place{}, false
+	}
+	lz := uint(bits.LeadingZeros64(w))
+	entry := tables.Float64Power(int(q - tables.Float64TableMin))
+	hi, _ := bits.Mul64(w<<lz, entry[0])
+	msb := hi >> 63
+	shift := uint(9 + msb)
+	mask := uint64(1)<<shift - 1
+	lowBits := hi & mask
+	if lowBits == 0 || lowBits == mask {
+		return binary64Place{}, false
+	}
+	biasedExp := 1213 + int64(msb) + float64PowerExponent(q) + q - int64(lz)
+	if biasedExp < 1 || biasedExp > 2046 {
+		return binary64Place{}, false
+	}
+	mant54 := hi >> shift
+	b := uint64(biasedExp-1)<<52 + (mant54 >> 1)
+	class := divBelow
+	if mant54&1 != 0 {
+		class = divAbove
+	}
+	return binary64Place{index: b, class: class}, true
 }
 
 // binary64PlaceGeneral is the reference placement: it searches the bit
@@ -905,9 +1433,9 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 	if d.slow == nil {
 		// Every inline coefficient is below 2^128 < 10^39.
 		switch {
-		case d.exponent() > float64TableMax: // |d| ≥ 10^309
+		case d.exponent() > 308: // |d| ≥ 10^309
 			return 0, false, 0, 0, 1
-		case d.exponent() < float64TableMin: // |d| < 10^(39−364)
+		case d.exponent() < tables.Float64TableMin: // |d| < 10^(39−364)
 			return 0, false, 0, 0, -1
 		}
 		hi, lo := d.words.hi, d.words.lo
@@ -917,7 +1445,7 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 		z := uint(bits.LeadingZeros64(hi))
 		return hi<<z | lo>>(64-z), lo<<z != 0, int64(64 - z), int64(d.exponent()), 0
 	}
-	limbs := d.slow.limbs
+	limbs := d.slowLimbs()
 	n := len(limbs)
 	a := clampAdjusted(adjusted(&coefficientView{slow: limbs, count: n}, int64(d.exponent())))
 	switch {
@@ -926,22 +1454,24 @@ func binary64Lead(d Decimal) (w uint64, sticky bool, t, q int64, verdict int) {
 	case a <= -326:
 		return 0, false, 0, 0, -1
 	}
-	// Gather whole limbs from the top while they fit in 19 digits, then
-	// the leading digits of the next one; the rest only feeds sticky.
+	// Gather leading 19 digits from the top one or two base-10^18 limbs;
+	// the rest only feeds sticky.
 	i := n - 1
-	w = uint64(limbs[i])
+	w = limbs[i]
 	digits := int64(limbDigits(limbs[i]))
-	for i--; i >= 0 && digits+9 <= 19; i-- {
-		w = w*decimalLimbBase + uint64(limbs[i])
-		digits += 9
-	}
-	if i >= 0 && digits < 19 {
-		keep := 19 - digits
-		q, rem := divPow10Word(uint64(limbs[i]), int(9-keep))
-		w = w*pow10Words[keep] + q
-		sticky = rem != 0
-		digits = 19
-		i--
+	if i--; i >= 0 {
+		if digits+decimalLimbDigits <= 19 {
+			w = w*decimalLimbBase + limbs[i]
+			digits += decimalLimbDigits
+			i--
+		} else {
+			keep := 19 - digits
+			q, rem := divPow10Word(limbs[i], int(decimalLimbDigits-keep))
+			w = w*pow10Words[keep] + q
+			sticky = rem != 0
+			digits = 19
+			i--
+		}
 	}
 	for ; i >= 0 && !sticky; i-- {
 		sticky = limbs[i] != 0
@@ -1063,7 +1593,7 @@ func (c *dyadicComparer) estimate() float64 {
 // than f. ±0 equals every zero, +Inf exceeds every Decimal and −Inf is
 // below every Decimal; NaN is unordered and returns ErrInvalidOperation.
 // The float nearest 0.1 exceeds the decimal 0.1.
-func (d Decimal) CompareFloat64(f float64) (int, error) {
+func CompareFloat64(d Decimal, f float64) (int, error) {
 	cmp, _, err := d.compareFloat64Work(f)
 	return cmp, err
 }
@@ -1096,7 +1626,11 @@ func (d Decimal) compareFloat64Work(f float64) (int, dyadicWork, error) {
 	}
 	var cmp int
 	var work dyadicWork
-	if place, ok := d.binary64PlaceSmall(); ok {
+	place, ok := d.binary64PlaceSmall()
+	if !ok {
+		place, ok = d.binary64PlaceEiselLemire()
+	}
+	if ok {
 		// |d| lies in [v(index), v(index+1)) and equals v(index) only in
 		// the exact class; bit patterns order the nonnegative doubles.
 		magnitude := math.Float64bits(f) &^ (1 << 63)
@@ -1154,7 +1688,7 @@ func float64PowerExact(q int64) bool {
 // f = 0 and an exact power (5^q < 2^128, q ≥ 0); otherwise both bounds
 // are strict. The width is below 2^−59 of the value.
 func binary64Enclosure(w uint64, sticky bool, t, q int64) ([3]uint64, [3]uint64, bool, int64) {
-	entry := float64Powers[q-float64TableMin]
+	entry := tables.Float64Power(int(q - tables.Float64TableMin))
 	mhi, mlo := entry[0], entry[1]
 	h0, l0 := bits.Mul64(w, mlo)
 	h1, l1 := bits.Mul64(w, mhi)

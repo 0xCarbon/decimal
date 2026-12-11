@@ -10,7 +10,7 @@ import (
 )
 
 // BenchmarkSumVsFold measures Sum over the F2 ledger corpus against the
-// fold of Add the same corpus uses in BenchmarkF2Aggregate, and SumWithBudget
+// fold of Add the same corpus uses in BenchmarkF2Aggregate, and BudgetContext.Sum
 // under a cap the total fits. Every row must first equal the math/big total,
 // value and cohort, before timing.
 func BenchmarkSumVsFold(b *testing.B) {
@@ -38,8 +38,9 @@ func BenchmarkSumVsFold(b *testing.B) {
 		}
 		return result
 	}
+	budgetCtx := decimal.BudgetContext(decimal.Budget{MaxDigits: 64, MaxWork: 1 << 20})
 	sumBudget := func() decimal.Decimal {
-		result, err := decimal.SumWithBudget(values, decimal.Budget{MaxDigits: 64, MaxWork: 1 << 20})
+		result, _, err := budgetCtx.Sum(values...)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -50,7 +51,7 @@ func BenchmarkSumVsFold(b *testing.B) {
 		run  func() decimal.Decimal
 	}{{"fold", fold}, {"sum", sum}, {"sum-budget", sumBudget}} {
 		got := row.run()
-		text, _ := got.Text(0)
+		text, _ := got.Text()
 		numeric, _ := new(big.Rat).SetString(text)
 		if numeric.Cmp(oracle) != 0 || got.Exponent() != fold().Exponent() {
 			b.Fatalf("%s: %s, oracle %s", row.name, text, oracle.RatString())

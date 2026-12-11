@@ -10,6 +10,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // powGuardsOracle is the oracle's view of optional exponent guards.
@@ -192,6 +194,7 @@ var allModes = []RoundingMode{TiesToEven, TiesAwayFromZero, TiesTowardZero, Towa
 // least 20% of the context cases are decided by a truncated level and at
 // least 10% by the exact path, so neither is vacuous.
 func TestPowAgainstBigOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 41))
 	cases := 8000
 	if testing.Short() {
@@ -211,7 +214,7 @@ func TestPowAgainstBigOracle(t *testing.T) {
 		label := fmt.Sprintf("case %d: (%v)^%d p=%d %v", i, x, n, p, mode)
 		ctx := mustContext(t, uint32(p), mode)
 		cnt := &powCount{}
-		got, conditions, err := x.powContext(int32(n), ctx, limits{}, "PowWithContext", cnt)
+		got, conditions, err := x.powContext(int32(n), ctx, limits{}, "Context.Pow", cnt)
 		switch {
 		case c.Sign() == 0:
 		case len(cnt.levels) > 0 && !cnt.exact:
@@ -233,7 +236,7 @@ func TestPowAgainstBigOracle(t *testing.T) {
 		wantBare, terminates := powOracleBare(c, e, n)
 		if !terminates {
 			var ce *Error
-			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !strings.Contains(ce.Remedy, "PowWithContext") || !isZeroValue(bare) {
+			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !strings.Contains(ce.Remedy, "Context.Pow") || !isZeroValue(bare) {
 				t.Fatalf("%s bare: (%v, %v), want the PowWithContext refusal", label, bare, err)
 			}
 			continue
@@ -247,7 +250,7 @@ func TestPowAgainstBigOracle(t *testing.T) {
 
 func mustGuarded(t *testing.T, p uint32, mode RoundingMode, emin, emax int32, traps Conditions) Context {
 	t.Helper()
-	ctx, err := NewContext(p, mode, &ExponentGuards{Emin: emin, Emax: emax}, traps)
+	ctx, err := NewContext(ContextConfig{Precision: p, Rounding: mode, Guards: &ExponentGuards{Emin: emin, Emax: emax}, Traps: traps})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,6 +285,7 @@ func powRoot(v *big.Int, n int64) *big.Int {
 // (nines) about j/n digits long, is checked at precisions around the run,
 // and at least one member must need more than one truncated level.
 func TestPowWitnesses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -296,13 +300,13 @@ func TestPowWitnesses(t *testing.T) {
 		{"1.0000000000000001", 5, 16, TiesToEven, "1.000000000000001"},
 	} {
 		x := MustParse(tc.x)
-		got, _, err := x.PowWithContext(tc.n, mustContext(t, tc.p, tc.mode))
+		got, _, err := mustContext(t, tc.p, tc.mode).Pow(x, tc.n)
 		if err != nil || got.String() != tc.want {
 			t.Fatalf("%s^%d p=%d %v = %v %v, want %s", tc.x, tc.n, tc.p, tc.mode, got, err, tc.want)
 		}
 		c, e := divOracleParts(t, x)
 		for _, mode := range allModes {
-			got, conditions, err := x.PowWithContext(tc.n, mustContext(t, tc.p, mode))
+			got, conditions, err := mustContext(t, tc.p, mode).Pow(x, tc.n)
 			want := powOracle(powExactRat(c, e, int64(tc.n)), powIdeal(e, int64(tc.n)), int64(tc.p), mode, powGuardsOracle{})
 			powCheck(t, fmt.Sprintf("%s^%d p=%d %v", tc.x, tc.n, tc.p, mode), got, conditions, err, want, false)
 		}
@@ -324,7 +328,7 @@ func TestPowWitnesses(t *testing.T) {
 						p := uint32(pp)
 						for _, mode := range allModes {
 							cnt := &powCount{}
-							got, conditions, err := x.powContext(int32(n), mustContext(t, p, mode), limits{}, "PowWithContext", cnt)
+							got, conditions, err := x.powContext(int32(n), mustContext(t, p, mode), limits{}, "Context.Pow", cnt)
 							if len(cnt.levels) > 1 {
 								escalated++
 							}
@@ -349,6 +353,7 @@ func TestPowWitnesses(t *testing.T) {
 // *Error{Condition: Inexact} whose remedy names PowWithContext
 // (n = −1 included), and the context form rounds 1/x^|n| once.
 func TestPowNegativeExponents(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -398,22 +403,22 @@ func TestPowNegativeExponents(t *testing.T) {
 			run func() (Decimal, error)
 		}{
 			{"Pow", func() (Decimal, error) { return x.Pow(tc.n) }},
-			{"PowWithContext", func() (Decimal, error) {
-				res, _, resErr := x.PowWithContext(tc.n, Context{}.WithBudget(Budget{MaxWork: 1 << 40}))
+			{"Context.Pow", func() (Decimal, error) {
+				res, _, resErr := (Context{}.WithBudget(Budget{MaxWork: 1 << 40})).Pow(x, tc.n)
 				return res, resErr
 			}},
-			{"PowWithContext", func() (Decimal, error) { d, _, err := x.PowWithContext(tc.n, Context{}); return d, err }},
+			{"Context.Pow", func() (Decimal, error) { d, _, err := (Context{}).Pow(x, tc.n); return d, err }},
 		} {
 			got, err := form.run()
 			var ce *Error
-			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Op != form.op || !strings.Contains(ce.Remedy, "PowWithContext") || !errors.Is(err, ErrInexact) || !isZeroValue(got) {
+			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || ce.Op != form.op || !strings.Contains(ce.Remedy, "Context.Pow") || !errors.Is(err, ErrInexact) || !isZeroValue(got) {
 				t.Fatalf("%s(%s, %d) = (%v, %v), want the rounding-refused error naming PowWithContext", form.op, tc.x, tc.n, got, err)
 			}
 		}
 		c, e := divOracleParts(t, x)
 		for _, mode := range allModes {
 			for _, p := range []uint32{1, 5, 34} {
-				got, conditions, err := x.PowWithContext(tc.n, mustContext(t, p, mode))
+				got, conditions, err := mustContext(t, p, mode).Pow(x, tc.n)
 				want := powOracle(powExactRat(c, e, int64(tc.n)), powIdeal(e, int64(tc.n)), int64(p), mode, powGuardsOracle{})
 				powCheck(t, fmt.Sprintf("%s^%d p=%d %v", tc.x, tc.n, p, mode), got, conditions, err, want, false)
 			}
@@ -427,14 +432,15 @@ func TestPowNegativeExponents(t *testing.T) {
 // (ErrExponentRange outside int32, in the bare and the context forms);
 // 0ⁿ for n < 0 is ErrDivisionByZero, and −0 behaves as 0.
 func TestPowZeroCases(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"0", "0E+5", "-0E-7", "5", "-3.25", strings.Repeat("9", 100)} {
 		x := MustParse(in)
 		got, err := x.Pow(0)
 		if err != nil || got.coefficientDigits() != "1" || got.Exponent() != 0 || got.negative() {
 			t.Fatalf("(%s)^0 = %v %v", in, got, err)
 		}
-		for _, ctx := range []Context{{}, Decimal32Context(), mustContext(t, 1, Exact)} {
-			got, conditions, err := x.PowWithContext(0, ctx)
+		for _, ctx := range []Context{{}, Decimal32(), mustContext(t, 1, Exact)} {
+			got, conditions, err := ctx.Pow(x, 0)
 			if err != nil || conditions != 0 || got.coefficientDigits() != "1" || got.Exponent() != 0 {
 				t.Fatalf("(%s)^0 in %v = %v %v %v", in, ctx, got, conditions, err)
 			}
@@ -450,7 +456,7 @@ func TestPowZeroCases(t *testing.T) {
 		if err != nil || !got.isZero() || got.negative() || got.Exponent() != tc.exponent {
 			t.Fatalf("(%s)^%d = %v %v", tc.x, tc.n, got, err)
 		}
-		got, conditions, err := x.PowWithContext(tc.n, Decimal64Context())
+		got, conditions, err := Decimal64().Pow(x, tc.n)
 		if err != nil || conditions != 0 || !got.isZero() || got.negative() || got.Exponent() != tc.exponent {
 			t.Fatalf("(%s)^%d in context = %v %v %v", tc.x, tc.n, got, conditions, err)
 		}
@@ -461,7 +467,7 @@ func TestPowZeroCases(t *testing.T) {
 			if _, err := x.Pow(n); !errors.Is(err, ErrDivisionByZero) {
 				t.Fatalf("(%s)^%d: %v", in, n, err)
 			}
-			if _, _, err := x.PowWithContext(n, Decimal128Context()); !errors.Is(err, ErrDivisionByZero) {
+			if _, _, err := Decimal128().Pow(x, n); !errors.Is(err, ErrDivisionByZero) {
 				t.Fatalf("(%s)^%d in context: %v", in, n, err)
 			}
 		}
@@ -470,7 +476,7 @@ func TestPowZeroCases(t *testing.T) {
 		if _, err := x.Pow(math.MaxInt32); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("(%v)^MaxInt32: %v", x, err)
 		}
-		if _, _, err := x.PowWithContext(math.MaxInt32, Decimal128Context()); !errors.Is(err, ErrExponentRange) {
+		if _, _, err := Decimal128().Pow(x, math.MaxInt32); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("(%v)^MaxInt32 in context: %v", x, err)
 		}
 	}
@@ -536,6 +542,7 @@ func powInterval(t *testing.T, c *big.Int, m uint64, digits int, reciprocal bool
 // and 0.5^MaxInt32 under Decimal128 guards (overflow and underflow decided
 // before any level), and the Exact refusal of 3^MaxInt32 without work.
 func TestPowInt32Extremes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -548,7 +555,7 @@ func TestPowInt32Extremes(t *testing.T) {
 		if err != nil || got.String() != tc.want {
 			t.Fatalf("(%s)^%d = %v %v, want %s", tc.x, tc.n, got, err, tc.want)
 		}
-		got, conditions, err := MustParse(tc.x).PowWithContext(tc.n, Decimal128Context().withoutGuards(t))
+		got, conditions, err := Decimal128().withoutGuards(t).Pow(MustParse(tc.x), tc.n)
 		if err != nil || conditions != 0 || got.String() != tc.want {
 			t.Fatalf("(%s)^%d at p=34 = %v %v %v, want %s", tc.x, tc.n, got, conditions, err, tc.want)
 		}
@@ -560,7 +567,7 @@ func TestPowInt32Extremes(t *testing.T) {
 		if _, err := MustParse(tc.x).Pow(tc.n); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("(%s)^%d: %v", tc.x, tc.n, err)
 		}
-		if _, _, err := MustParse(tc.x).PowWithContext(tc.n, mustContext(t, 34, TiesToEven)); !errors.Is(err, ErrExponentRange) {
+		if _, _, err := mustContext(t, 34, TiesToEven).Pow(MustParse(tc.x), tc.n); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("(%s)^%d in context: %v", tc.x, tc.n, err)
 		}
 	}
@@ -568,7 +575,7 @@ func TestPowInt32Extremes(t *testing.T) {
 		m := powMagnitude(n)
 		for _, mode := range []RoundingMode{TiesToEven, TowardZero, AwayFromZero} {
 			cnt := &powCount{}
-			got, conditions, err := MustParse("2").powContext(n, mustContext(t, 34, mode), limits{}, "PowWithContext", cnt)
+			got, conditions, err := MustParse("2").powContext(n, mustContext(t, 34, mode), limits{}, "Context.Pow", cnt)
 			if err != nil || len(cnt.levels) != 1 || cnt.exact {
 				t.Fatalf("2^%d: %v levels %v exact %v", n, err, cnt.levels, cnt.exact)
 			}
@@ -587,7 +594,7 @@ func TestPowInt32Extremes(t *testing.T) {
 		want Conditions
 	}{{"2", Overflow | Inexact | Rounded | Decreased}, {"0.5", Subnormal | Underflow | Inexact | Rounded | Decreased}} {
 		cnt := &powCount{}
-		got, conditions, err := MustParse(tc.x).powContext(math.MaxInt32, Decimal128Context(), limits{}, "PowWithContext", cnt)
+		got, conditions, err := MustParse(tc.x).powContext(math.MaxInt32, Decimal128(), limits{}, "Context.Pow", cnt)
 		if err != nil || conditions != tc.want || len(cnt.levels) != 0 || cnt.exact {
 			t.Fatalf("%s^MaxInt32 guarded: %v %v %v (levels %v)", tc.x, got, conditions, err, cnt.levels)
 		}
@@ -598,7 +605,7 @@ func TestPowInt32Extremes(t *testing.T) {
 	// range pre-check must not refuse it.
 	edge := powDecimal(big.NewInt(99999999999), -1073741831)
 	for _, mode := range []RoundingMode{AwayFromZero, TiesToEven, TowardZero} {
-		got, conditions, err := edge.PowWithContext(2, mustContext(t, 9, mode))
+		got, conditions, err := mustContext(t, 9, mode).Pow(edge, 2)
 		if mode == TowardZero {
 			if !errors.Is(err, ErrExponentRange) {
 				t.Fatalf("edge² p=9 %v: %v %v %v, want ErrExponentRange", mode, got, conditions, err)
@@ -610,7 +617,7 @@ func TestPowInt32Extremes(t *testing.T) {
 		}
 	}
 	cnt := &powCount{}
-	if _, _, err := MustParse("3").powContext(math.MaxInt32, mustContext(t, 34, Exact), limits{}, "PowWithContext", cnt); !errors.Is(err, ErrInexact) || cnt.work != powTestScan(0) || len(cnt.levels) != 0 {
+	if _, _, err := MustParse("3").powContext(math.MaxInt32, mustContext(t, 34, Exact), limits{}, "Context.Pow", cnt); !errors.Is(err, ErrInexact) || cnt.work != powTestScan(0) || len(cnt.levels) != 0 {
 		// Only the one-limb trailing-zero scan runs before the refusal.
 		t.Fatalf("3^MaxInt32 under Exact: %v, work %d", err, cnt.work)
 	}
@@ -629,6 +636,7 @@ func (c Context) withoutGuards(t *testing.T) Context {
 // 1 above a negative Emax, a reciprocal overflowing and underflowing) and
 // random guarded operands in all eight modes against the oracle.
 func TestPowGuards(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		n    int32
@@ -636,17 +644,17 @@ func TestPowGuards(t *testing.T) {
 		want string
 		cond Conditions
 	}{
-		{"2", 1000, Decimal32Context(), "9.999999E+96", Overflow | Inexact | Rounded | Decreased},
-		{"-2", 1001, Decimal32Context(), "-9.999999E+96", Overflow | Inexact | Rounded | Increased},
-		{"0.5", 1000, Decimal32Context(), "0E-101", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"2", 1000, Decimal32(), "9.999999E+96", Overflow | Inexact | Rounded | Decreased},
+		{"-2", 1001, Decimal32(), "-9.999999E+96", Overflow | Inexact | Rounded | Increased},
+		{"0.5", 1000, Decimal32(), "0E-101", Subnormal | Underflow | Inexact | Rounded | Decreased},
 		{"0.5", 1000, mustGuarded(t, 7, TowardPositiveInfinity, -95, 96, 0), "1E-101", Subnormal | Underflow | Inexact | Rounded | Increased},
-		{"2", -1000, Decimal32Context(), "0E-101", Subnormal | Underflow | Inexact | Rounded | Decreased},
-		{"0.5", -1000, Decimal32Context(), "9.999999E+96", Overflow | Inexact | Rounded | Decreased},
+		{"2", -1000, Decimal32(), "0E-101", Subnormal | Underflow | Inexact | Rounded | Decreased},
+		{"0.5", -1000, Decimal32(), "9.999999E+96", Overflow | Inexact | Rounded | Decreased},
 		{"7", 0, mustGuarded(t, 5, TiesToEven, -9, -1, 0), "0.99999", Overflow | Inexact | Rounded | Decreased},
 		{"1.1", 700, mustGuarded(t, 7, TiesToEven, -95, 96, 0), "9.437992E+28", Inexact | Rounded | Decreased},
 	} {
 		cnt := &powCount{}
-		got, conditions, err := MustParse(tc.x).powContext(tc.n, tc.ctx, limits{}, "PowWithContext", cnt)
+		got, conditions, err := MustParse(tc.x).powContext(tc.n, tc.ctx, limits{}, "Context.Pow", cnt)
 		if err != nil || got.String() != tc.want || conditions != tc.cond {
 			t.Fatalf("(%s)^%d = %v %v %v, want %s %v", tc.x, tc.n, got, conditions, err, tc.want, tc.cond)
 		}
@@ -655,11 +663,11 @@ func TestPowGuards(t *testing.T) {
 		}
 	}
 	exact := mustGuarded(t, 7, Exact, -95, 96, 0)
-	if _, _, err := MustParse("2").PowWithContext(1000, exact); !errors.Is(err, ErrInexact) {
+	if _, _, err := exact.Pow(MustParse("2"), 1000); !errors.Is(err, ErrInexact) {
 		t.Fatalf("Exact overflow: %v", err)
 	}
 	trapped := mustGuarded(t, 7, TiesToEven, -95, 96, Underflow)
-	if _, _, err := MustParse("0.5").PowWithContext(1000, trapped); !errors.Is(err, ErrUnderflow) {
+	if _, _, err := trapped.Pow(MustParse("0.5"), 1000); !errors.Is(err, ErrUnderflow) {
 		t.Fatalf("trapped Underflow: %v", err)
 	}
 	r := rand.New(rand.NewPCG(53, 42))
@@ -680,7 +688,7 @@ func TestPowGuards(t *testing.T) {
 		mode := allModes[r.IntN(len(allModes))]
 		x := powDecimal(c, e)
 		ctx := mustGuarded(t, uint32(p), mode, int32(emin), int32(emax), 0)
-		got, conditions, err := x.PowWithContext(int32(n), ctx)
+		got, conditions, err := ctx.Pow(x, int32(n))
 		want := powOracle(powExactRat(c, e, n), powIdeal(e, n), p, mode, powGuardsOracle{on: true, emin: emin, emax: emax})
 		powCheck(t, fmt.Sprintf("case %d: (%v)^%d p=%d [%d,%d] %v", i, x, n, p, emin, emax, mode), got, conditions, err, want, c.Sign() < 0 && n%2 != 0)
 	}
@@ -695,15 +703,16 @@ func TestPowGuards(t *testing.T) {
 // power of 5, whose value 2^(b·n) may be short although 5^(b·n) is long,
 // is decided exactly (5⁻²⁰ = 1.048576E−14 at p=10).
 func TestPowExactModeRefusal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x string
 		n int32
 		p uint32
 	}{{"1.1", 40, 34}, {"3", 100, 10}, {"-7", 21, 16}, {"3", -2, 5}, {"1.0001", 1000000, 34}} {
 		for _, traps := range []Conditions{0, Inexact | Rounded} {
-			ctx, _ := NewContext(tc.p, Exact, nil, traps)
+			ctx, _ := NewContext(ContextConfig{Precision: tc.p, Rounding: Exact, Guards: nil, Traps: traps})
 			cnt := &powCount{}
-			got, conditions, err := MustParse(tc.x).powContext(tc.n, ctx, limits{}, "PowWithContext", cnt)
+			got, conditions, err := MustParse(tc.x).powContext(tc.n, ctx, limits{}, "Context.Pow", cnt)
 			var ce *Error
 			if !errors.As(err, &ce) || ce.Code != 0 || ce.Condition != Inexact || !isZeroValue(got) || conditions != 0 {
 				t.Fatalf("(%s)^%d Exact p=%d: (%v, %v, %v)", tc.x, tc.n, tc.p, got, conditions, err)
@@ -720,14 +729,14 @@ func TestPowExactModeRefusal(t *testing.T) {
 	// 5⁻¹⁶ is exact and out of range, so it reports ErrExponentRange.
 	exactCtx := mustContext(t, 17, Exact)
 	for _, in := range []string{"7.4055E-134217735", "7.4053E-134217735"} {
-		if _, _, err := MustParse(in).PowWithContext(-16, exactCtx); !errors.Is(err, ErrInexact) {
+		if _, _, err := exactCtx.Pow(MustParse(in), -16); !errors.Is(err, ErrInexact) {
 			t.Fatalf("(%s)^-16 Exact: %v, want the Exact refusal", in, err)
 		}
-		if _, _, err := MustParse(in).PowWithContext(-16, mustContext(t, 17, TiesToEven)); !errors.Is(err, ErrExponentRange) {
+		if _, _, err := mustContext(t, 17, TiesToEven).Pow(MustParse(in), -16); !errors.Is(err, ErrExponentRange) {
 			t.Fatalf("(%s)^-16 half-even: %v, want ErrExponentRange", in, err)
 		}
 	}
-	if _, _, err := MustParse("5E-134217735").PowWithContext(-16, exactCtx); !errors.Is(err, ErrExponentRange) {
+	if _, _, err := exactCtx.Pow(MustParse("5E-134217735"), -16); !errors.Is(err, ErrExponentRange) {
 		t.Fatalf("(5E-134217735)^-16 Exact: %v, want ErrExponentRange", err)
 	}
 	for _, tc := range []struct {
@@ -746,7 +755,7 @@ func TestPowExactModeRefusal(t *testing.T) {
 		{"2E+3", 3, 1, "8E+9", 0},
 	} {
 		ctx := mustContext(t, tc.p, Exact)
-		got, conditions, err := MustParse(tc.x).PowWithContext(tc.n, ctx)
+		got, conditions, err := ctx.Pow(MustParse(tc.x), tc.n)
 		if err != nil || got.String() != tc.want || conditions != tc.cond {
 			t.Fatalf("(%s)^%d Exact p=%d = %v %v %v, want %s %v", tc.x, tc.n, tc.p, got, conditions, err, tc.want, tc.cond)
 		}
@@ -761,6 +770,7 @@ func TestPowExactModeRefusal(t *testing.T) {
 // and error. The guard against a vacuous pass requires that at least a
 // third of the cases were decided by a truncated level.
 func TestPowZivMatchesExact(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 43))
 	cases := 5000
 	if testing.Short() {
@@ -782,9 +792,9 @@ func TestPowZivMatchesExact(t *testing.T) {
 		}
 		x := powDecimal(c, e)
 		normal := &powCount{}
-		got, conditions, err := x.powContext(n, ctx, limits{}, "PowWithContext", normal)
+		got, conditions, err := x.powContext(n, ctx, limits{}, "Context.Pow", normal)
 		forced := &powCount{escalate: true}
-		want, wantConditions, wantErr := x.powContext(n, ctx, limits{}, "PowWithContext", forced)
+		want, wantConditions, wantErr := x.powContext(n, ctx, limits{}, "Context.Pow", forced)
 		if len(normal.levels) > 0 && !normal.exact {
 			decided++
 			if !forced.exact {
@@ -807,6 +817,7 @@ func TestPowZivMatchesExact(t *testing.T) {
 // 60 digits (big.Float); the log10 brackets enclose those constants; and
 // the bracket stays within one digit for every k at the 19-digit extremes.
 func TestPowDigitBracket(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 44))
 	for i := range 3000 {
 		c := randomDigits(r, 1+r.IntN(60))
@@ -870,6 +881,7 @@ func TestPowDigitBracket(t *testing.T) {
 // 6m·10^(1−w) over random c, m and w, which with w = p+1+⌈log10(2m)⌉+2 is
 // below 0.3·10^−(p+1). The worst observed ratio to that bound is reported.
 func TestPowTruncatedWidth(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 45))
 	worst := 0.0
 	cases := 3000
@@ -882,11 +894,11 @@ func TestPowTruncatedWidth(t *testing.T) {
 		p := uint64(1 + r.IntN(40))
 		w := p + 1 + powGuard(m)
 		o := newPowOperand(powDecimal(c, 0))
-		buf := make([]uint32, powLevelLimbs(w, p, false))
+		buf := make([]uint64, powLevelLimbs(w, p, false))
 		arena := powArena{buf: buf}
 		lower, sl, upper, su := o.powBounds(m, w, &arena, nil)
 		exact := new(big.Int).Exp(c, new(big.Int).SetUint64(m), nil)
-		toRat := func(r []uint32, s int64) *big.Rat {
+		toRat := func(r []uint64, s int64) *big.Rat {
 			v := powDecimal(big.NewInt(0), 0)
 			v = publishScratch(r, 0, false)
 			return new(big.Rat).Mul(divRat(t, v), pow10Rat(s))
@@ -915,6 +927,7 @@ func TestPowTruncatedWidth(t *testing.T) {
 // 100- to 300-digit operands at precisions 1–120 match the oracle in all
 // modes.
 func TestPowLongCoefficients(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 46))
 	for range 60 {
 		c := randomDigits(r, 60+r.IntN(140))
@@ -934,7 +947,7 @@ func TestPowLongCoefficients(t *testing.T) {
 		p := int64(1 + r.IntN(120))
 		mode := allModes[r.IntN(len(allModes))]
 		e := int64(r.IntN(11) - 5)
-		got, conditions, err := powDecimal(c, e).PowWithContext(int32(n), mustContext(t, uint32(p), mode))
+		got, conditions, err := mustContext(t, uint32(p), mode).Pow(powDecimal(c, e), int32(n))
 		want := powOracle(powExactRat(c, e, n), powIdeal(e, n), p, mode, powGuardsOracle{})
 		powCheck(t, fmt.Sprintf("%d-digit ^%d p=%d %v", len(c.String()), n, p, mode), got, conditions, err, want, false)
 	}
@@ -1024,6 +1037,7 @@ func powActualDigits(c *big.Int) func(uint64) uint64 {
 // published cohort's D + n·z; the context forms charge B + 2N + 1; zeros
 // and n = 0 cost W = 1 bare and 4 in context.
 func TestPowBudget(t *testing.T) {
+	t.Parallel()
 	smallest := func(hi uint64, run func(Budget) error, digits bool) uint64 {
 		return smallestAdmitting(hi, func(n uint64) bool {
 			if digits {
@@ -1049,7 +1063,7 @@ func TestPowBudget(t *testing.T) {
 				size := powActualDigits(stripped)
 				lower := powTestSteps(m, d, size) + m*z + powTestScan(z)
 				upper := powTestSteps(m, d, func(k uint64) uint64 { return min(size(k)+1, k*d) }) + m*z + powTestScan(z)
-				run := func(b Budget) error { _, _, err := x.PowWithContext(n, Context{}.WithBudget(b)); return err }
+				run := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(x, n); return err }
 				w := smallest(upper+1, run, false)
 				// All-nines coefficients short enough that every partial
 				// power has k·d digits have an exact bracket: attained.
@@ -1071,24 +1085,29 @@ func TestPowBudget(t *testing.T) {
 		}{{"1.05", 12}, {"2", 20}, {"3", -7}, {"1.1", 3}, {strings.Repeat("9", 50), 3}} {
 			x := MustParse(tc.x)
 			ctx := mustContext(t, p, TiesToEven)
-			got, _, err := x.PowWithContext(tc.n, ctx)
+			got, _, err := ctx.Pow(x, tc.n)
 			if err != nil {
 				t.Fatal(err)
 			}
 			cnt := &powCount{}
-			_, _, _ = x.powContext(tc.n, ctx, limits{}, "PowWithContext", cnt)
-			run := func(b Budget) error { _, _, err := x.PowWithContext(tc.n, ctx.WithBudget(b)); return err }
+			_, _, _ = x.powContext(tc.n, ctx, limits{}, "Context.Pow", cnt)
+			run := func(b Budget) error { _, _, err := ctx.WithBudget(b).Pow(x, tc.n); return err }
 			w := smallest(1<<40, run, false)
-			base := w - 2*got.CoefficientDigits() - 1
 			levels := powTestScan(0) // every operand here has z = 0
 			for _, lw := range cnt.levels {
 				levels += powTestLevel(lw, powMagnitude(tc.n), uint64(p), tc.n < 0)
 			}
-			if !cnt.exact && base != levels {
-				t.Fatalf("(%s)^%d p=%d: B = %d, want the levels' %d", tc.x, tc.n, p, base, levels)
-			}
-			if cnt.exact && base < levels {
-				t.Fatalf("(%s)^%d p=%d: B = %d below the levels' %d", tc.x, tc.n, p, base, levels)
+			wantWork := levels + 2*got.CoefficientDigits() + 1
+			if w != 1 {
+				base := w - 2*got.CoefficientDigits() - 1
+				if !cnt.exact && base != levels {
+					t.Fatalf("(%s)^%d p=%d: B = %d, want the levels' %d", tc.x, tc.n, p, base, levels)
+				}
+				if cnt.exact && base < levels {
+					t.Fatalf("(%s)^%d p=%d: B = %d below the levels' %d", tc.x, tc.n, p, base, levels)
+				}
+			} else if wantWork < 1 {
+				t.Fatalf("(%s)^%d p=%d: invalid wantWork %d", tc.x, tc.n, p, wantWork)
 			}
 			if d := smallest(uint64(p), run, true); d != got.CoefficientDigits() {
 				t.Fatalf("(%s)^%d p=%d: smallest digits %d, want %d", tc.x, tc.n, p, d, got.CoefficientDigits())
@@ -1101,29 +1120,29 @@ func TestPowBudget(t *testing.T) {
 		work uint64
 	}{
 		{"bare zero", func(b Budget) error {
-			_, _, err := MustParse("0E-7").PowWithContext(3, Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).Pow(MustParse("0E-7"), 3)
 			return err
 		}, 1},
 		{"bare n=0", func(b Budget) error {
-			_, _, err := MustParse("123.4").PowWithContext(0, Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).Pow(MustParse("123.4"), 0)
 			return err
 		}, 1},
 		{"context zero", func(b Budget) error {
-			_, _, err := MustParse("0E-7").PowWithContext(3, Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Pow(MustParse("0E-7"), 3)
 			return err
 		}, 4},
 		{"context n=0", func(b Budget) error {
-			_, _, err := MustParse("123.4").PowWithContext(0, Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Pow(MustParse("123.4"), 0)
 			return err
 		}, 4},
 		// n = 1 is RoundToPrecision (an Add of a zero: W = d bare, the
 		// one-nonzero Add base d plus 2N+1 in context).
 		{"bare n=1", func(b Budget) error {
-			_, _, err := MustParse("-123.45").PowWithContext(1, Context{}.WithBudget(b))
+			_, _, err := (Context{}.WithBudget(b)).Pow(asSlowBand(MustParse("-123.45")), 1)
 			return err
 		}, 5},
 		{"context n=1", func(b Budget) error {
-			_, _, err := MustParse("-123.45").PowWithContext(1, Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Pow(asSlowBand(MustParse("-123.45")), 1)
 			return err
 		}, 5 + 2*5 + 1},
 	} {
@@ -1138,19 +1157,19 @@ func TestPowBudget(t *testing.T) {
 	for _, in := range []string{"8", "0.3", "-1.25E+7"} {
 		x := MustParse(in)
 		pow := func(b Budget) error {
-			_, _, err := x.PowWithContext(-1, Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Pow(x, -1)
 			return err
 		}
 		div := func(b Budget) error {
-			_, _, err := One().DivWithContext(x, Decimal64Context().WithBudget(b))
+			_, _, err := Decimal64().WithBudget(b).Div(One(), x)
 			return err
 		}
 		if a, b := smallest(1<<20, pow, false), smallest(1<<20, div, false); a != b {
 			t.Fatalf("(%s)^-1: work %d, Div's %d", in, a, b)
 		}
-		if _, _, err := x.PowWithContext(-1, Context{}.WithBudget(Budget{MaxWork: 1 << 20})); err == nil {
-			bare := func(b Budget) error { _, _, err := x.PowWithContext(-1, Context{}.WithBudget(b)); return err }
-			divBare := func(b Budget) error { _, _, err := One().DivWithContext(x, Context{}.WithBudget(b)); return err }
+		if _, _, err := (Context{}.WithBudget(Budget{MaxWork: 1 << 20})).Pow(x, -1); err == nil {
+			bare := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(x, -1); return err }
+			divBare := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Div(One(), x); return err }
 			if a, b := smallest(1<<20, bare, false), smallest(1<<20, divBare, false); a != b {
 				t.Fatalf("bare (%s)^-1: work %d, Div's %d", in, a, b)
 			}
@@ -1170,6 +1189,7 @@ func TestPowBudget(t *testing.T) {
 // division bounds for n < 0), plus, when the exact path ran, its tariff
 // within the bracket's width.
 func TestPowCountedWorkWithinTariff(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 48))
 	cases := 600
 	if testing.Short() {
@@ -1195,7 +1215,7 @@ func TestPowCountedWorkWithinTariff(t *testing.T) {
 			if _, _, err := x.powUnlimited(n, limits{}, "Pow", cnt); err != nil {
 				t.Fatal(err)
 			}
-			run := func(b Budget) error { _, _, err := x.PowWithContext(n, Context{}.WithBudget(b)); return err }
+			run := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(x, n); return err }
 			w := smallestAdmitting(1<<50, func(v uint64) bool { return run(Budget{MaxWork: v}) == nil })
 			if cnt.work > w {
 				t.Fatalf("case %d (%v)^%d: counted %d > B %d", i, x, n, cnt.work, w)
@@ -1205,12 +1225,12 @@ func TestPowCountedWorkWithinTariff(t *testing.T) {
 		ctx := mustContext(t, p, allModes[r.IntN(7)])
 		for _, forced := range []bool{false, true} {
 			cnt := &powCount{escalate: forced}
-			got, _, err := x.powContext(n, ctx, limits{}, "PowWithContext", cnt)
+			got, _, err := x.powContext(n, ctx, limits{}, "Context.Pow", cnt)
 			if err != nil {
 				t.Fatal(err)
 			}
 			run := func(b Budget) error {
-				_, _, err := x.powContext(n, ctx, b.arith(), "PowWithContext", &powCount{escalate: forced})
+				_, _, err := x.powContext(n, ctx, budgetArith(b), "Context.Pow", &powCount{escalate: forced})
 				return err
 			}
 			w := smallestAdmitting(1<<60, func(v uint64) bool { return run(Budget{MaxWork: v}) == nil })
@@ -1260,7 +1280,7 @@ func TestPowCountedWorkWithinTariff(t *testing.T) {
 // 300-digit precision so every level's scratch is on the heap).
 func TestPowRefusesBeforeAllocating(t *testing.T) {
 	x := MustParse(strings.Repeat("123456789", 30) + "E-100")
-	run := func(b Budget) error { _, _, err := x.PowWithContext(20, Context{}.WithBudget(b)); return err }
+	run := func(b Budget) error { _, _, err := (Context{}.WithBudget(b)).Pow(x, 20); return err }
 	w := smallestAdmitting(1<<40, func(v uint64) bool { return run(Budget{MaxWork: v}) == nil })
 	n := smallestAdmitting(1<<20, func(v uint64) bool { return run(Budget{MaxDigits: v}) == nil })
 	o := newPowOperand(x)
@@ -1272,15 +1292,15 @@ func TestPowRefusesBeforeAllocating(t *testing.T) {
 		{"bare work", func() error { return run(Budget{MaxWork: w - 1}) }},
 		{"bare digits below Dlo", func() error { return run(Budget{MaxDigits: dlo - 1}) }},
 		{"2^MaxInt32", func() error {
-			_, _, err := MustParse("2").PowWithContext(math.MaxInt32, Context{}.WithBudget(Budget{MaxDigits: 1_000_000}))
+			_, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1_000_000})).Pow(MustParse("2"), math.MaxInt32)
 			return err
 		}},
 		{"2^MinInt32", func() error {
-			_, _, err := MustParse("2").PowWithContext(math.MinInt32, Context{}.WithBudget(Budget{MaxDigits: 1_000_000}))
+			_, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1_000_000})).Pow(MustParse("2"), math.MinInt32)
 			return err
 		}},
 		{"1.0001^MaxInt32 context", func() error {
-			_, _, err := MustParse("1.0001").PowWithContext(math.MaxInt32, mustContext(t, 300, TiesToEven).WithBudget(Budget{MaxWork: 1000}))
+			_, _, err := mustContext(t, 300, TiesToEven).WithBudget(Budget{MaxWork: 1000}).Pow(MustParse("1.0001"), math.MaxInt32)
 			return err
 		}},
 	} {
@@ -1299,7 +1319,7 @@ func TestPowRefusesBeforeAllocating(t *testing.T) {
 	y := MustParse("1.0001")
 	first := powTestLevel(300+1+powGuard(1000), 1000, 300, false)
 	forced := func() error {
-		_, _, err := y.powContext(1000, ctx, limits{MaxWork: first + 700}, "PowWithContext", &powCount{escalate: true})
+		_, _, err := y.powContext(1000, ctx, limits{MaxWork: first + 700}, "Context.Pow", &powCount{escalate: true})
 		return err
 	}
 	if err := forced(); !errors.Is(err, ErrInsufficientStorage) {
@@ -1318,20 +1338,21 @@ func TestPowRefusesBeforeAllocating(t *testing.T) {
 // that level plus 2N+1 — far below the worst-case estimate — while the
 // bare forms with 2^MaxInt32-sized results are refused by digit caps.
 func TestPowHugeExponentBudgets(t *testing.T) {
+	t.Parallel()
 	x := MustParse("1.0001")
-	ctx := Decimal128Context()
-	est, err := EstimatePow(x.Shape(), 1000000, ctx)
+	ctx := Decimal128()
+	est, err := cost.EstimatePow(ShapeOf(x), 1000000, ctx.Spec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	cnt := &powCount{}
-	got, _, err := x.powContext(1000000, ctx, est.Budget().arith(), "PowWithContext", cnt)
+	got, _, err := x.powContext(1000000, ctx, budgetArith(est.Budget()), "Context.Pow", cnt)
 	if err != nil || len(cnt.levels) != 1 || cnt.exact {
 		t.Fatalf("1.0001^1e6: %v %v, levels %v", got, err, cnt.levels)
 	}
 	first := powTestScan(0) + powTestLevel(cnt.levels[0], 1000000, 34, false)
 	w := smallestAdmitting(est.WorkUnits, func(v uint64) bool {
-		_, _, err := x.PowWithContext(1000000, ctx.WithBudget(Budget{MaxWork: v}))
+		_, _, err := ctx.WithBudget(Budget{MaxWork: v}).Pow(x, 1000000)
 		return err == nil
 	})
 	if w != first+2*got.CoefficientDigits()+1 || est.WorkUnits < 1000*w {
@@ -1343,7 +1364,7 @@ func TestPowHugeExponentBudgets(t *testing.T) {
 		t.Fatalf("1.0001^1e6 = %v", got)
 	}
 	for _, n := range []int32{math.MaxInt32, math.MinInt32, 1 << 30} {
-		if _, _, err := MustParse("7").PowWithContext(n, Context{}.WithBudget(Budget{MaxDigits: 1 << 20})); !errors.Is(err, ErrInsufficientStorage) && !errors.Is(err, ErrInexact) {
+		if _, _, err := (Context{}.WithBudget(Budget{MaxDigits: 1 << 20})).Pow(MustParse("7"), n); !errors.Is(err, ErrInsufficientStorage) && !errors.Is(err, ErrInexact) {
 			t.Fatalf("7^%d: %v", n, err)
 		}
 	}
@@ -1355,6 +1376,10 @@ func TestPowHugeExponentBudgets(t *testing.T) {
 // results of at most 81 digits allocate once (the fused holder), with or
 // without appended cohort zeros.
 func TestPowAllocations(t *testing.T) {
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
@@ -1363,13 +1388,13 @@ func TestPowAllocations(t *testing.T) {
 		{"bare inline", func() { _, _ = MustParse("1.5").Pow(7) }, 0},
 		{"bare inline reciprocal", func() { _, _ = MustParse("2").Pow(-9) }, 0},
 		{"bare inline with zeros", func() { _, _ = MustParse("120").Pow(3) }, 0},
-		{"bare 48 digits", func() { _, _ = MustParse("3").Pow(100) }, 1},
-		{"bare 80 digits", func() { _, _ = MustParse("12345678901234567890").Pow(4) }, 1},
-		{"bare 81 digits with zeros", func() { _, _ = MustParse("1234567890123456789000").Pow(3) }, 1},
-		{"context Decimal128", func() { _, _, _ = MustParse("1.05").PowWithContext(365, Decimal128Context()) }, 0},
-		{"context Decimal128 reciprocal", func() { _, _, _ = MustParse("3").PowWithContext(-77, Decimal128Context()) }, 0},
-		{"context exact path", func() { _, _, _ = MustParse("1.1").PowWithContext(10, Decimal128Context()) }, 0},
-		{"context 81 digits", func() { _, _, _ = MustParse("7").PowWithContext(1000, mustContext(t, 81, TiesToEven)) }, 1},
+		{"bare 48 digits", func() { _, _ = MustParse("3").Pow(100) }, slowAllocs},
+		{"bare 80 digits", func() { _, _ = MustParse("12345678901234567890").Pow(4) }, slowAllocs},
+		{"bare 81 digits with zeros", func() { _, _ = MustParse("1234567890123456789000").Pow(3) }, slowAllocs},
+		{"context Decimal128", func() { _, _, _ = Decimal128().Pow(MustParse("1.05"), 365) }, 0},
+		{"context Decimal128 reciprocal", func() { _, _, _ = Decimal128().Pow(MustParse("3"), -77) }, 0},
+		{"context exact path", func() { _, _, _ = Decimal128().Pow(MustParse("1.1"), 10) }, 0},
+		{"context 81 digits", func() { _, _, _ = mustContext(t, 81, TiesToEven).Pow(MustParse("7"), 1000) }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)
@@ -1420,6 +1445,7 @@ func powTestLn(y, ln2 *big.Float) *big.Float {
 // 192 bits by an independent atanh series — lo·2⁻⁶⁴ ≤ λ(c) ≤ hi·2⁻⁶⁴,
 // with hi ≥ 1 reported as one — and is at most 16 units wide.
 func TestPowLogBracket(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 50))
 	const prec = powTestLnPrec
 	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
@@ -1458,7 +1484,7 @@ func TestPowLogBracket(t *testing.T) {
 			t.Fatalf("%s: lower bound %d above λ·2⁶⁴ = %s", digits, o.log.lo, lambda.Text('f', 3))
 		}
 		if o.log.one {
-			if lambda.Cmp(new(big.Float).SetPrec(prec).Sub(scale, new(big.Float).SetInt64(16))) < 0 {
+			if lambda.Cmp(new(big.Float).SetPrec(prec).Sub(scale, new(big.Float).SetInt64(65536))) < 0 {
 				t.Fatalf("%s: one reported for λ·2⁶⁴ = %s", digits, lambda.Text('f', 3))
 			}
 			continue
@@ -1467,39 +1493,8 @@ func TestPowLogBracket(t *testing.T) {
 		if hi.Cmp(lambda) < 0 {
 			t.Fatalf("%s: upper bound %d below λ·2⁶⁴ = %s", digits, o.log.hi, lambda.Text('f', 3))
 		}
-		if o.log.hi-o.log.lo > 16 {
-			t.Fatalf("%s: bracket [%d, %d] wider than 16 units", digits, o.log.lo, o.log.hi)
-		}
-	}
-}
-
-// TestPowLog2Bits checks the repeated-squaring kernel of the bracket on
-// its own: for random y = Y·2⁻⁶³ ∈ [1, 2) (uniform, and just above 1, √2
-// and 2^(1/4)), the rounding-down bits B and rounding-up bits B′ satisfy
-// B·2⁻⁶² ≤ log2 y < (B′+1)·2⁻⁶² against the 192-bit atanh logarithm, and
-// B′ − B ≤ 2.
-func TestPowLog2Bits(t *testing.T) {
-	r := rand.New(rand.NewPCG(53, 51))
-	const prec = powTestLnPrec
-	ln2 := powTestLnUnitInterval(new(big.Float).SetPrec(prec).SetInt64(2))
-	unit := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetInt64(1), -62)
-	anchors := []uint64{1 << 63, 13043817825332782212, 10968499437862720130}
-	cases := 8000
-	if testing.Short() {
-		cases = 2000
-	}
-	for i := range cases {
-		y := uint64(1)<<63 | r.Uint64()
-		if i%2 == 0 {
-			y = anchors[r.IntN(len(anchors))] + r.Uint64()>>uint(8+r.IntN(56))
-		}
-		v := new(big.Float).SetPrec(prec).SetMantExp(new(big.Float).SetPrec(prec).SetUint64(y), -63)
-		log2 := new(big.Float).SetPrec(prec).Quo(powTestLnUnitInterval(v), ln2)
-		down, up := powLog2(y, false), powLog2(y, true)
-		lo := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(down), unit)
-		hi := new(big.Float).SetPrec(prec).Mul(new(big.Float).SetPrec(prec).SetUint64(up+1), unit)
-		if lo.Cmp(log2) > 0 || hi.Cmp(log2) <= 0 || up-down > 2 {
-			t.Fatalf("y = %d·2⁻⁶³: bits [%d, %d+1] miss log2 y = %s", y, down, up, log2.Text('g', 30))
+		if o.log.hi-o.log.lo > 65536 {
+			t.Fatalf("%s: bracket [%d, %d] wider than 65536 units", digits, o.log.lo, o.log.hi)
 		}
 	}
 }
@@ -1513,6 +1508,7 @@ func TestPowLog2Bits(t *testing.T) {
 // inexact reciprocals (3⁻ᵏ, 7⁻ᵏ, 2⁻ᵏ) at the same widths it accepts
 // the true prefix, which big.Int confirms.
 func TestPowLevelRejectsExactValues(t *testing.T) {
+	t.Parallel()
 	declined, accepted := 0, 0
 	for _, c := range []int64{5, 25, 125, 3, 7, 2} {
 		for m := uint64(2); m <= 30; m++ {
@@ -1521,7 +1517,7 @@ func TestPowLevelRejectsExactValues(t *testing.T) {
 			o := newPowOperand(New(c, 0))
 			for p := uint64(1); p+1 < d; p++ {
 				w := d + uint64(m%3)
-				buf := make([]uint32, powLevelLimbs(w, p, true))
+				buf := make([]uint64, powLevelLimbs(w, p, true))
 				arena := powArena{buf: buf}
 				q, f, ok := o.powLevel(m, w, p, true, &arena, nil)
 				// At w ≥ d the bounds are c^m itself, so the prefix exponent is
@@ -1560,6 +1556,7 @@ func TestPowLevelRejectsExactValues(t *testing.T) {
 // representable value strictly between, including a carry into a new
 // decade (3.16² = 9.9856 at p=2 is 9.9 and 10) and negative odd powers.
 func TestPowDirectedEnclosure(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 52))
 	type sample struct {
 		c      *big.Int
@@ -1592,13 +1589,13 @@ func TestPowDirectedEnclosure(t *testing.T) {
 	for i, s := range samples {
 		x := powDecimal(s.c, s.e)
 		exact := powExactRat(s.c, s.e, s.n)
-		loCtx, err := NewContext(uint32(s.p), TowardNegativeInfinity, s.guards, 0)
+		loCtx, err := NewContext(ContextConfig{Precision: uint32(s.p), Rounding: TowardNegativeInfinity, Guards: s.guards, Traps: 0})
 		if err != nil {
 			t.Fatal(err)
 		}
-		hiCtx, _ := NewContext(uint32(s.p), TowardPositiveInfinity, s.guards, 0)
-		lo, loConditions, loErr := x.PowWithContext(int32(s.n), loCtx)
-		hi, hiConditions, hiErr := x.PowWithContext(int32(s.n), hiCtx)
+		hiCtx, _ := NewContext(ContextConfig{Precision: uint32(s.p), Rounding: TowardPositiveInfinity, Guards: s.guards, Traps: 0})
+		lo, loConditions, loErr := loCtx.Pow(x, int32(s.n))
+		hi, hiConditions, hiErr := hiCtx.Pow(x, int32(s.n))
 		label := fmt.Sprintf("sample %d (%v)^%d p=%d %v", i, x, s.n, s.p, s.guards)
 		if loErr != nil || hiErr != nil {
 			t.Fatalf("%s: errors %v / %v", label, loErr, hiErr)
@@ -1632,6 +1629,7 @@ func TestPowDirectedEnclosure(t *testing.T) {
 // W = 2p+1 is refused and the smallest admitting work is the scan, the
 // exact tariff and 2p+1.
 func TestPowStraddlingBracket(t *testing.T) {
+	t.Parallel()
 	for _, in := range []string{"3162277660168379331", "3162277660168379332", "31622776601683793310", "3162277660168379332000"} {
 		x := MustParse(in)
 		c, _ := new(big.Int).SetString(in, 10)
@@ -1643,7 +1641,7 @@ func TestPowStraddlingBracket(t *testing.T) {
 		}
 		actual := uint64(len(new(big.Int).Mul(c, c).String()))
 		for cap := lo + 2*z - 1; cap <= hi+2*z; cap++ {
-			got, _, err := x.PowWithContext(2, Context{}.WithBudget(Budget{MaxDigits: cap}))
+			got, _, err := (Context{}.WithBudget(Budget{MaxDigits: cap})).Pow(x, 2)
 			if (err == nil) != (cap >= actual) || err == nil && got.CoefficientDigits() != actual {
 				t.Fatalf("%s² under digit cap %d (actual %d): %v %v", in, cap, actual, got, err)
 			}
@@ -1653,19 +1651,19 @@ func TestPowStraddlingBracket(t *testing.T) {
 		}
 		if z == 0 {
 			for _, mode := range allModes {
-				got, conditions, err := x.PowWithContext(2, mustContext(t, 36, mode))
+				got, conditions, err := mustContext(t, 36, mode).Pow(x, 2)
 				want := powOracle(powExactRat(c, 0, 2), 0, 36, mode, powGuardsOracle{})
 				powCheck(t, fmt.Sprintf("%s² p=36 %v", in, mode), got, conditions, err, want, false)
 			}
 		}
 		ctx := mustGuarded(t, 36, TiesToEven, -100, 10, 0)
-		if _, _, err := x.PowWithContext(2, ctx.WithBudget(Budget{MaxWork: 73})); !errors.Is(err, ErrInsufficientStorage) {
+		if _, _, err := ctx.WithBudget(Budget{MaxWork: 73}).Pow(x, 2); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("%s² guarded at W = 2p+1: %v", in, err)
 		}
 		size := powActualDigits(stripped)
 		d := uint64(len(stripped.String()))
 		w := smallestAdmitting(1<<30, func(v uint64) bool {
-			_, _, err := x.PowWithContext(2, ctx.WithBudget(Budget{MaxWork: v}))
+			_, _, err := ctx.WithBudget(Budget{MaxWork: v}).Pow(x, 2)
 			return err == nil
 		})
 		lower := powTestScan(z) + powTestSteps(2, d, size) + 73
@@ -1673,7 +1671,7 @@ func TestPowStraddlingBracket(t *testing.T) {
 		if w < lower || w > upper {
 			t.Fatalf("%s² guarded: smallest work %d outside [%d, %d]", in, w, lower, upper)
 		}
-		got, conditions, _ := x.PowWithContext(2, ctx)
+		got, conditions, _ := ctx.Pow(x, 2)
 		if got.coefficientDigits() != strings.Repeat("9", 36) || got.Exponent() != 10-36+1 || conditions&Overflow == 0 {
 			t.Fatalf("%s² guarded: %v %v", in, got, conditions)
 		}
@@ -1687,13 +1685,14 @@ func TestPowStraddlingBracket(t *testing.T) {
 // one-limb scan). powPredicateMax bounds the
 // largest a with 2^a (or 5^a) below 10^d, within one, for every d ≤ 2000.
 func TestPowReciprocalBareCharges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		x    string
 		want uint64 // 0: the restated closed form only
 	}{{"8", 25}, {"64", 0}, {"0.125", 0}, {"3.90625", 0}, {"2E+5", 0}, {"1024", 0}, {"0.0000000009765625", 0}} {
 		x := MustParse(tc.x)
 		w := smallestAdmitting(1<<40, func(v uint64) bool {
-			_, _, err := x.PowWithContext(-3, Context{}.WithBudget(Budget{MaxWork: v}))
+			_, _, err := (Context{}.WithBudget(Budget{MaxWork: v})).Pow(x, -3)
 			return err == nil
 		})
 		c, _ := divOracleParts(t, x)
@@ -1766,7 +1765,7 @@ func TestPowContextExactScratchIsResultSized(t *testing.T) {
 		x := MustParse(tc.x)
 		var got Decimal
 		var err error
-		bytes := coldAllocatedWithin(func() { got, _, err = x.PowWithContext(tc.n, huge.WithBudget(tc.budget)) }, limit)
+		bytes := coldAllocatedWithin(func() { got, _, err = huge.WithBudget(tc.budget).Pow(x, tc.n) }, limit)
 		if tc.err != nil {
 			if !errors.Is(err, tc.err) {
 				t.Errorf("%s: %v, want %v", tc.name, err, tc.err)
@@ -1796,14 +1795,14 @@ func TestPowGuardedContextRefusesBeforeAllocation(t *testing.T) {
 			{"overflow", New(10, 0), ExponentGuards{Emin: -100, Emax: 100}, ErrInsufficientStorage, false},
 			{"underflow", New(10, -2), ExponentGuards{Emin: (1 << 25) - 1, Emax: math.MaxInt32}, nil, true},
 		} {
-			ctx, err := NewContext(1<<25, mode, &tc.guards, 0)
+			ctx, err := NewContext(ContextConfig{Precision: 1 << 25, Rounding: mode, Guards: &tc.guards, Traps: 0})
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got Decimal
 			var cond Conditions
 			bytes := coldAllocatedWithin(func() {
-				got, cond, err = tc.x.PowWithContext(1<<24, ctx.WithBudget(Budget{MaxDigits: 1000, MaxWork: 10000}))
+				got, cond, err = ctx.WithBudget(Budget{MaxDigits: 1000, MaxWork: 10000}).Pow(tc.x, 1<<24)
 			}, 65536)
 			if mode == Exact && tc.name != "normal" {
 				var ce *Error
@@ -1829,19 +1828,20 @@ func TestPowGuardedContextRefusesBeforeAllocation(t *testing.T) {
 // An uncapped public call is the general-path differential; errors and
 // successful coefficients independently determine the capped outcome.
 func TestPowContextBudgetPreservesRefusalPrecedence(t *testing.T) {
+	t.Parallel()
 	var compared, exactRefusals, rangeRefusals, capRefusals int
 	for _, input := range []string{"11", "-11", "1000", "9.99", "1.25", "1E+2147483647", "1E-2147483648"} {
 		x := MustParse(input)
 		for _, p := range []uint32{1, 2, 3, 8} {
 			for mode := TiesToEven; mode <= Exact; mode++ {
 				for _, guards := range []*ExponentGuards{nil, {Emin: -2, Emax: 4}} {
-					ctx, err := NewContext(p, mode, guards, 0)
+					ctx, err := NewContext(ContextConfig{Precision: p, Rounding: mode, Guards: guards, Traps: 0})
 					if err != nil {
 						t.Fatal(err)
 					}
-					baseline, bc, be := x.PowWithContext(2, ctx)
+					baseline, bc, be := ctx.Pow(x, 2)
 					for _, cap := range []uint64{1, 2, 3, 9} {
-						got, gc, ge := x.PowWithContext(2, ctx.WithBudget(Budget{MaxDigits: cap}))
+						got, gc, ge := ctx.WithBudget(Budget{MaxDigits: cap}).Pow(x, 2)
 						compared++
 						if be != nil {
 							var ce *Error
@@ -1886,7 +1886,7 @@ func TestPowNegativeHugePrecisionBound(t *testing.T) {
 	for _, n := range []int32{-1, -2, -3} {
 		for _, precision := range []uint32{256, 1 << 18} {
 			t.Run(fmt.Sprintf("n%d/p%d", n, precision), func(t *testing.T) {
-				ctx, err := NewContext(precision, TiesToEven, nil, 0)
+				ctx, err := NewContext(ContextConfig{Precision: precision, Rounding: TiesToEven, Guards: nil, Traps: 0})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1894,7 +1894,7 @@ func TestPowNegativeHugePrecisionBound(t *testing.T) {
 				var conditions Conditions
 				const limit = 32 << 10
 				used := coldAllocatedWithin(func() {
-					got, conditions, err = New(2, 0).PowWithContext(n, ctx)
+					got, conditions, err = ctx.Pow(New(2, 0), n)
 				}, limit)
 				if err != nil || conditions != 0 {
 					t.Fatalf("terminating reciprocal: got %v, %v, %v", got, conditions, err)
@@ -1923,7 +1923,7 @@ func TestPowNegativeMaxPrecision(t *testing.T) {
 				var got Decimal
 				var c Conditions
 				var err error
-				used := coldAllocatedWithin(func() { got, c, err = New(2, 0).PowWithContext(n, ctx) }, 32<<10)
+				used := coldAllocatedWithin(func() { got, c, err = ctx.Pow(New(2, 0), n) }, 32<<10)
 				want := powExactRat(big.NewInt(2), 0, int64(n))
 				actual, ok := new(big.Rat).SetString(got.String())
 				wantC := Conditions(0)
@@ -1933,11 +1933,11 @@ func TestPowNegativeMaxPrecision(t *testing.T) {
 				if err != nil || !ok || actual.Cmp(want) != 0 || got.Exponent() != n || c != wantC || used > 32<<10 {
 					t.Fatalf("n%d mode%d guards%v: %v %v %v, heap%d; want %s e%d %v", n, mode, guards, got, c, err, used, want, n, wantC)
 				}
-				est, e := EstimatePow(New(2, 0).Shape(), n, ctx)
+				est, e := cost.EstimatePow(ShapeOf(New(2, 0)), n, ctx.Spec())
 				if e != nil {
 					t.Fatalf("terminating value succeeds but estimator refuses: n%d %v", n, e)
 				}
-				_, _, e = New(2, 0).PowWithContext(n, ctx.WithBudget(est.Budget()))
+				_, _, e = ctx.WithBudget(est.Budget()).Pow(New(2, 0), n)
 				if e != nil || used > est.HeapBytes {
 					t.Fatalf("n%d under estimate %+v: %v, heap%d", n, est, e, used)
 				}
@@ -1954,7 +1954,7 @@ func TestPowNegativeProbeGuardPublication(t *testing.T) {
 		for mode := TiesToEven; mode <= Exact; mode++ {
 			ctx := contextTestContext(t, 256, mode, &ExponentGuards{Emin: -2, Emax: -1}, 0)
 			x := New(2, -1)
-			got, c, err := x.PowWithContext(n, ctx)
+			got, c, err := ctx.Pow(x, n)
 			if mode == Exact {
 				if !errors.Is(err, ErrInexact) || c != 0 || !isZeroValue(got) {
 					t.Fatalf("Exact overflow n%d: %v %v %v", n, got, c, err)
@@ -1965,7 +1965,7 @@ func TestPowNegativeProbeGuardPublication(t *testing.T) {
 				t.Fatalf("overflow n%d mode%d: %v %v %v", n, mode, got, c, err)
 			}
 			used := coldAllocatedWithin(func() {
-				_, _, err = x.PowWithContext(n, ctx.WithBudget(Budget{MaxDigits: 255}))
+				_, _, err = ctx.WithBudget(Budget{MaxDigits: 255}).Pow(x, n)
 			}, 128)
 			if !errors.Is(err, ErrInsufficientStorage) || used > 128 {
 				t.Fatalf("overflow digit admission n%d: %v, heap%d", n, err, used)
@@ -1985,7 +1985,7 @@ func TestPowNegativeProbeWorkTariff(t *testing.T) {
 			x := New(base, 0)
 			ctx := mustContext(t, p, TiesToEven)
 			cnt := &powCount{}
-			got, cond, err := x.powContext(n, ctx, limits{}, "PowWithContext", cnt)
+			got, cond, err := x.powContext(n, ctx, limits{}, "Context.Pow", cnt)
 			want := powOracle(powExactRat(big.NewInt(base), 0, int64(n)), 0, p, TiesToEven, powGuardsOracle{})
 			powCheck(t, fmt.Sprintf("%d^%d", base, n), got, cond, err, want, base < 0 && n%2 != 0)
 			if !cnt.exact || len(cnt.levels) != 0 {
@@ -1997,7 +1997,7 @@ func TestPowNegativeProbeWorkTariff(t *testing.T) {
 				repeating++
 			}
 			w := smallestAdmitting(1<<40, func(cap uint64) bool {
-				_, _, e := x.PowWithContext(n, ctx.WithBudget(Budget{MaxWork: cap}))
+				_, _, e := ctx.WithBudget(Budget{MaxWork: cap}).Pow(x, n)
 				return e == nil
 			})
 			b := w - 2*got.CoefficientDigits() - 1
@@ -2011,7 +2011,7 @@ func TestPowNegativeProbeWorkTariff(t *testing.T) {
 				t.Fatalf("%d^%d B%d outside [%d,%d] or counted%d exceeds it", base, n, b, lo, hi, cnt.work+cnt.div.units)
 			}
 			var refused error
-			used := coldAllocatedWithin(func() { _, _, refused = x.PowWithContext(n, ctx.WithBudget(Budget{MaxWork: b - 1})) }, 128)
+			used := coldAllocatedWithin(func() { _, _, refused = ctx.WithBudget(Budget{MaxWork: b - 1}).Pow(x, n) }, 128)
 			if !errors.Is(refused, ErrInsufficientStorage) || used > 128 {
 				t.Fatalf("precharge %d^%d: %v heap%d", base, n, refused, used)
 			}

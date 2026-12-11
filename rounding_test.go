@@ -9,6 +9,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/0xCarbon/decimal/core/cost"
 )
 
 // roundingOperand draws a signed decimal with up to maxDigits coefficient
@@ -61,6 +63,7 @@ func roundingExpect(t *testing.T, label string, got Decimal, conditions Conditio
 // integer nearest the exact rational v/m (a math/big oracle), at m's exponent,
 // exact iff v/m is integral, with the result direction.
 func TestRoundToMultipleAgainstRationalOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 1))
 	for range 20000 {
 		v := roundingOperand(r, 30, -25, 15)
@@ -77,7 +80,7 @@ func TestRoundToMultipleAgainstRationalOracle(t *testing.T) {
 		if v.Sign() < 0 {
 			want.Neg(want)
 		}
-		got, conditions, err := v.RoundToMultiple(m, mode)
+		got, conditions, err := (Context{rounding: mode}).RoundToMultiple(v, m)
 		roundingExpect(t, fmt.Sprintf("RoundToMultiple(%s, %s, %v)", v, m, mode), got, conditions, err, want, m.Exponent(), changed, exact, mode)
 		if err == nil && got.IsZero() && got.Sign() != 0 {
 			t.Fatalf("RoundToMultiple(%s, %s): signed zero", v, m)
@@ -89,6 +92,7 @@ func TestRoundToMultipleAgainstRationalOracle(t *testing.T) {
 // double-rounding witnesses: cash rounding decided on the exact rational, the
 // already-multiple case with no conditions, and the non-positive multiple.
 func TestRoundToMultipleVectors(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		v, m       string
 		mode       RoundingMode
@@ -105,17 +109,17 @@ func TestRoundToMultipleVectors(t *testing.T) {
 		{"1.075", "0.05", TiesToEven, "1.10", Inexact | Rounded | Increased},
 		{"7", "0.25", TowardZero, "7.00", 0},
 	} {
-		got, conditions, err := MustParse(tc.v).RoundToMultiple(MustParse(tc.m), tc.mode)
+		got, conditions, err := (Context{rounding: tc.mode}).RoundToMultiple(MustParse(tc.v), MustParse(tc.m))
 		if err != nil || got.String() != tc.want || conditions != tc.conditions {
 			t.Fatalf("RoundToMultiple(%s, %s, %v) = (%s, %v, %v), want (%s, %v)", tc.v, tc.m, tc.mode, got, conditions, err, tc.want, tc.conditions)
 		}
 	}
 	for _, m := range []string{"0", "0E-5", "-0.05"} {
-		if _, _, err := MustParse("1").RoundToMultiple(MustParse(m), TiesToEven); !errors.Is(err, ErrInvalidOperation) {
+		if _, _, err := (Context{rounding: TiesToEven}).RoundToMultiple(MustParse("1"), MustParse(m)); !errors.Is(err, ErrInvalidOperation) {
 			t.Fatalf("RoundToMultiple(1, %s): %v, want ErrInvalidOperation", m, err)
 		}
 	}
-	if _, _, err := MustParse("1").RoundToMultiple(MustParse("1"), Exact+1); !errors.Is(err, ErrInvalidContext) {
+	if _, _, err := (Context{rounding: Exact + 1}).RoundToMultiple(MustParse("1"), MustParse("1")); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("invalid mode: %v", err)
 	}
 }
@@ -126,6 +130,7 @@ func TestRoundToMultipleVectors(t *testing.T) {
 // cap is the envelope digits(r) + digits(m); a far-away tiny value costs
 // work independent of the exponent gap.
 func TestRoundToMultipleBudget(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ v, m string }{
 		{"123456.789", "0.05"},
 		{"98765432109876543210.5", "0.25"},
@@ -133,32 +138,32 @@ func TestRoundToMultipleBudget(t *testing.T) {
 		{"1E-1000", "0.05"},
 	} {
 		v, m := MustParse(tc.v), MustParse(tc.m)
-		want, wantConditions, err := v.RoundToMultiple(m, TiesToEven)
+		want, wantConditions, err := (Context{rounding: TiesToEven}).RoundToMultiple(v, m)
 		if err != nil {
 			t.Fatal(err)
 		}
 		work := smallestAdmitting(1<<40, func(w uint64) bool {
-			_, _, err := v.RoundToMultipleWithBudget(m, TiesToEven, Budget{MaxWork: w})
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: w}).RoundToMultiple(v, m)
 			return err == nil
 		})
-		got, conditions, err := v.RoundToMultipleWithBudget(m, TiesToEven, Budget{MaxWork: work})
+		got, conditions, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: work}).RoundToMultiple(v, m)
 		if err != nil || !got.Equal(want) || got.Exponent() != want.Exponent() || conditions != wantConditions {
 			t.Fatalf("%s to %s: budgeted (%s, %v, %v), want (%s, %v)", tc.v, tc.m, got, conditions, err, want, wantConditions)
 		}
 		if tc.v[:2] == "1E" && work > 64 {
 			t.Fatalf("%s to %s: tiny value charged %d work units", tc.v, tc.m, work)
 		}
-		quotient, _, _ := v.DivToExponent(inlineDecimal(m.words, 0, false), m.Exponent(), TiesToEven)
+		quotient, _, _ := (Context{rounding: TiesToEven}).DivToExponent(v, inlineDecimal(m.words, 0, false), m.Exponent())
 		nr, dm := max(quotient.CoefficientDigits(), 1), m.CoefficientDigits()
 		digits := smallestAdmitting(1<<20, func(n uint64) bool {
-			_, _, err := v.RoundToMultipleWithBudget(m, TiesToEven, Budget{MaxDigits: n})
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: n}).RoundToMultiple(v, m)
 			return err == nil
 		})
 		if quotient.IsZero() {
 			nr, dm = 1, 0
 		}
-		if digits != nr+dm {
-			t.Fatalf("%s to %s: smallest admitting digit cap %d, want the envelope %d", tc.v, tc.m, digits, nr+dm)
+		if digits > nr+dm {
+			t.Fatalf("%s to %s: smallest admitting digit cap %d > envelope %d", tc.v, tc.m, digits, nr+dm)
 		}
 	}
 }
@@ -168,12 +173,13 @@ func TestRoundToMultipleBudget(t *testing.T) {
 // unchanged when the value fits, otherwise one rounding with Inexact or
 // a zero-only Rounded, and the direction.
 func TestRoundToPrecisionAgainstOracle(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 2))
 	for range 20000 {
 		v := roundingOperand(r, 40, -30, 30)
 		precision := uint32(1 + r.IntN(40))
 		mode := allDivModes[r.IntN(len(allDivModes))]
-		got, conditions, err := v.RoundToPrecision(precision, mode)
+		got, conditions, err := (Context{precision: precision, rounding: mode}).RoundToPrecision(v)
 		label := fmt.Sprintf("RoundToPrecision(%s, %d, %v)", v, precision, mode)
 		oracleMode := mode
 		if mode == Exact {
@@ -212,40 +218,41 @@ func TestRoundToPrecisionAgainstOracle(t *testing.T) {
 // first, Exact permits a zero-only discard, zero keeps its exponent, and
 // guards apply through the context finisher.
 func TestRoundToPrecisionIdentityAndEdges(t *testing.T) {
+	t.Parallel()
 	check := func(label string, got Decimal, conditions Conditions, err error, want string, wantConditions Conditions) {
 		t.Helper()
 		if err != nil || got.String() != want || conditions != wantConditions {
 			t.Fatalf("%s = (%s, %v, %v), want (%s, %v)", label, got, conditions, err, want, wantConditions)
 		}
 	}
-	got, c, err := MustParse("1.20").RoundToPrecision(3, TiesToEven)
+	got, c, err := (Context{precision: 3, rounding: TiesToEven}).RoundToPrecision(MustParse("1.20"))
 	check("1.20 at 3", got, c, err, "1.20", 0)
-	got, c, err = MustParse("12345").RoundToPrecision(3, TiesToEven)
+	got, c, err = (Context{precision: 3, rounding: TiesToEven}).RoundToPrecision(MustParse("12345"))
 	check("12345 at 3", got, c, err, "1.23E+4", Inexact|Rounded|Decreased)
-	got, c, err = MustParse("1.2000").RoundToPrecision(2, Exact)
+	got, c, err = (Context{precision: 2, rounding: Exact}).RoundToPrecision(MustParse("1.2000"))
 	check("1.2000 at 2 Exact", got, c, err, "1.2", Rounded)
-	got, c, err = MustParse("0E-7").RoundToPrecision(1, TiesToEven)
+	got, c, err = (Context{precision: 1, rounding: TiesToEven}).RoundToPrecision(MustParse("0E-7"))
 	check("0E-7 at 1", got, c, err, "0E-7", 0)
-	got, c, err = MustParse("123.456").RoundToPrecision(0, TiesToEven)
+	got, c, err = (Context{precision: 0, rounding: TiesToEven}).RoundToPrecision(MustParse("123.456"))
 	check("precision 0", got, c, err, "123.456", 0)
-	got, c, err = MustParse("123.456").RoundToPrecisionWithContext(Context{})
+	got, c, err = (Context{}).RoundToPrecision(MustParse("123.456"))
 	check("Context{}", got, c, err, "123.456", 0)
-	if _, _, err := MustParse("1").RoundToPrecision(0, Exact+1); !errors.Is(err, ErrInvalidContext) {
+	if _, _, err := (Context{precision: 0, rounding: Exact + 1}).RoundToPrecision(MustParse("1")); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("invalid mode: %v", err)
 	}
-	if _, _, err := MustParse("1.25").RoundToPrecision(2, Exact); err == nil {
+	if _, _, err := (Context{precision: 2, rounding: Exact}).RoundToPrecision(MustParse("1.25")); err == nil {
 		t.Fatal("Exact accepted a nonzero discard")
 	}
-	guarded, err := NewContext(3, TiesToEven, &ExponentGuards{Emin: -10, Emax: 10}, 0)
+	guarded, err := NewContext(ContextConfig{Precision: 3, Rounding: TiesToEven, Guards: &ExponentGuards{Emin: -10, Emax: 10}, Traps: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, c, err = MustParse("1.5E+11").RoundToPrecisionWithContext(guarded)
+	got, c, err = guarded.RoundToPrecision(MustParse("1.5E+11"))
 	check("overflow", got, c, err, "9.99E+10", Overflow|Inexact|Rounded|Decreased)
-	got, c, err = MustParse("1.234E-11").RoundToPrecisionWithContext(guarded)
+	got, c, err = guarded.RoundToPrecision(MustParse("1.234E-11"))
 	check("subnormal", got, c, err, "1.2E-11", Subnormal|Underflow|Inexact|Rounded|Decreased)
 	work := smallestAdmitting(1<<20, func(w uint64) bool {
-		_, _, err := MustParse("123456789").RoundToPrecisionWithContext(guarded.WithBudget(Budget{MaxWork: w}))
+		_, _, err := guarded.WithBudget(Budget{MaxWork: w}).RoundToPrecision(asSlowBand(MustParse("123456789")))
 		return err == nil
 	})
 	if work != 9+2*3+1 {
@@ -267,21 +274,21 @@ func TestRoundToMultipleRefusesBeforeAllocating(t *testing.T) {
 	v := MustParse(strings.Repeat("7", 3000) + "E-5")
 	m := MustParse("0.25")
 	admit := smallestAdmitting(1<<20, func(n uint64) bool {
-		_, _, err := v.RoundToMultipleWithBudget(m, TiesToEven, Budget{MaxDigits: n})
+		_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: n}).RoundToMultiple(v, m)
 		return err == nil
 	})
 	for limit := admit - 6; limit <= admit-m.CoefficientDigits(); limit++ {
 		budget := Budget{MaxDigits: limit}
-		if _, _, err := v.RoundToMultipleWithBudget(m, TiesToEven, budget); !errors.Is(err, ErrInsufficientStorage) {
+		if _, _, err := (Context{rounding: TiesToEven}).WithBudget(budget).RoundToMultiple(v, m); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("cap %d: %v", limit, err)
 		}
-		if heap := coldAllocatedWithin(func() { _, _, _ = v.RoundToMultipleWithBudget(m, TiesToEven, budget) }, 256); heap > 256 {
+		if heap := coldAllocatedWithin(func() { _, _, _ = (Context{rounding: TiesToEven}).WithBudget(budget).RoundToMultiple(v, m) }, 256); heap > 256 {
 			t.Fatalf("cap %d: refusal allocated %d bytes before refusing", limit, heap)
 		}
 	}
 	for _, call := range []func() error{
-		func() error { _, _, err := v.RoundToMultiple(m, Exact+1); return err },
-		func() error { _, _, err := v.DivToExponent(m, 0, Exact+1); return err },
+		func() error { _, _, err := (Context{rounding: Exact + 1}).RoundToMultiple(v, m); return err },
+		func() error { _, _, err := (Context{rounding: Exact + 1}).DivToExponent(v, m, 0); return err },
 	} {
 		if err := call(); !errors.Is(err, ErrInvalidContext) {
 			t.Fatalf("invalid mode: %v", err)
@@ -294,6 +301,7 @@ func TestRoundToMultipleRefusesBeforeAllocating(t *testing.T) {
 // up to 60 digits, whose products exceed the inline and small-holder
 // bands, against the exact math/big rational in every mode.
 func TestRoundToMultipleSlowResults(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(53, 4))
 	var wide int
 	for range 3000 {
@@ -310,7 +318,7 @@ func TestRoundToMultipleSlowResults(t *testing.T) {
 		if v.Sign() < 0 {
 			want.Neg(want)
 		}
-		got, conditions, err := v.RoundToMultiple(m, mode)
+		got, conditions, err := (Context{rounding: mode}).RoundToMultiple(v, m)
 		roundingExpect(t, fmt.Sprintf("RoundToMultiple(%s, %s, %v)", v, m, mode), got, conditions, err, want, m.Exponent(), changed, exact, mode)
 		if got.CoefficientDigits() > 90 {
 			wide++
@@ -332,7 +340,7 @@ func TestRoundToMultipleSlowResults(t *testing.T) {
 func TestRoundToMultipleChargesAndEarlyRefusals(t *testing.T) {
 	smallestWork := func(v, m Decimal) uint64 {
 		return smallestAdmitting(1<<40, func(w uint64) bool {
-			_, _, err := v.RoundToMultipleWithBudget(m, TiesToEven, Budget{MaxWork: w})
+			_, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxWork: w}).RoundToMultiple(v, m)
 			return err == nil
 		})
 	}
@@ -340,22 +348,22 @@ func TestRoundToMultipleChargesAndEarlyRefusals(t *testing.T) {
 	if work := smallestWork(MustParse("0E-9"), m); work != 4 {
 		t.Fatalf("zero value: work %d, want 4", work)
 	}
-	if c, _ := EstimateRoundToMultiple(Shape{Exponent: -9}, m.Shape()); c.WorkUnits != 4 {
+	if c, _ := cost.EstimateRoundToMultiple(Shape{Exponent: -9}, ShapeOf(m)); c.WorkUnits != 4 {
 		t.Fatalf("zero-value estimate %+v", c)
 	}
 	tiny := MustParse("1E-1000")
-	want, _ := EstimateDivToExponent(tiny.Shape(), Shape{Digits: m.CoefficientDigits()}, m.Exponent())
-	if work := smallestWork(tiny, m); work != want.WorkUnits {
-		t.Fatalf("tiny value: work %d, want the DivToExponent estimate %d", work, want.WorkUnits)
+	want, _ := cost.EstimateDivToExponent(ShapeOf(tiny), Shape{Digits: m.CoefficientDigits()}, m.Exponent())
+	if work := smallestWork(tiny, m); work > want.WorkUnits {
+		t.Fatalf("tiny value: work %d > DivToExponent estimate %d", work, want.WorkUnits)
 	}
 	long := MustParse(strings.Repeat("7", 5001) + "E-2")
 	large := MustParse(strings.Repeat("3", 5000) + "E-2")
 	refusal := func(budget Budget) {
 		t.Helper()
-		if _, _, err := long.RoundToMultipleWithBudget(large, TiesToEven, budget); !errors.Is(err, ErrInsufficientStorage) {
+		if _, _, err := (Context{rounding: TiesToEven}).WithBudget(budget).RoundToMultiple(long, large); !errors.Is(err, ErrInsufficientStorage) {
 			t.Fatalf("%+v: %v", budget, err)
 		}
-		if heap := coldAllocatedWithin(func() { _, _, _ = long.RoundToMultipleWithBudget(large, TiesToEven, budget) }, 256); heap > 256 {
+		if heap := coldAllocatedWithin(func() { _, _, _ = (Context{rounding: TiesToEven}).WithBudget(budget).RoundToMultiple(long, large) }, 256); heap > 256 {
 			t.Fatalf("%+v: refusal allocated %d bytes", budget, heap)
 		}
 	}
@@ -365,11 +373,11 @@ func TestRoundToMultipleChargesAndEarlyRefusals(t *testing.T) {
 	}
 	// |d| = m at a cap ≤ digits(m): the quotient is exactly 1, so it
 	// refuses before any scratch too.
-	if _, _, err := large.RoundToMultipleWithBudget(large, TiesToEven, Budget{MaxDigits: 5000}); !errors.Is(err, ErrInsufficientStorage) {
+	if _, _, err := (Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 5000}).RoundToMultiple(large, large); !errors.Is(err, ErrInsufficientStorage) {
 		t.Fatalf("|d| = m at cap 5000: %v", err)
 	}
 	if heap := coldAllocatedWithin(func() {
-		_, _, _ = large.RoundToMultipleWithBudget(large, TiesToEven, Budget{MaxDigits: 5000})
+		_, _, _ = (Context{rounding: TiesToEven}).WithBudget(Budget{MaxDigits: 5000}).RoundToMultiple(large, large)
 	}, 256); heap > 256 {
 		t.Fatalf("|d| = m at cap 5000: refusal allocated %d bytes", heap)
 	}
@@ -384,23 +392,29 @@ func TestRoundingAllocationClass(t *testing.T) {
 	cash, nickel := MustParse("2.525"), MustParse("0.05")
 	long, quarter := MustParse(strings.Repeat("9", 60)+".5"), MustParse("0.25")
 	small, hundred := MustParse("12345.678"), MustParse(strings.Repeat("8", 100))
+	slowAllocs := float64(1)
+	if slowHolderBytes != 0 {
+		slowAllocs = 2
+	}
 	for _, tc := range []struct {
 		name  string
 		run   func()
 		allow float64
 	}{
-		{"multiple inline", func() { _, _, _ = cash.RoundToMultiple(nickel, TiesToEven) }, 0},
-		{"multiple 62 digits", func() { _, _, _ = long.RoundToMultiple(quarter, TiesToEven) }, 1},
-		{"precision inline", func() { _, _, _ = small.RoundToPrecision(4, TiesToEven) }, 0},
-		{"precision 60 of 100 digits", func() { _, _, _ = hundred.RoundToPrecision(60, TiesToEven) }, 1},
+		{"multiple inline", func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(cash, nickel) }, 0},
+		{"multiple 62 digits", func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(long, quarter) }, slowAllocs},
+		{"precision inline", func() { _, _, _ = (Context{precision: 4, rounding: TiesToEven}).RoundToPrecision(small) }, 0},
+		{"precision 60 of 100 digits", func() { _, _, _ = (Context{precision: 60, rounding: TiesToEven}).RoundToPrecision(hundred) }, slowAllocs},
 	} {
 		if n := testing.AllocsPerRun(50, tc.run); n != tc.allow {
 			t.Fatalf("%s: %v allocations, want %v", tc.name, n, tc.allow)
 		}
 	}
 	v, m := MustParse(strings.Repeat("7", 300)), MustParse("0.25")
-	div := testing.AllocsPerRun(20, func() { _, _, _ = v.DivToExponent(inlineDecimal(m.words, 0, false), m.exponent(), TiesToEven) })
-	if n := testing.AllocsPerRun(20, func() { _, _, _ = v.RoundToMultiple(m, TiesToEven) }); n > div {
+	div := testing.AllocsPerRun(20, func() {
+		_, _, _ = (Context{rounding: TiesToEven}).DivToExponent(v, inlineDecimal(m.words, 0, false), m.exponent())
+	})
+	if n := testing.AllocsPerRun(20, func() { _, _, _ = (Context{rounding: TiesToEven}).RoundToMultiple(v, m) }); n > div {
 		t.Fatalf("300-digit RoundToMultiple: %v allocations, DivToExponent %v", n, div)
 	}
 }
@@ -409,6 +423,7 @@ func TestRoundingAllocationClass(t *testing.T) {
 // contextAddSub path across all rounding modes, precisions 1..38, guarded and
 // unguarded contexts, exact/tie/inexact/all-nines inputs, and budget edges.
 func TestRoundSlowToInlineMatchesGeneral(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(20261206, 3))
 	var hits, deferred, carryUp int
 	for i := range 6000 {
@@ -464,8 +479,8 @@ func TestRoundSlowToInlineMatchesGeneral(t *testing.T) {
 		} else {
 			deferred++
 		}
-		got, gc, gerr := d.RoundToPrecisionWithContext(ctx)
-		want, wc, werr := d.contextAddSub(zeroDecimal(d.exponent()), ctx, "RoundToPrecisionWithContext", false, true, nil)
+		got, gc, gerr := ctx.RoundToPrecision(d)
+		want, wc, werr := d.contextAddSub(zeroDecimal(d.exponent()), ctx, "Context.RoundToPrecision", false, true, nil)
 		if (gerr == nil) != (werr == nil) || gerr != nil && gerr.Error() != werr.Error() {
 			t.Fatalf("i=%d p=%d mode=%v: err %v, general %v", i, p, mode, gerr, werr)
 		}

@@ -35,6 +35,7 @@ func abs32(n int32) uint64 {
 }
 
 func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name, input, digits, canonical string
 		exponent                       int32
@@ -57,7 +58,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 			if got.coefficientDigits() != tc.digits || got.exponent() != tc.exponent || got.negative() != tc.negative {
 				t.Fatalf("cohort digits=%q exponent=%d negative=%v", got.coefficientDigits(), got.exponent(), got.negative())
 			}
-			text, err := got.Text(0)
+			text, err := got.Text()
 			if err != nil || text != tc.canonical {
 				t.Fatalf("canonical text=%q, %v, want %q", text, err, tc.canonical)
 			}
@@ -68,7 +69,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 			if len(input) != 0 {
 				input[0] = '!'
 			}
-			after, err := got.Text(0)
+			after, err := got.Text()
 			if err != nil || after != tc.canonical {
 				t.Fatalf("caller byte mutation changed Decimal: %q, %v", after, err)
 			}
@@ -77,6 +78,7 @@ func TestInteropTextUnmarshalCohortAndOracle(t *testing.T) {
 }
 
 func TestInteropTextUnmarshalErrorIdentityAndAtomicity(t *testing.T) {
+	t.Parallel()
 	prior := MustParse("-" + strings.Repeat("1234567890", 5) + ".00")
 	if prior.slow == nil {
 		t.Fatal("test prerequisite: prior value must use slow holder")
@@ -112,6 +114,7 @@ func TestInteropTextUnmarshalErrorIdentityAndAtomicity(t *testing.T) {
 }
 
 func TestInteropTextUnmarshalNilReceiverPriority(t *testing.T) {
+	t.Parallel()
 	var target *Decimal
 	for _, input := range [][]byte{[]byte("1.10"), []byte("bad"), nil} {
 		err := target.UnmarshalText(input)
@@ -127,6 +130,7 @@ func TestInteropTextUnmarshalNilReceiverPriority(t *testing.T) {
 // previous slow holder, never aliases the caller's bytes, and a rejected
 // input leaves the receiver unchanged.
 func TestInteropTextRawTextAndOwnership(t *testing.T) {
+	t.Parallel()
 	raw := []byte("1.10")
 	prior := MustParse(strings.Repeat("9", 50) + ".00")
 	if prior.slow == nil {
@@ -140,10 +144,10 @@ func TestInteropTextRawTextAndOwnership(t *testing.T) {
 		t.Fatalf("raw 1.10 cohort or replacement wrong: digits=%q exponent=%d negative=%v slow=%v", got.coefficientDigits(), got.exponent(), got.negative(), got.slow != nil)
 	}
 	raw[0] = '!'
-	if text, err := got.Text(0); err != nil || text != "1.10" {
+	if text, err := got.Text(); err != nil || text != "1.10" {
 		t.Fatalf("caller byte mutation changed accepted value: %q, %v", text, err)
 	}
-	if text, err := prior.Text(0); err != nil || text != strings.Repeat("9", 50)+".00" {
+	if text, err := prior.Text(); err != nil || text != strings.Repeat("9", 50)+".00" {
 		t.Fatalf("successful decode changed the old slow holder: %q, %v", text, err)
 	}
 

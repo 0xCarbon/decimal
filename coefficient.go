@@ -7,6 +7,9 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/0xCarbon/decimal/core/limbs"
+	"github.com/0xCarbon/decimal/internal/tariff"
 )
 
 // Exact coefficient interchange: every form exchanges the constructed cohort,
@@ -30,15 +33,15 @@ func NewInt128(hi int64, lo uint64, exponent int32) Decimal {
 	return inlineDecimal(uint128{lo, high}, exponent, negative)
 }
 
-// CoefficientInt128 returns the coefficient as signed 128-bit
+// CoefficientInt128 returns d's coefficient as signed 128-bit
 // two's-complement words. ok is false, with zero words, exactly when the
 // coefficient lies outside [−2^127, 2^127−1]. The exponent is reported
-// separately by Exponent. It never allocates.
-func (d Decimal) CoefficientInt128() (hi int64, lo uint64, ok bool) {
+// separately by d.Exponent(). It never allocates.
+func CoefficientInt128(d Decimal) (hi int64, lo uint64, ok bool) {
 	if d.slow != nil {
 		// Published slow coefficients are at least 2^128 (the canonical
 		// band); the limbs decide rather than the band.
-		inline, fits := publishInline(d.slow.limbs, d.exponent(), d.negative())
+		inline, fits := publishInline(d.slowLimbs(), d.exponent(), d.negative())
 		if !fits {
 			return 0, 0, false
 		}
@@ -77,7 +80,79 @@ type SQLDecimal struct{ Decimal Decimal }
 // is written into buf[:0] when its capacity suffices.
 func (v SQLDecimal) Decompose(buf []byte) (form byte, negative bool, coefficient []byte, exponent int32) {
 	d := v.Decimal
-	coefficient = appendMagnitude(buf[:0], d)
+	if d.slow == nil && d.words.hi == 0 {
+		lo := d.words.lo
+		if lo == 0 {
+			return 0, false, buf[:0], d.exponent()
+		}
+		n := (bits.Len64(lo) + 7) >> 3
+		if cap(buf) >= n {
+			out := buf[:n]
+			putBigEndianShort(out, lo)
+			return 0, d.negative(), out, d.exponent()
+		}
+		var out []byte
+		switch n {
+		case 1:
+			var a [1]byte
+			a[0] = byte(lo)
+			out = a[:]
+		case 2:
+			var a [2]byte
+			binary.BigEndian.PutUint16(a[:], uint16(lo))
+			out = a[:]
+		case 3:
+			var a [3]byte
+			a[0] = byte(lo >> 16)
+			a[1] = byte(lo >> 8)
+			a[2] = byte(lo)
+			out = a[:]
+		case 4:
+			var a [4]byte
+			binary.BigEndian.PutUint32(a[:], uint32(lo))
+			out = a[:]
+		case 5:
+			var a [5]byte
+			a[0] = byte(lo >> 32)
+			binary.BigEndian.PutUint32(a[1:], uint32(lo))
+			out = a[:]
+		case 6:
+			var a [6]byte
+			binary.BigEndian.PutUint16(a[:2], uint16(lo>>32))
+			binary.BigEndian.PutUint32(a[2:], uint32(lo))
+			out = a[:]
+		case 7:
+			var a [7]byte
+			a[0] = byte(lo >> 48)
+			binary.BigEndian.PutUint16(a[1:3], uint16(lo>>32))
+			binary.BigEndian.PutUint32(a[3:], uint32(lo))
+			out = a[:]
+		default: // 8
+			var a [8]byte
+			binary.BigEndian.PutUint64(a[:], lo)
+			out = a[:]
+		}
+		return 0, d.negative(), out, d.exponent()
+	}
+	return decomposeWide(buf, d)
+}
+
+//go:noinline
+func decomposeWide(buf []byte, d Decimal) (form byte, negative bool, coefficient []byte, exponent int32) {
+	if d.slow == nil {
+		hi, lo := d.words.hi, d.words.lo
+		n := 8 + (bits.Len64(hi)+7)>>3
+		var out []byte
+		if cap(buf) >= n {
+			out = buf[:n]
+		} else {
+			out = make([]byte, n)
+		}
+		putBigEndianShort(out[:n-8], hi)
+		binary.BigEndian.PutUint64(out[n-8:], lo)
+		return 0, d.negative(), out, d.exponent()
+	}
+	coefficient = appendMagnitudeSlow(buf[:0], d)
 	return 0, d.negative() && len(coefficient) > 0, coefficient, d.exponent()
 }
 
@@ -90,29 +165,58 @@ func (d *Decimal) Compose(form byte, negative bool, coefficient []byte, exponent
 	// window, so there is nothing to plan. A nil receiver or another form
 	// takes the general path for its error.
 	if d != nil && form == 0 {
-		if len(coefficient) == 0 {
-			*d = zeroDecimal(exponent)
+		n := len(coefficient)
+		if n <= 8 {
+			var lo uint64
+			switch n {
+			case 0:
+			case 4:
+				lo = uint64(binary.BigEndian.Uint32(coefficient))
+			case 3:
+				lo = uint64(coefficient[0])<<16 | uint64(binary.BigEndian.Uint16(coefficient[1:]))
+			case 2:
+				lo = uint64(binary.BigEndian.Uint16(coefficient))
+			case 1:
+				lo = uint64(coefficient[0])
+			case 8:
+				lo = binary.BigEndian.Uint64(coefficient)
+			case 5, 6, 7:
+				lo = uint64(binary.BigEndian.Uint32(coefficient))<<((uint(n-4)&3)*8) | uint64(binary.BigEndian.Uint32(coefficient[n-4:]))
+			}
+			d.words = uint128{lo: lo}
+			d.meta = packSignExponent(exponent, negative && lo != 0)
+			if d.slow != nil {
+				d.slow = nil
+			}
 			return nil
 		}
-		if len(coefficient) <= 16 {
-			*d = inlineDecimal(bigEndian128(coefficient), exponent, negative)
+		if n <= 16 {
+			lo := binary.BigEndian.Uint64(coefficient[n-8:])
+			hi := binary.BigEndian.Uint64(coefficient) >> ((uint(16-n) & 7) * 8)
+			d.words = uint128{lo: lo, hi: hi}
+			d.meta = packSignExponent(exponent, negative && lo|hi != 0)
+			if d.slow != nil {
+				d.slow = nil
+			}
 			return nil
 		}
 	}
+	return d.composeDefault(form, negative, coefficient, exponent)
+}
+
+//go:noinline
+func (d *Decimal) composeDefault(form byte, negative bool, coefficient []byte, exponent int32) error {
 	return d.compose(form, negative, coefficient, exponent, Budget{}, "Compose")
 }
 
-// ComposeWithBudget is Compose with the copied digit and work quotas of a
-// Budget, applied to the conservative envelope of the raw coefficient
-// length.
-func (d *Decimal) ComposeWithBudget(form byte, negative bool, coefficient []byte, exponent int32, budget Budget) error {
-	// As Compose: 1 to 16 bytes are the inline coefficient as they are,
-	// under a budget that admits their envelope.
-	if n := len(coefficient); d != nil && form == 0 && n >= 1 && n <= 16 && binaryInlineAdmitted(n, budget) {
-		*d = inlineDecimal(bigEndian128(coefficient), exponent, negative)
-		return nil
+// Compose constructs a Decimal from the database/sql decompose convention
+// under c's Budget (MaxInputDigits, MaxDigits, MaxAllocBytes, MaxWork).
+func (c Context) Compose(form byte, negative bool, coefficient []byte, exponent int32) (Decimal, error) {
+	var d Decimal
+	if err := d.compose(form, negative, coefficient, exponent, c.Budget(), "Context.Compose"); err != nil {
+		return Decimal{}, err
 	}
-	return d.compose(form, negative, coefficient, exponent, budget, "ComposeWithBudget")
+	return d, nil
 }
 
 func (d *Decimal) compose(form byte, negative bool, coefficient []byte, exponent int32, budget Budget, op string) error {
@@ -136,20 +240,17 @@ func (d *Decimal) compose(form byte, negative bool, coefficient []byte, exponent
 
 // NewTwosComplement constructs coefficient·10^exponent from a
 // two's-complement coefficient of any width with sign extension, in the
-// given byte order (binary.BigEndian as in Parquet, binary.LittleEndian as
-// in Arrow and storage lanes, or binary.NativeEndian). Empty input returns
-// ErrConversionSyntax; any other ByteOrder returns ErrInvalidOperation; an
-// input beyond the addressable window returns ErrInsufficientStorage. The
-// input is neither mutated nor retained.
+// given byte order (binary.BigEndian, binary.LittleEndian, or
+// binary.NativeEndian).
 func NewTwosComplement(b []byte, order binary.ByteOrder, exponent int32) (Decimal, error) {
 	return newTwosComplement(b, order, exponent, Budget{}, "NewTwosComplement")
 }
 
-// NewTwosComplementWithBudget is NewTwosComplement with the copied quotas
-// of a Budget, checked against the conservative envelope
-// of the raw input length before any conversion.
-func NewTwosComplementWithBudget(b []byte, order binary.ByteOrder, exponent int32, budget Budget) (Decimal, error) {
-	return newTwosComplement(b, order, exponent, budget, "NewTwosComplementWithBudget")
+// NewTwosComplement constructs coefficient·10^exponent from a two's-complement
+// byte slice under c's Budget (MaxInputDigits, MaxDigits, MaxAllocBytes,
+// MaxWork).
+func (c Context) NewTwosComplement(b []byte, order binary.ByteOrder, exponent int32) (Decimal, error) {
+	return newTwosComplement(b, order, exponent, c.Budget(), "Context.NewTwosComplement")
 }
 
 func newTwosComplement(b []byte, order binary.ByteOrder, exponent int32, budget Budget, op string) (Decimal, error) {
@@ -193,31 +294,23 @@ func (r binaryReader) at(i int) byte {
 }
 
 // fromBinary converts a two's-complement (signed) or unsigned magnitude
-// coefficient. Admission uses the raw length; sizing uses the length after
-// sign-padding bytes are skipped.
+// coefficient. Inputs of at most 16 bytes run on the 0-alloc inline fast path
+// whenever physical digit and fast-path work (1) caps admit them.
 func fromBinary(b []byte, little, signed, negativeFlag bool, exponent int32, budget Budget, op string) (Decimal, error) {
-	// At most 16 bytes fit the inline coefficient and every target's address
-	// window: an unbudgeted conversion has nothing to plan or strip, and a
-	// budgeted one only the envelope of its raw length to admit, as the
-	// general conversion admits it before it strips the sign padding.
-	if len(b) <= 16 && (budget.MaxInputDigits|budget.MaxDigits|budget.MaxWork == 0 || binaryInlineAdmitted(len(b), budget)) {
-		return inlineBinary(b, little, signed, negativeFlag, exponent), nil
+	if len(b) <= 16 && (budget.MaxWork == 0 || budget.MaxWork >= 1) {
+		d := inlineBinary(b, little, signed, negativeFlag, exponent)
+		if budget.MaxInputDigits != 0 || budget.MaxDigits != 0 {
+			digits := d.CoefficientDigits()
+			if budget.MaxInputDigits != 0 && digits > budget.MaxInputDigits {
+				return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+			}
+			if budget.MaxDigits != 0 && digits > budget.MaxDigits {
+				return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+			}
+		}
+		return d, nil
 	}
 	return fromBinaryGeneral(b, little, signed, negativeFlag, exponent, budget, op)
-}
-
-// binaryInlineAdmitted reports whether budget admits the general
-// conversion of n ≤ 16 raw bytes: by the envelope of 16 bytes, which bounds
-// every such length's, or else by the envelope of n bytes, its digit bound
-// against both digit caps and its work bound.
-//
-//go:noinline
-func binaryInlineAdmitted(n int, budget Budget) bool {
-	if budget.admitsConversion(inlineBinaryDigits, inlineBinaryWork) {
-		return true
-	}
-	u, w, ok := binaryEnvelope(uint64(n) * 8)
-	return ok && admitted(budget.MaxInputDigits, u, true) && admitted(budget.MaxDigits, u, true) && admitted(budget.MaxWork, w, true)
 }
 
 // fromBinaryGeneral is the general conversion: it owns every refusal and
@@ -237,9 +330,23 @@ func fromBinaryGeneral(b []byte, little, signed, negativeFlag bool, exponent int
 		return Decimal{}, newError(op, ErrInsufficientStorage)
 	}
 	u, w, ok := binaryEnvelope(rawBits)
-	if !ok || !admitted(budget.MaxInputDigits, u, true) || !admitted(budget.MaxDigits, u, true) ||
-		!admitted(budget.MaxWork, w, true) || !binaryAdmitted(uint64(len(b)), u) {
+	if !ok {
 		return Decimal{}, newError(op, ErrInsufficientStorage)
+	}
+	if budget.MaxInputDigits != 0 && u > budget.MaxInputDigits {
+		return Decimal{}, budgetError(op, AxisInputDigits, budget.MaxInputDigits)
+	}
+	if budget.MaxDigits != 0 && u > budget.MaxDigits {
+		return Decimal{}, budgetError(op, AxisDigits, budget.MaxDigits)
+	}
+	if budget.MaxWork != 0 && w > budget.MaxWork {
+		return Decimal{}, budgetError(op, AxisWork, budget.MaxWork)
+	}
+	if !binaryAdmitted(uint64(len(b)), u) {
+		return Decimal{}, newError(op, ErrInsufficientStorage)
+	}
+	if err := publishAllocCheck(budgetArith(budget), u, digitLimbs(u), op); err != nil {
+		return Decimal{}, err
 	}
 	start := 0
 	for start < len(b) && r.at(start) == pad {
@@ -294,127 +401,129 @@ func inlineBinary(b []byte, little, signed, negative bool, exponent int32) Decim
 // bigEndian128 returns the unsigned value of at most 16 big-endian bytes.
 func bigEndian128(b []byte) uint128 {
 	n := len(b)
-	if n >= 8 {
-		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> (uint(16-n) * 8)}
+	if n > 8 {
+		return uint128{binary.BigEndian.Uint64(b[n-8:]), binary.BigEndian.Uint64(b) >> ((uint(16-n) & 7) * 8)}
 	}
-	if n == 4 {
-		return uint128{lo: uint64(binary.BigEndian.Uint32(b))}
+	if n == 8 {
+		return uint128{lo: binary.BigEndian.Uint64(b)}
 	}
-	var lo uint64
-	for _, v := range b {
-		lo = lo<<8 | uint64(v)
+	if n >= 4 {
+		return uint128{lo: uint64(binary.BigEndian.Uint32(b))<<((uint(n-4)&3)*8) | uint64(binary.BigEndian.Uint32(b[n-4:]))}
 	}
-	return uint128{lo, 0}
+	if n >= 2 {
+		return uint128{lo: uint64(binary.BigEndian.Uint16(b))<<((uint(n-2)&1)*8) | uint64(binary.BigEndian.Uint16(b[n-2:]))}
+	}
+	if n == 1 {
+		return uint128{lo: uint64(b[0])}
+	}
+	return uint128{}
 }
 
 // littleEndian128 returns the unsigned value of at most 16 little-endian bytes.
 func littleEndian128(b []byte) uint128 {
 	n := len(b)
-	if n >= 8 {
-		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> (uint(16-n) * 8)}
+	if n > 8 {
+		return uint128{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[n-8:]) >> ((uint(16-n) & 7) * 8)}
 	}
-	if n == 4 {
-		return uint128{lo: uint64(binary.LittleEndian.Uint32(b))}
+	if n == 8 {
+		return uint128{lo: binary.LittleEndian.Uint64(b)}
 	}
-	var lo uint64
-	for i := len(b); i > 0; i-- {
-		lo = lo<<8 | uint64(b[i-1])
+	if n >= 4 {
+		return uint128{lo: uint64(binary.LittleEndian.Uint32(b)) | uint64(binary.LittleEndian.Uint32(b[n-4:]))<<((uint(n-4)&3)*8)}
 	}
-	return uint128{lo, 0}
+	if n >= 2 {
+		return uint128{lo: uint64(binary.LittleEndian.Uint16(b)) | uint64(binary.LittleEndian.Uint16(b[n-2:]))<<((uint(n-2)&1)*8)}
+	}
+	if n == 1 {
+		return uint128{lo: uint64(b[0])}
+	}
+	return uint128{}
 }
 
 // binaryHorner is the general conversion: Horner over bytes from index
-// start into base-10^9 limbs. With invert, a negative two's-complement
+// start into base-10^18 limbs. With invert, a negative two's-complement
 // input converts as ~x + 1 without mutating the caller's bytes. A result
 // whose envelope fits conversionScratchLimbs is built on the stack and
 // published with one allocation.
 func binaryHorner(r binaryReader, start int, invert, negative bool, exponent int32) Decimal {
 	strippedBits := uint64(len(r.b)-start) * 8
 	digits, _, _ := binaryEnvelope(strippedBits)
-	count := 1 + (digits-1)/9 + 1
+	count := digitLimbs(digits) + 1
 	if count <= conversionScratchLimbs {
-		var scratch [conversionScratchLimbs]uint32
+		var scratch [conversionScratchLimbs]uint64
 		used := hornerFill(scratch[:count], r, start, invert)
 		return publishScratch(scratch[:used], exponent, negative)
 	}
-	out := make([]uint32, count)
+	out := make([]uint64, count)
 	used := hornerFill(out, r, start, invert)
 	return publishOwned(out[:used], exponent, negative)
 }
 
-// hornerFill writes binaryHorner's limbs into out, sized by the envelope,
-// and returns the count used.
-func hornerFill(out []uint32, r binaryReader, start int, invert bool) int {
-	if len(out) <= 16 {
-		var pairs [8]uint64
-		return hornerFillPairedBuf(out, pairs[:], r, start, invert)
-	}
-	if len(out) <= 128 {
-		return hornerFillPaired64(out, r, start, invert)
-	}
-	used := 0
-	feed := func(v uint64, factor uint64) {
-		carry := v
-		for i := range used {
-			t := uint64(out[i])*factor + carry
-			carry = t / decimalLimbBase
-			out[i] = uint32(t - carry*decimalLimbBase)
+// hornerFill writes binaryHorner's base-10^18 limbs into out, sized by the
+// envelope, using subquadratic core/limbs.FromWords64 for > 32 words and
+// 64-bit Horner below, and returns the count used.
+func hornerFill(out []uint64, r binaryReader, start int, invert bool) int {
+	nBytes := len(r.b) - start
+	if nBytes > 256 {
+		if !r.little && !invert {
+			return len(limbs.FromBigEndianBytes(out, r.b[start:]))
 		}
-		for carry != 0 {
-			q := carry / decimalLimbBase
-			out[used] = uint32(carry - q*decimalLimbBase)
-			carry = q
-			used++
+		nWords := (nBytes + 7) / 8
+		var wStack [512]uint64
+		var w64 []uint64
+		if nWords <= len(wStack) {
+			w64 = wStack[:nWords]
+		} else {
+			w64 = make([]uint64, nWords)
 		}
-	}
-	// The leading bytes that do not fill a group of four go one at a
-	// time; the rest go four per pass over the limbs.
-	i := start
-	for lead := (len(r.b) - start) % 4; lead > 0; lead-- {
-		v := r.at(i)
-		if invert {
-			v = ^v
-		}
-		feed(uint64(v), 1<<8)
-		i++
-	}
-	for ; i < len(r.b); i += 4 {
-		v := uint32(r.at(i))<<24 | uint32(r.at(i+1))<<16 | uint32(r.at(i+2))<<8 | uint32(r.at(i+3))
-		if invert {
-			v = ^v
-		}
-		feed(uint64(v), 1<<32)
-	}
-	if invert {
-		carry := uint64(1)
-		for i := 0; carry != 0; i++ {
-			if i == used {
-				out[used] = 0
-				used++
+		wi := nWords - 1
+		i := start
+		if lead := nBytes % 8; lead > 0 {
+			var leadVal uint64
+			for range lead {
+				v := r.at(i)
+				if invert {
+					v = ^v
+				}
+				leadVal = leadVal<<8 | uint64(v)
+				i++
 			}
-			t := uint64(out[i]) + carry
-			if t >= decimalLimbBase {
-				out[i] = uint32(t - decimalLimbBase)
-				carry = 1
+			w64[wi] = leadVal
+			wi--
+		}
+		for ; i < len(r.b); i += 8 {
+			var w uint64
+			if r.little {
+				w = binary.LittleEndian.Uint64(r.b[len(r.b)-8-i:])
 			} else {
-				out[i] = uint32(t)
-				carry = 0
+				w = binary.BigEndian.Uint64(r.b[i:])
+			}
+			if invert {
+				w = ^w
+			}
+			w64[wi] = w
+			wi--
+		}
+		used := len(limbs.FromWords64(out, w64))
+		if invert {
+			carry := uint64(1)
+			for j := 0; carry != 0; j++ {
+				if j == used {
+					out[used] = 0
+					used++
+				}
+				s := out[j] + carry
+				if s >= decimalLimbBase {
+					out[j] = s - decimalLimbBase
+					carry = 1
+				} else {
+					out[j] = s
+					carry = 0
+				}
 			}
 		}
+		return used
 	}
-	return used
-}
-
-//go:noinline
-func hornerFillPaired64(out []uint32, r binaryReader, start int, invert bool) int {
-	var pairs [64]uint64
-	return hornerFillPairedBuf(out, pairs[:], r, start, invert)
-}
-
-// hornerFillPairedBuf converts binary bytes into base-10^18 pairs in caller
-// stack storage using 64-bit chunks and reciprocal pairDivStep, then unpacks
-// to base-10^9 limbs in out.
-func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int, invert bool) int {
 	used := 0
 	i := start
 	var leadVal uint64
@@ -427,7 +536,7 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		i++
 	}
 	if leadVal != 0 {
-		pairs[0] = leadVal
+		out[0] = leadVal // < 2^56 < 10^18
 		used = 1
 	}
 	for ; i < len(r.b); i += 8 {
@@ -442,16 +551,13 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		}
 		carry := w
 		for j := range used {
-			p := pairs[j]
-			u1 := p<<pairShift | carry>>(64-pairShift)
-			u0 := carry << pairShift
-			q, rem := pairDivStep(u1, u0)
-			pairs[j] = rem >> pairShift
+			q, rem := limbs.DivBase128(out[j], carry)
+			out[j] = rem
 			carry = q
 		}
 		for carry != 0 {
-			q := carry / pairBase
-			pairs[used] = carry - q*pairBase
+			q := carry / decimalLimbBase
+			out[used] = carry - q*decimalLimbBase
 			carry = q
 			used++
 		}
@@ -460,32 +566,20 @@ func hornerFillPairedBuf(out []uint32, pairs []uint64, r binaryReader, start int
 		carry := uint64(1)
 		for j := 0; carry != 0; j++ {
 			if j == used {
-				pairs[used] = 0
+				out[used] = 0
 				used++
 			}
-			s := pairs[j] + carry
-			if s >= pairBase {
-				pairs[j] = s - pairBase
+			s := out[j] + carry
+			if s >= decimalLimbBase {
+				out[j] = s - decimalLimbBase
 				carry = 1
 			} else {
-				pairs[j] = s
+				out[j] = s
 				carry = 0
 			}
 		}
 	}
-	outUsed := 0
-	for j := range used {
-		p := pairs[j]
-		hi := p / decimalLimbBase
-		lo := p - hi*decimalLimbBase
-		out[outUsed] = uint32(lo)
-		outUsed++
-		if j+1 < used || hi != 0 {
-			out[outUsed] = uint32(hi)
-			outUsed++
-		}
-	}
-	return outUsed
+	return used
 }
 
 // binaryEnvelope is the FromBigInt envelope for an n-bit magnitude:
@@ -514,41 +608,40 @@ func binaryEnvelope(n uint64) (u, w uint64, ok bool) {
 // binaryAdmitted checks the combined live bytes of the caller's source and
 // the planned coefficient against the target's address window.
 func binaryAdmitted(sourceBytes, digits uint64) bool {
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	maxAddress := runtimeBigIntTarget.maxAddressBytes
-	if maxObject == 0 {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 {
 		return false
 	}
-	limbs := 1 + (digits-1)/9
-	if limbs > uint64(math.MaxInt)/4 {
+	count := digitLimbs(digits)
+	if count > maxPhysicalLimbs {
 		return false
 	}
-	result, ok := bigIntRoundObject(limbs*4 + 64)
-	if !ok || result > maxObject {
+	result, ok := tariff.RoundPage(count*8 + slowHolderBytes)
+	if !ok || result > rt.MaxObjectBytes {
 		return false
 	}
-	source, ok := bigIntRoundObject(sourceBytes)
+	source, ok := tariff.RoundPage(sourceBytes)
 	if !ok {
 		return false
 	}
 	total, ok := arithmeticAdd(result, source)
-	return ok && total <= maxAddress
+	return ok && total <= rt.MaxAddressBytes
 }
 
-// AppendTwosComplement appends the coefficient (not the value; the exponent
+// AppendTwosComplement appends d's coefficient (not the value; the exponent
 // is separate) as exactly width sign-extended two's-complement bytes in the
 // given byte order. width < 1 or an unknown order returns
 // ErrInvalidOperation; a width beyond the addressable window returns
 // ErrInsufficientStorage; a coefficient outside [−2^(8w−1), 2^(8w−1)−1]
 // returns ErrIntegerRange. dst is returned unchanged on every error.
-func (d Decimal) AppendTwosComplement(dst []byte, width int, order binary.ByteOrder) ([]byte, error) {
+func AppendTwosComplement(dst []byte, d Decimal, width int, order binary.ByteOrder) ([]byte, error) {
 	const op = "AppendTwosComplement"
 	little, ok := byteOrderLittle(order)
 	if !ok || width < 1 {
 		return dst, newError(op, ErrInvalidOperation)
 	}
-	maxObject := runtimeBigIntTarget.maxObjectBytes
-	if maxObject == 0 || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > maxObject {
+	rt := tariff.RuntimeTarget()
+	if rt.MaxObjectBytes == 0 || width > math.MaxInt-len(dst) || uint64(width) > math.MaxUint64/8 || uint64(len(dst)+width) > rt.MaxObjectBytes {
 		return dst, newError(op, ErrInsufficientStorage)
 	}
 	if d.slow == nil {
@@ -697,49 +790,34 @@ func twosComplementFits(mag []byte, width int, negative bool) bool {
 }
 
 // limbsToBytes appends the minimal little-endian binary magnitude of
-// base-10^9 limbs: Horner accumulation in 64-bit words, two limbs per pass.
-// The value is below 2^(30·count), so ⌈30·count/64⌉ words hold it; they are
-// on the stack for up to 68 limbs.
+// base-10^18 limbs using core/limbs.AppendLittleEndianBytes (Horner for small
+// inputs, subquadratic divide-and-conquer above 32 limbs).
 func limbsToBytes(dst []byte, v *coefficientView) []byte {
-	var stack [32]uint64
-	words := stack[:]
-	if n := limbWords(v.count); n > len(stack) {
-		words = make([]uint64, n)
-	}
-	used := 0
-	limbs := v.limbs()
-	i := len(limbs) - 1
-	if len(limbs)%2 == 1 {
-		words[0], used = uint64(limbs[i]), 1
-		i--
-	}
-	for ; i >= 1; i -= 2 {
-		carry := uint64(limbs[i])*decimalLimbBase + uint64(limbs[i-1])
-		for j := range used {
-			hi, lo := bits.Mul64(words[j], decimalLimbBase*decimalLimbBase)
-			var c uint64
-			words[j], c = bits.Add64(lo, carry, 0)
-			carry = hi + c
-		}
-		if carry != 0 {
-			words[used] = carry
-			used++
-		}
-	}
-	for _, w := range words[:used] {
-		dst = binary.LittleEndian.AppendUint64(dst, w)
-	}
-	for len(dst) > 0 && dst[len(dst)-1] == 0 {
-		dst = dst[:len(dst)-1]
-	}
-	return dst
+	return limbs.AppendLittleEndianBytes(dst, v.limbs())
 }
 
-// limbWords is ⌈30·count/64⌉, the 64-bit words that hold count base-10^9
-// limbs, computed without the product 30·count, which leaves a 32-bit int
-// from 71,582,789 limbs.
+// limbWords is ⌈60·count/64⌉ = ⌈15·count/16⌉, the 64-bit words that hold
+// count base-10^18 limbs, computed without overflowing a 32-bit int.
 func limbWords(count int) int {
-	return count/32*15 + (count%32*30+63)/64
+	return count/16*15 + (count%16*15+15)/16
+}
+
+// putBigEndianShort writes the lowest len(dst) bytes (1..8) of v in big-endian
+// order using overlapping word stores.
+func putBigEndianShort(dst []byte, v uint64) {
+	n := len(dst)
+	switch {
+	case n == 8:
+		binary.BigEndian.PutUint64(dst, v)
+	case n >= 4:
+		binary.BigEndian.PutUint32(dst, uint32(v>>((uint(n-4)&3)*8)))
+		binary.BigEndian.PutUint32(dst[n-4:], uint32(v))
+	case n >= 2:
+		binary.BigEndian.PutUint16(dst, uint16(v>>((uint(n-2)&1)*8)))
+		binary.BigEndian.PutUint16(dst[n-2:], uint16(v))
+	case n == 1:
+		dst[0] = byte(v)
+	}
 }
 
 // appendMagnitude appends the minimal big-endian magnitude of d's
@@ -754,20 +832,13 @@ func appendMagnitude(dst []byte, d Decimal) []byte {
 			}
 			n := (bits.Len64(lo) + 7) >> 3
 			out, tail := growExact(dst, n)
-			_ = tail[n-1]
-			for i := n; i > 0; i-- {
-				tail[i-1] = byte(lo)
-				lo >>= 8
-			}
+			putBigEndianShort(tail, lo)
 			return out
 		}
 		n := 8 + (bits.Len64(hi)+7)>>3
 		out, tail := growExact(dst, n)
+		putBigEndianShort(tail[:n-8], hi)
 		binary.BigEndian.PutUint64(tail[n-8:], lo)
-		for i := n - 8; i > 0; i-- {
-			tail[i-1] = byte(hi)
-			hi >>= 8
-		}
 		return out
 	}
 	return appendMagnitudeSlow(dst, d)
@@ -798,6 +869,9 @@ func growExact(dst []byte, n int) (out, tail []byte) {
 	length := len(dst)
 	if cap(dst)-length >= n {
 		out = dst[:length+n]
+	} else if length == 0 {
+		out = make([]byte, n)
+		return out, out
 	} else {
 		out = make([]byte, length+n)
 		copy(out, dst)
